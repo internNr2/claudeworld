@@ -2,6 +2,8 @@
 
 mod app;
 mod audio;
+mod ballistics;
+mod ballistics_demo;
 mod bench;
 mod body_proxies;
 mod camera;
@@ -132,6 +134,9 @@ claudeworld [options]
                              shot_ui=1 keeps the HUD in a --screenshot; hud_demo=1 puts a worn sculpted axe and
                              some materials into the player's hands; hearth_demo=1 builds a hut with a burning
                              furnace around the camera and puts raw food into the pack (2: a hut of wood)
+                             T shoots or throws the projectile in hand, Shift+T takes the next (a walking
+                             player pays its ammo_tag, see projectiles.ron); ballistics_demo=1 builds a wall of
+                             stone and wood ahead of the camera and shoots at it
                              body: at a fire within 4 m C roasts food; weather_rain=0..1 also wets the player
                              saved in the world directory now and then and on exit: plants_state.ron,
                              animals_state.ron, player.ron; audio_settings.ron when the sound settings change

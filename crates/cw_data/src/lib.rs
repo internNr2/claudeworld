@@ -10,6 +10,7 @@ pub mod material;
 pub mod needs;
 pub mod plant;
 pub mod player;
+pub mod projectiles;
 pub mod reaction;
 pub mod recipes;
 pub mod registry;
@@ -44,6 +45,10 @@ pub use plant::{
 };
 pub use player::{
     BodyData, CarryData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError,
+};
+pub use projectiles::{
+    MAX_CRATER_RADIUS_M, MAX_MUZZLE_SPEED_M_S, ProjectileDef, ProjectileKind, ProjectileRegistry,
+    ProjectilesError, UNBREAKABLE_MOHS,
 };
 pub use reaction::{
     ProcessReaction, Reaction, ReactionError, ReactionRegistry, Respiration, Rule, Stoichiometry,

@@ -1,0 +1,72 @@
+// Projectile presets (R12 stage 1). Read by `cw_data::ProjectileRegistry` and flown by
+// `cw_game::ProjectileWorld`; no projectile is named in code.
+//
+// Units and meaning:
+//   mass_kg            mass of the shot; with the speed at impact it gives the impulse on a target,
+//                      and with an `ammo_tag` it is the mass taken out of the inventory per shot.
+//   muzzle_speed_m_s   speed at launch, 0..=1500.
+//   drag_coeff         k of the quadratic drag dv/dt = -k |v| v, in 1/m
+//                      (k = 0.5 rho_air c_d A / m; a sphere has c_d of about 0.47).
+//   gravity_scale      share of 9.81 m/s2 that pulls on it (0 flies straight).
+//   damage             hit points taken from what it hits.
+//   penetration_mohs   hardest material a hit breaks out, below 10: Mohs 10 withstands everything.
+//   crater_radius_m    reach of the crater around the hit, 0..=2 (a voxel is 0.1 m).
+//   tracer_color_srgb  colour of the tracer, the sparks and the flash.
+//   emissive_intensity brightness of the tracer; the flash and the sparks follow it.
+//   ammo_tag           material tag a walking player pays with (None: free, or an energy bolt).
+//   cooldown_s         time between two shots of one shooter.
+(
+    projectiles: [
+        (
+            // A 5 cm pebble from a sling: about 180 g at 34 m/s (slingers reach 30 to 40 m/s).
+            name: "slung_stone",
+            display_name: "Slung stone",
+            kind: Kinetic,
+            mass_kg: 0.18,
+            muzzle_speed_m_s: 34.0,
+            drag_coeff: 0.0031, // 0.5 * 1.2 * 0.47 * 0.00196 m2 / 0.18 kg
+            gravity_scale: 1.0,
+            damage: 18.0,
+            penetration_mohs: 4.5,
+            crater_radius_m: 0.14,
+            tracer_color_srgb: (232, 190, 140),
+            emissive_intensity: 0.5,
+            ammo_tag: Some("stone"),
+            cooldown_s: 0.7,
+        ),
+        (
+            // A heavy slug from a rail or powder gun, slowed to a speed one can still see.
+            name: "kinetic_slug",
+            display_name: "Kinetic slug",
+            kind: Kinetic,
+            mass_kg: 0.05,
+            muzzle_speed_m_s: 140.0,
+            drag_coeff: 0.0012,
+            gravity_scale: 1.0,
+            damage: 60.0,
+            penetration_mohs: 7.5,
+            crater_radius_m: 0.34,
+            tracer_color_srgb: (255, 214, 140),
+            emissive_intensity: 6.0,
+            ammo_tag: None,
+            cooldown_s: 0.25,
+        ),
+        (
+            // A ball of plasma that shorts out electronics and barely scratches stone.
+            name: "emp_bolt",
+            display_name: "EMP bolt",
+            kind: Emp,
+            mass_kg: 0.002,
+            muzzle_speed_m_s: 85.0,
+            drag_coeff: 0.0005,
+            gravity_scale: 0.1,
+            damage: 120.0,
+            penetration_mohs: 2.5,
+            crater_radius_m: 0.08,
+            tracer_color_srgb: (70, 190, 255),
+            emissive_intensity: 8.0,
+            ammo_tag: None,
+            cooldown_s: 0.5,
+        ),
+    ],
+)

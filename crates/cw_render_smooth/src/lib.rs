@@ -4,6 +4,7 @@
 
 pub mod ambient_particles;
 mod atmos;
+pub mod ballistic_fx;
 pub mod bodies;
 pub mod botanical;
 mod cascade_cache;

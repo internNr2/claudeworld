@@ -104,6 +104,7 @@ impl Animals {
         a.age_days += d;
         a.repro_cooldown_days = (a.repro_cooldown_days - d as f32).max(0.0);
         a.rest_s = (a.rest_s - env.dt_s as f32).max(0.0);
+        a.wounds_hp = (a.wounds_hp - cfg.wounds_healed_hp_per_day * d as f32).max(0.0);
         a.energy_frac -= (d / f64::from(cfg.energy_reserve_days)) as f32;
         a.hydration_frac = if cfg.needs_water {
             a.hydration_frac - (d / f64::from(cfg.hydration_reserve_days)) as f32
@@ -130,6 +131,19 @@ impl Animals {
         }
     }
 
+    /// Adds `damage_hp` to the wounds of animal `i`, which may die of them.
+    pub(crate) fn wound(&mut self, i: usize, damage_hp: f32) {
+        if !(damage_hp.is_finite() && damage_hp > 0.0) {
+            return;
+        }
+        let a = &mut self.agents[i];
+        a.wounds_hp += damage_hp;
+        let mass_kg = a.mass_kg(&self.species[a.species.index()]);
+        if f64::from(a.wounds_hp) >= self.cfg.health_hp_at_1_kg * mass_kg.cbrt() {
+            self.remove_body(i, DeathCause::Wounds, false);
+        }
+    }
+
     /// The animal dies where it stands: its whole body goes to the soil (or out of the world,
     /// when `harvest` is set).
     pub(crate) fn remove_body(&mut self, i: usize, cause: DeathCause, harvest: bool) {
@@ -150,6 +164,7 @@ impl Animals {
             DeathCause::OldAge => self.stats.aged += 1,
             DeathCause::Predation => self.stats.kills += 1,
             DeathCause::Cull => self.stats.culled += 1,
+            DeathCause::Wounds => self.stats.wounded += 1,
         }
     }
 

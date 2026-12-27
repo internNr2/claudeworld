@@ -57,6 +57,8 @@ pub enum DeathCause {
     Predation,
     /// Removed by the Lab or the player.
     Cull,
+    /// Wounded to death (shot).
+    Wounds,
 }
 
 /// One animal agent.
@@ -96,6 +98,8 @@ pub struct Animal {
     pub chase_s: f32,
     /// Seconds before it hunts again.
     pub rest_s: f32,
+    /// Hit points lost to wounds that have not healed.
+    pub wounds_hp: f32,
     /// Whether the feet have been placed on the ground yet.
     pub grounded: bool,
     /// Set when it died this tick; it is removed at the end of the tick.
@@ -207,6 +211,7 @@ impl Animal {
             target: None,
             chase_s: 0.0,
             rest_s: 0.0,
+            wounds_hp: 0.0,
             grounded: false,
             died: None,
         }

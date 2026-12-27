@@ -162,6 +162,7 @@ pub const CONTROLS: [(&str, &[(&str, &str)]); 4] = [
             ("E", "Drink, use a machine, pick up"),
             ("X", "Eat"),
             ("C", "Roast food at a fire"),
+            ("T", "Shoot, throw (hold); Shift+T next projectile"),
             ("Tab", "Inventory and crafting"),
             ("B", "Cancel crafting"),
         ],

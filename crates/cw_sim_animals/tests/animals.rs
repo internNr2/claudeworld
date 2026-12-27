@@ -538,3 +538,50 @@ fn bench_animals_tick() {
         per_tick_ms("animals") * 1000.0 / n as f64,
     );
 }
+
+#[test]
+fn wounds_add_up_heal_and_kill_and_the_body_goes_to_the_soil() {
+    let mut s = scene(&Opts::default(), |a, reg| {
+        vec![
+            spawn_at(a, reg, "deer", 0.0, 0.0),
+            spawn_at(a, reg, "rabbit", 4.0, 0.0),
+        ]
+    });
+    let (deer, rabbit) = (s.ids[0], s.ids[1]);
+    let alive = |s: &Scene, id| s.animals.snapshot().animals.iter().any(|a| a.id == id);
+    s.run_checked(1);
+    // The same wound kills the small one only.
+    for id in [deer, rabbit] {
+        s.animals.wound(id, 20.0);
+    }
+    s.run_checked(1);
+    assert!(alive(&s, deer) && !alive(&s, rabbit));
+    assert_eq!(s.animals.snapshot().stats.wounded, 1);
+    // A second one adds to the first, a third is too much; nonsense is ignored.
+    for bad in [f32::NAN, -5.0, 0.0] {
+        s.animals.wound(deer, bad);
+    }
+    s.animals.wound(deer, 20.0);
+    s.run_checked(1);
+    assert!(alive(&s, deer));
+    s.animals.wound(deer, 20.0);
+    s.run_checked(1);
+    assert!(!alive(&s, deer));
+    let snap = s.animals.snapshot();
+    assert!(snap.ledger_ok);
+    assert!(snap.ledger.deposited_out_ug[0] > 0 && snap.ledger.harvested_out_ug == [0; 4]);
+}
+
+#[test]
+fn a_wound_heals_with_time() {
+    let mut s = scene(&Opts::default(), |a, reg| {
+        vec![spawn_at(a, reg, "deer", 0.0, 0.0)]
+    });
+    let deer = s.ids[0];
+    // Three wounds that would kill together, two game days apart.
+    for _ in 0..3 {
+        s.animals.wound(deer, 20.0);
+        s.run_checked(400);
+    }
+    assert_eq!(s.animals.snapshot().stats.wounded, 0);
+}

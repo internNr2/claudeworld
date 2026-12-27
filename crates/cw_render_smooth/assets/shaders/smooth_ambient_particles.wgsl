@@ -7,12 +7,18 @@
 //           some transmission, covering what is behind them;
 //   role 2  fireflies: a hot core in a soft halo, emitted light added to the frame (bloom picks
 //           the brightest up).
+//   role 3  tracers and sparks (ballistic_fx.rs): glowing capsules along an axis, turned towards the
+//           camera, fading from the head to the tail; light added to the frame.
 // Specks smaller than a pixel are drawn a pixel wide with their light spread over it, so distant
 // motes dim instead of flickering.
 
 // Emitted radiance of a firefly core at full flash (scene units: a sunlit ground pixel is about
 // 0.25 * sun intensity).
 const FIREFLY_RADIANCE: f32 = 16.0;
+// Emitted radiance of a tracer's core at intensity 1.
+const BOLT_RADIANCE: f32 = 16.0;
+// Light left at the tail of a tracer.
+const BOLT_TAIL: f32 = 0.06;
 // Pollen scattering: a faint isotropic share plus the forward lobe of `hg_phase`.
 const POLLEN_ISOTROPIC: f32 = 0.3;
 const POLLEN_FORWARD: f32 = 2.0;
@@ -42,6 +48,8 @@ struct POut {
     @location(4) @interpolate(flat) gain: f32,
     // This vertex in the previous frame's clip space (it moved by its step since).
     @location(5) prev_clip: vec4<f32>,
+    // Half the length of a tracer's straight part as seen, in half widths.
+    @location(6) @interpolate(flat) aspect: f32,
 }
 
 // The lit colour (premultiplied, alpha 0 for light that adds) and the motion vector, with its
@@ -68,6 +76,7 @@ fn vs_ambient(@builtin(vertex_index) vi: u32, p: PIn) -> POut {
     var av = frame.cam_up.xyz;
     var gain = 1.0;
     var n = p.orient.xyz;
+    var aspect = 0.0;
     if (role == 1u) {
         // The blade's plane, turned by its in-plane angle.
         let helper = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 0.0, 1.0), abs(n.x) > 0.9);
@@ -86,7 +95,21 @@ fn vs_ambient(@builtin(vertex_index) vi: u32, p: PIn) -> POut {
             half = min_half;
         }
     }
-    let world = rel + (au * corner.x + av * corner.y) * half;
+    var world = rel + (au * corner.x + av * corner.y) * half;
+    if (role == 3u) {
+        // Across: square to the axis and the line of sight (any way if one looks along it).
+        let view = normalize(rel);
+        let across = cross(n, view);
+        let seen = length(across);
+        au = select(au, across / max(seen, 1.0e-6), seen > 1.0e-3);
+        av = cross(view, au);
+        let along = p.orient.w * corner.y;
+        // The caps reach a half width beyond the ends.
+        world = rel + n * along + (au * corner.x + av * corner.y * sign(dot(av, n) + 1.0e-6)) * half;
+        aspect = p.orient.w * seen / half;
+        // Widening a thin line spreads its light across it only.
+        gain = sqrt(gain);
+    }
     var out: POut;
     out.pos = frame.view_proj * vec4<f32>(world, 1.0);
     out.uv = corner;
@@ -94,6 +117,7 @@ fn vs_ambient(@builtin(vertex_index) vi: u32, p: PIn) -> POut {
     out.color_alpha = p.color_alpha;
     out.normal_role = vec4<f32>(n, f32(role));
     out.gain = gain;
+    out.aspect = aspect;
     out.prev_clip = frame.prev_view_proj * vec4<f32>(world - p.misc.yzw, 1.0);
     return out;
 }
@@ -134,6 +158,23 @@ fn fs_ambient(in: POut) -> FOut {
         let lit = max(ndl, 0.0) + LEAF_TRANSMISSION * max(-ndl, 0.0);
         let col = albedo * (sun * lit + ambient_light(n));
         return particle_out(in, vec4<f32>(col * cover, cover), cover * 2.0);
+    }
+    if (role == 3u) {
+        // Distance from the capsule's middle line, in half widths.
+        let along = in.uv.y * (in.aspect + 1.0);
+        let d = vec2<f32>(in.uv.x, max(abs(along) - in.aspect, 0.0));
+        let d2 = dot(d, d);
+        if (d2 >= 1.0) {
+            discard;
+        }
+        let head = in.uv.y * 0.5 + 0.5;
+        let fade = select(mix(BOLT_TAIL, 1.0, head * head), 1.0, in.aspect < 1.0);
+        let core = exp(-d2 * 9.0);
+        // The core burns out towards white.
+        let hue = mix(albedo, vec3<f32>(1.0), 0.45 * core * core);
+        let glow = (core + 0.25 * (1.0 - d2) * (1.0 - d2)) * fade;
+        let col = vec4<f32>(hue * (BOLT_RADIANCE * alpha * glow * in.gain), 0.0);
+        return particle_out(in, col, glow * 3.0);
     }
     if (r2 >= 1.0) {
         discard;

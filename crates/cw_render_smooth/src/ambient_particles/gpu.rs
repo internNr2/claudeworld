@@ -4,9 +4,14 @@
 //! particles' motion vectors, so the temporal upscaler keeps small moving specks.
 
 use super::{PARTICLE_COUNT, ParticleInstance};
+use crate::ballistic_fx::{Bolt, MAX_BOLTS};
+use cw_core::glam::DVec3;
 
-/// Instances the buffer holds: every ambient particle plus a flame glow per point light.
-const CAPACITY: usize = PARTICLE_COUNT + crate::lights::MAX_POINT_LIGHTS;
+/// Instances the buffer holds: every ambient particle, a flame glow per point light, and the
+/// tracers and sparks.
+const CAPACITY: usize = PARTICLE_COUNT + crate::lights::MAX_POINT_LIGHTS + MAX_BOLTS;
+/// `misc.x` of a tracer or spark, after the ambient roles.
+const BOLT_ROLE: f32 = 3.0;
 use bytemuck::{Pod, Zeroable};
 
 const TERRAIN_WGSL: &str = include_str!("../../assets/shaders/smooth_terrain.wgsl");
@@ -36,6 +41,20 @@ impl From<&ParticleInstance> for ParticleGpu {
             color_alpha: [p.color[0], p.color[1], p.color[2], p.alpha],
             orient: [p.normal.x, p.normal.y, p.normal.z, p.angle_rad],
             misc: [f32::from(p.role as u8), p.step_m.x, p.step_m.y, p.step_m.z],
+        }
+    }
+}
+
+impl ParticleGpu {
+    /// A tracer or spark seen from `cam`: its axis and half length take the place of the leaf
+    /// normal and angle, its radiance that of the opacity.
+    fn bolt(b: &Bolt, cam: DVec3) -> Self {
+        let rel = (b.centre_m - cam).as_vec3();
+        Self {
+            pos_size: rel.extend(b.half_width_m).to_array(),
+            color_alpha: [b.color[0], b.color[1], b.color[2], b.radiance],
+            orient: b.axis.extend(b.half_length_m).to_array(),
+            misc: [BOLT_ROLE, b.step_m.x, b.step_m.y, b.step_m.z],
         }
     }
 }
@@ -151,12 +170,19 @@ impl ParticlesGpu {
         }
     }
 
-    /// Uploads this frame's particles (at most [`CAPACITY`]).
-    pub(crate) fn upload(&mut self, queue: &wgpu::Queue, particles: &[ParticleInstance]) {
-        let data: Vec<ParticleGpu> = particles
-            .iter()
+    /// Uploads this frame's tracers and sparks (at most [`MAX_BOLTS`]) as seen from `cam`, and
+    /// the particles (as many as fit).
+    pub(crate) fn upload(
+        &mut self,
+        queue: &wgpu::Queue,
+        (bolts, cam): (&[Bolt], DVec3),
+        particles: &[ParticleInstance],
+    ) {
+        let bolts = bolts.iter().take(MAX_BOLTS);
+        let data: Vec<ParticleGpu> = bolts
+            .map(|b| ParticleGpu::bolt(b, cam))
+            .chain(particles.iter().map(ParticleGpu::from))
             .take(CAPACITY)
-            .map(ParticleGpu::from)
             .collect();
         self.count = data.len() as u32;
         if !data.is_empty() {
@@ -199,6 +225,8 @@ mod tests {
     fn the_instance_matches_the_shader_layout() {
         assert_eq!(size_of::<ParticleGpu>(), 64);
         assert_eq!(super::super::Role::Firefly as u8, 2);
+        let after = f32::from(super::super::Role::Firefly as u8) + 1.0;
+        assert_eq!(BOLT_ROLE, after);
     }
 
     #[test]
