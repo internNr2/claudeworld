@@ -1,5 +1,5 @@
 //! Saving the placed micro-devices of a world: each device keeps its source grid (materials by
-//! name, cells run-length encoded), its pose, supply, switches and trip point, and its thermal
+//! name, cells run-length encoded), its pose, supply, switches, trip point and sensing range, and its thermal
 //! state with its fuse and trip; each wire its ends and its length (its resistance follows from
 //! the registry).
 //! Loading compiles and bakes the grids again (deterministic, so the compiled hash must match;
@@ -63,6 +63,12 @@ pub struct MicroDeviceSave {
     /// The thermal trip is open.
     #[serde(default)]
     pub tripped: bool,
+    /// Closes only while a target is this near, m (`None`: it is no proximity switch).
+    #[serde(default)]
+    pub sense_range_m: Option<f32>,
+    /// A target was in range.
+    #[serde(default)]
+    pub triggered: bool,
     /// Compiled hash when saved (the state is restored only if it matches).
     pub compiled_hash: u64,
     /// Node temperatures, K.
@@ -264,6 +270,8 @@ impl MicroDeviceWorld {
                         switch_open: d.switch_open,
                         trip_temp_k: d.trip_temp_k,
                         tripped: d.tripped,
+                        sense_range_m: d.sense_range_m,
+                        triggered: d.triggered,
                         compiled_hash: d.compiled.compiled_hash,
                         node_temp_k: s.node_temp_k.clone(),
                         blown: s.blown,
@@ -332,6 +340,9 @@ impl MicroDeviceWorld {
             device.source_r_ohm = d.source_r_ohm;
             device.switch_open = d.switch_open;
             device.trip_temp_k = d.trip_temp_k;
+            // What a sensor sees has nothing to do with its heat: kept whatever the model.
+            device.sense_range_m = d.sense_range_m;
+            device.triggered = d.triggered && d.sense_range_m.is_some();
             if same_model {
                 Self::restore_state(
                     device,

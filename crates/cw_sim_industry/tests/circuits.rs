@@ -1,11 +1,12 @@
 //! Wired circuits against the textbook: series, parallel, rings, switches, fuses, the books, the
-//! save and a thermal relay.
+//! save, a thermal relay, a heater coil, a beacon strobe and a proximity sensor.
 
 use cw_core::glam::DVec3;
 use cw_data::MaterialRegistry;
 use cw_sim_industry::{
-    BenchSupply, Blueprint, DEFAULT_DEVICE_SCALE_M, DevicePose, DeviceReading, Feed, Generator,
-    MAX_DEVICE_STEP_S, MicroDeviceWorld, MicroWorldSave, Pin, PinRef, REFERENCE_AMBIENT_K,
+    BEACON_STROBE_TRIP_TEMP_K, BenchSupply, Blueprint, DEFAULT_DEVICE_SCALE_M, DRAPER_POINT_K,
+    DevicePose, DeviceReading, Feed, Generator, MAX_DEVICE_STEP_S, MicroDeviceWorld,
+    MicroWorldSave, PROXIMITY_SENSOR_RANGE_M, Pin, PinRef, REFERENCE_AMBIENT_K,
     THERMAL_RELAY_TRIP_TEMP_K, TRIP_HYSTERESIS_K, WIRE_CROSS_SECTION_M2, WIRE_SLACK, WireError,
     WireStock, bake_micro_mesh, best_conductor, compile_blackbox,
 };
@@ -43,6 +44,16 @@ impl Rig {
     fn with(parts: &[Blueprint]) -> (Self, Vec<u32>) {
         let mut r = Self::new();
         let ids = (0..).zip(parts).map(|(k, bp)| r.place(*bp, k)).collect();
+        (r, ids)
+    }
+
+    /// Like [`Rig::with`], each device with the trip point and the sensing range of its blueprint.
+    fn armed(parts: &[Blueprint]) -> (Self, Vec<u32>) {
+        let (mut r, ids) = Self::with(parts);
+        for (id, bp) in ids.iter().zip(parts) {
+            let d = r.world.device_mut(*id).expect("device");
+            (d.trip_temp_k, d.sense_range_m) = (bp.trip_temp_k(), bp.sense_range_m());
+        }
         (r, ids)
     }
 
@@ -454,13 +465,15 @@ fn a_thermal_relay_opens_when_hot_and_closes_again_when_cool() {
         .map(|w| f64::from(w.resistance_ohm))
         .sum();
     let current = VOLTS / (r.ohm(relay) + r.ohm(lamp) + wires + SOURCE_OHM);
-    // Only the relay comes with a trip point, 420 K, and the device closes it again 30 K below.
+    // Only the relay (420 K) and the strobe come with a trip point, and the device closes it again
+    // 30 K below.
     for bp in Blueprint::ALL {
-        assert_eq!(
-            bp.trip_temp_k(),
-            (bp == Blueprint::ThermalRelay).then_some(THERMAL_RELAY_TRIP_TEMP_K),
-            "{bp:?}"
-        );
+        let expected = match bp {
+            Blueprint::ThermalRelay => Some(THERMAL_RELAY_TRIP_TEMP_K),
+            Blueprint::BeaconStrobe => Some(BEACON_STROBE_TRIP_TEMP_K),
+            _ => None,
+        };
+        assert_eq!(bp.trip_temp_k(), expected, "{bp:?}");
     }
     assert_eq!(
         (THERMAL_RELAY_TRIP_TEMP_K, TRIP_HYSTERESIS_K),
@@ -634,4 +647,257 @@ fn the_save_keeps_the_relay_s_trip_point_and_state() {
         "{:?}",
         d.reading()
     );
+}
+
+#[test]
+fn a_heater_coil_settles_warm_on_12_v_without_blowing() {
+    let (mut r, ids) = Rig::armed(&[Blueprint::HeaterCoil]);
+    let coil = ids[0];
+    let mut last_k = 0.0;
+    for _ in 0..3000 {
+        r.long_step();
+        let d = r.reading(coil);
+        assert!(!d.blown && d.max_k < 650.0 && d.light_lm == 0.0, "{d:?}");
+        assert!(d.hot_k >= last_k - 1e-6, "it only warms: {d:?}");
+        last_k = d.hot_k;
+    }
+    let settled = r.reading(coil);
+    assert!((480.0..650.0).contains(&settled.hot_k), "{settled:?}");
+    let current = VOLTS / (r.ohm(coil) + SOURCE_OHM);
+    assert!(close(settled.current_a, current, 1e-6), "{settled:?}");
+    // Steady: another minute changes nothing, and it sheds what it takes.
+    let before = *r.world.device(coil).expect("coil").ledger();
+    for _ in 0..600 {
+        r.long_step();
+    }
+    assert!((r.reading(coil).hot_k - settled.hot_k).abs() < 0.1);
+    let after = *r.world.device(coil).expect("coil").ledger();
+    assert!(close(
+        after.heat_to_ambient_j - before.heat_to_ambient_j,
+        after.electrical_in_j - before.electrical_in_j,
+        1e-3
+    ));
+}
+
+#[test]
+fn a_thermal_relay_regulates_a_heater_coil() {
+    let (mut r, ids) = Rig::armed(&[Blueprint::ThermalRelay, Blueprint::HeaterCoil]);
+    r.chain(&ids);
+    let (relay, coil) = (ids[0], ids[1]);
+    r.until_trip_changes(relay, false, TRIP_K, 1500);
+    // From the first trip on the relay swings between its two points, and the coil stays warm.
+    for _ in 0..5 {
+        r.long_step();
+        let off = r.reading(coil);
+        assert_eq!((off.current_a, off.power_w), (0.0, 0.0));
+        r.until_trip_changes(relay, true, RESET_K, 1500);
+        let low = r.reading(relay).hot_k;
+        assert!((RESET_K - 1.0..=RESET_K).contains(&low), "{low} K");
+        r.long_step();
+        assert!(r.reading(coil).power_w > 100.0, "{:?}", r.reading(coil));
+        r.until_trip_changes(relay, false, TRIP_K, 1500);
+        let high = r.reading(relay).hot_k;
+        assert!((TRIP_K..TRIP_K + 2.0).contains(&high), "{high} K");
+    }
+    // Regulated, the coil runs warm but cooler than one left on.
+    for _ in 0..3000 {
+        r.long_step();
+        let d = r.reading(coil);
+        assert!(!d.blown && d.max_k < 590.0, "{d:?}");
+        assert!(r.reading(relay).hot_k < TRIP_K + 2.0);
+    }
+    let warm = r.reading(coil);
+    assert!(warm.hot_k > 400.0, "{warm:?}");
+}
+
+#[test]
+fn a_beacon_strobe_flashes_by_itself() {
+    let (mut r, ids) = Rig::armed(&[Blueprint::BeaconStrobe]);
+    let strobe = ids[0];
+    let trip_k = f64::from(BEACON_STROBE_TRIP_TEMP_K);
+    assert!(trip_k > DRAPER_POINT_K, "it glows before it trips");
+    // Per flash: the steps it was lit and dark, and its brightest.
+    let (mut lit, mut dark, mut peak_lm) = (Vec::new(), Vec::new(), 0.0f64);
+    let mut was_open = false;
+    let mut steps = 0usize;
+    // A first warm-up and some 20 s of flashing.
+    for _ in 0..1800 {
+        let open = r.tripped(strobe);
+        if open != was_open {
+            if open { &mut lit } else { &mut dark }.push(steps);
+            (was_open, steps) = (open, 0);
+        }
+        r.run(1);
+        steps += 1;
+        let d = r.reading(strobe);
+        assert!(!d.blown, "{d:?}");
+        // The rods never run away over the band.
+        assert!(d.max_k < trip_k + 25.0, "{d:?}");
+        if open {
+            assert_eq!((d.light_lm, d.power_w, d.current_a), (0.0, 0.0, 0.0));
+        } else {
+            peak_lm = peak_lm.max(d.light_lm);
+            assert!(lit.is_empty() || d.light_lm > 100.0, "{d:?}");
+        }
+    }
+    assert!(peak_lm > 150.0, "{peak_lm} lm");
+    assert!(lit.len() > 20 && dark.len() > 20, "{lit:?} {dark:?}");
+    // Every flash and every pause lasts several frames.
+    assert!(lit.iter().chain(&dark).all(|n| *n >= 4), "{lit:?} {dark:?}");
+    // On the longest step the world takes it still flashes and holds.
+    let mut flips = 0;
+    for _ in 0..600 {
+        let before = r.tripped(strobe);
+        r.long_step();
+        flips += usize::from(r.tripped(strobe) != before);
+        assert!(!r.reading(strobe).blown);
+    }
+    assert!(flips > 40, "{flips}");
+}
+
+#[test]
+fn a_proximity_sensor_lights_the_lamp_while_a_target_is_near() {
+    let (mut r, ids) = Rig::armed(&[Blueprint::ProximitySensor, Blueprint::MicroLamp]);
+    r.chain(&ids);
+    let (sensor, lamp) = (ids[0], ids[1]);
+    let range_m = f64::from(PROXIMITY_SENSOR_RANGE_M);
+    assert_eq!(range_m, 6.0);
+    let foot = r.world.device(sensor).expect("sensor").pose.pos_m;
+    let at = |distance_m: f64| (foot + DVec3::new(0.0, 0.0, distance_m)).to_array();
+    let triggered = |r: &Rig, id| r.world.device(id).expect("device").triggered;
+    let dark = |r: &Rig| {
+        let d = r.reading(lamp);
+        assert_eq!((d.power_w, d.light_lm, d.current_a), (0.0, 0.0, 0.0));
+        let l = r.world.ledger();
+        (l.bench_in_j, l.device_in_j, l.wire_loss_j)
+    };
+    // Never told of a target, and told of one too far off or of none: dark, and nothing is drawn.
+    r.run(60);
+    assert_eq!(dark(&r), (0.0, 0.0, 0.0));
+    for targets in [vec![], vec![at(range_m + 0.01), at(-40.0)]] {
+        r.world.set_nearby_targets(&targets);
+        r.run(60);
+        assert!(!triggered(&r, sensor));
+        assert_eq!(dark(&r), (0.0, 0.0, 0.0));
+    }
+    // One of several comes within range: the whole circuit closes at once and stays closed.
+    r.world.set_nearby_targets(&[at(50.0), at(range_m - 0.01)]);
+    assert!(triggered(&r, sensor) && !triggered(&r, lamp));
+    r.run(1);
+    let wires: f64 = (r.world.wires().iter())
+        .map(|w| f64::from(w.resistance_ohm))
+        .sum();
+    let current = VOLTS / (r.ohm(sensor) + r.ohm(lamp) + wires + SOURCE_OHM);
+    assert!(close(r.reading(lamp).current_a, current, 1e-6));
+    r.run(600);
+    let lit = r.reading(lamp);
+    assert!(lit.light_lm > 100.0, "{lit:?}");
+    // The sensor carries it without getting warm.
+    let d = r.reading(sensor);
+    assert!(!d.blown && d.max_k < REFERENCE_AMBIENT_K + 5.0, "{d:?}");
+    // It leaves: off at once, the books frozen; and back on when it returns.
+    r.world.set_nearby_targets(&[at(range_m + 0.01)]);
+    r.run(1);
+    let spent = dark(&r);
+    r.run(60);
+    assert_eq!(dark(&r), spent);
+    r.world.set_nearby_targets(&[at(1.0)]);
+    r.run(600);
+    assert!(close(r.reading(lamp).light_lm, lit.light_lm, 1e-3));
+    // A switch in series still wins, and one without a range never minds the targets.
+    r.flip(sensor, true);
+    r.run(1);
+    dark(&r);
+    r.flip(sensor, false);
+    r.world.device_mut(sensor).expect("sensor").sense_range_m = None;
+    r.world.set_nearby_targets(&[]);
+    r.run(1);
+    assert!(!triggered(&r, sensor) && r.reading(lamp).current_a > 0.0);
+}
+
+#[test]
+fn a_proximity_sensor_sets_off_a_strobe() {
+    let (mut r, ids) = Rig::armed(&[Blueprint::ProximitySensor, Blueprint::BeaconStrobe]);
+    r.chain(&ids);
+    let near = [r
+        .world
+        .device(ids[0])
+        .expect("sensor")
+        .pose
+        .pos_m
+        .to_array()];
+    let mut trips = 0;
+    let watch = |r: &mut Rig, steps: usize, trips: &mut usize| {
+        for _ in 0..steps {
+            let before = r.tripped(ids[1]);
+            r.run(1);
+            *trips += usize::from(!before && r.tripped(ids[1]));
+        }
+    };
+    watch(&mut r, 600, &mut trips);
+    assert_eq!((trips, r.taken_j(ids[1])), (0, 0.0));
+    r.world.set_nearby_targets(&near);
+    watch(&mut r, 1200, &mut trips);
+    assert!(trips > 10, "{trips}");
+    // The target leaves in mid-flash: the strobe cools off for good.
+    r.world.set_nearby_targets(&[]);
+    r.run(1);
+    let taken = r.taken_j(ids[1]);
+    r.run(1200);
+    assert_eq!(r.taken_j(ids[1]), taken);
+    assert!(!r.tripped(ids[1]) && r.reading(ids[1]).hot_k < DRAPER_POINT_K);
+}
+
+#[test]
+fn the_save_keeps_the_sensor_s_range_and_state() {
+    let (mut r, ids) = Rig::armed(&[Blueprint::ProximitySensor, Blueprint::MicroLamp]);
+    r.chain(&ids);
+    let (sensor, lamp) = (ids[0], ids[1]);
+    let near = [r
+        .world
+        .device(sensor)
+        .expect("sensor")
+        .pose
+        .pos_m
+        .to_array()];
+    for targets in [&near[..], &[]] {
+        r.world.set_nearby_targets(targets);
+        r.run(30);
+        let text = r.world.to_save(&r.reg).to_ron().expect("ron");
+        let parsed = MicroWorldSave::from_ron(&text).expect("parse");
+        let mut loaded = MicroDeviceWorld::from_save(&parsed, &r.reg, AMBIENT_K).expect("load");
+        assert_eq!(loaded.to_save(&r.reg).to_ron().expect("ron"), text);
+        let d = loaded.device(sensor).expect("sensor");
+        assert_eq!(
+            (d.sense_range_m, d.triggered),
+            (Some(PROXIMITY_SENSOR_RANGE_M), !targets.is_empty())
+        );
+        // Both go on alike before anybody tells them of targets again.
+        for _ in 0..30 {
+            r.run(1);
+            loaded.step(&[], DT_S);
+            loaded.invariants().expect("books");
+        }
+        for (a, b) in r.world.devices().iter().zip(loaded.devices()) {
+            assert_eq!((a.reading(), a.state()), (b.reading(), b.state()));
+        }
+        let lit = loaded.device(lamp).expect("lamp").reading().current_a > 0.0;
+        assert_eq!(lit, !targets.is_empty());
+    }
+    // A save from before there were sensors still loads: its devices mind no targets.
+    let mut plain = r.world.to_save(&r.reg);
+    for d in &mut plain.devices {
+        (d.sense_range_m, d.triggered) = (None, false);
+    }
+    let old: String = (plain.to_ron().expect("ron").lines())
+        .filter(|l| {
+            !["sense_range_m:", "triggered:"]
+                .iter()
+                .any(|k| l.contains(k))
+        })
+        .collect();
+    assert_eq!(MicroWorldSave::from_ron(&old).expect("old save"), plain);
+    let mut world = MicroDeviceWorld::from_save(&plain, &r.reg, AMBIENT_K).expect("load");
+    world.step(&[], DT_S);
+    assert!(world.device(lamp).expect("lamp").reading().current_a > 0.0);
 }
