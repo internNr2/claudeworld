@@ -157,7 +157,8 @@ impl Part {
 }
 
 /// Reads the shape of `grid` as a tool; `None` when it is empty or holds a material the registry
-/// does not know. Pure and deterministic: whole cells are counted in a fixed order.
+/// does not know. A grid with two terminals is a circuit and stays
+/// [`ToolArchetype::Unshaped`]. Pure and deterministic: whole cells are counted in a fixed order.
 pub fn compile_tool(grid: &MicroGrid, registry: &MaterialRegistry) -> Option<CompiledTool> {
     let piece = largest_component(grid)?;
     let voxel_count = piece.len() as u32;
@@ -193,7 +194,14 @@ pub fn compile_tool(grid: &MicroGrid, registry: &MaterialRegistry) -> Option<Com
         let density = registry.get(*id).map_or(0.0, |m| m.density_kg_m3);
         sum + f64::from(density) * f64::from(*n) * CELL_M3
     }) as f32;
-    let archetype = classify(&head, areas, handle.as_ref(), &edge, voxel_count, mass_kg);
+    // Two terminals make it a circuit, whatever its outline: its soft, light parts (a filament, a
+    // base) are no handle.
+    let is_circuit = grid.ports().iter().filter(|p| !p.cells.is_empty()).count() >= 2;
+    let archetype = if is_circuit {
+        ToolArchetype::Unshaped
+    } else {
+        classify(&head, areas, handle.as_ref(), &edge, voxel_count, mass_kg)
+    };
     let (wood_mult, rock_mult, soil_mult) = efficiency(archetype, &edge, blade_area_share);
     let effective_hardness = brought_to_bear(edge_props.hardness_mohs.unwrap_or(0.0), &edge);
     Some(CompiledTool {

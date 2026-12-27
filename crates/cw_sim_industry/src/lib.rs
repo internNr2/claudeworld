@@ -4,8 +4,9 @@
 //! component in microseconds per tick and never touches its cells again. Compiled components
 //! are placed in the world ([`MicroDeviceWorld`]), powered by generator buses or a bench
 //! battery, wired into circuits, and saved with the world. A device with a trip point opens like
-//! a switch once its hot spot gets there and closes again 30 K below. [`compile_tool`] reads the
-//! same grid as a hand tool.
+//! a switch once its hot spot gets there and closes again 30 K below; one with a sensing range
+//! conducts only while a target is near ([`MicroDeviceWorld::set_nearby_targets`]).
+//! [`compile_tool`] reads the same grid as a hand tool.
 
 mod bench;
 mod blueprints;
@@ -26,9 +27,9 @@ pub use bench::{
     BenchReading, BenchSupply, BlackBoxNode, DEFAULT_SOURCE_RESISTANCE_OHM, EnergyLedger,
 };
 pub use blueprints::{
-    BLUEPRINT_CELL_M, Blueprint, THERMAL_RELAY_TRIP_TEMP_K, best_conductor, best_handle,
-    brightest_filament, hardest_rock, heater_element, knife_switch, refractory_insulator,
-    toughest_rock,
+    BEACON_STROBE_TRIP_TEMP_K, BLUEPRINT_CELL_M, Blueprint, PROXIMITY_SENSOR_RANGE_M,
+    THERMAL_RELAY_TRIP_TEMP_K, best_conductor, best_handle, brightest_filament, hardest_rock,
+    heater_element, knife_switch, refractory_insulator, toughest_rock,
 };
 pub use circuit_net::{
     CopperWire, MAX_WIRE_SPAN_M, MicroDeviceId, Pin, PinRef, WIRE_CROSS_SECTION_M2, WIRE_SLACK,

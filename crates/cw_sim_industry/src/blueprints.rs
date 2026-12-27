@@ -1,9 +1,8 @@
-//! Starter components: five circuits on a 1 mm grid and five tools at their world size of 1 cm
+//! Starter components: eight circuits on a 1 mm grid and five tools at their world size of 1 cm
 //! per cell. Materials are chosen by property, never
 //! by name: the conductor is the lowest-resistivity material, the heater element the most
 //! resistive conductor that does not glow, the filament the one with the highest luminous
-//! efficacy and the lamp base and the relay's feet the solid insulator with the highest melting
-//! point. Tool heads are the hardest rock (picks), the toughest rock (axes) or the best conductor
+//! efficacy and every base and foot the solid insulator with the highest melting point. Tool heads are the hardest rock (picks), the toughest rock (axes) or the best conductor
 //! (metal), handles and the whole shovel the wood with the highest tensile strength.
 
 use crate::error::BlueprintError;
@@ -17,6 +16,12 @@ pub const BLUEPRINT_CELL_M: f32 = crate::micro_grid::DEFAULT_CELL_M;
 /// Where the thermal relay opens, K: 147 °C, the range of a kettle's thermostat, far below the
 /// melt of its strip and high enough above any ambient that the whole reset band lies above it.
 pub const THERMAL_RELAY_TRIP_TEMP_K: f32 = 420.0;
+/// Where the beacon strobe opens, K: orange heat, 200 K above the first visible glow and more than
+/// 100 K below the temperature its rods would settle at on 12 V, so that it still gets there behind
+/// a few metres of wire.
+pub const BEACON_STROBE_TRIP_TEMP_K: f32 = 1000.0;
+/// How far the proximity sensor sees, m.
+pub const PROXIMITY_SENSOR_RANGE_M: f32 = 6.0;
 
 /// A starter component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,11 +50,20 @@ pub enum Blueprint {
     ThermalRelay,
     /// A broad blade with raised sides on a handle, all of wood: loose sticks pay for it.
     WoodenShovel,
+    /// A 6.5 m strand of the heater element wound through the whole block above a refractory
+    /// base, between two conductor posts: on 12 V it settles near 600 K.
+    HeaterCoil,
+    /// Eight filament rods in series on a refractory base. A device of it opens at
+    /// [`BEACON_STROBE_TRIP_TEMP_K`] and closes again 30 K below, so it flashes by itself.
+    BeaconStrobe,
+    /// Two conductor pads on a refractory base, joined by an indicator strip. A device of it with
+    /// [`Blueprint::sense_range_m`] set conducts only while a target is that near.
+    ProximitySensor,
 }
 
 impl Blueprint {
     /// Every blueprint, in menu order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::ResistorBar,
         Self::FuseHeater,
         Self::MicroLamp,
@@ -60,14 +74,20 @@ impl Blueprint {
         Self::KnifeSwitch,
         Self::ThermalRelay,
         Self::WoodenShovel,
+        Self::HeaterCoil,
+        Self::BeaconStrobe,
+        Self::ProximitySensor,
     ];
     /// The circuits (with ports) among [`Blueprint::ALL`].
-    pub const CIRCUITS: [Self; 5] = [
+    pub const CIRCUITS: [Self; 8] = [
         Self::ResistorBar,
         Self::FuseHeater,
         Self::MicroLamp,
         Self::KnifeSwitch,
         Self::ThermalRelay,
+        Self::HeaterCoil,
+        Self::BeaconStrobe,
+        Self::ProximitySensor,
     ];
     /// The tools (without ports) among [`Blueprint::ALL`].
     pub const TOOLS: [Self; 5] = [
@@ -91,6 +111,9 @@ impl Blueprint {
             Self::KnifeSwitch => "Knife switch",
             Self::ThermalRelay => "Thermal relay",
             Self::WoodenShovel => "Wooden shovel",
+            Self::HeaterCoil => "Heater coil",
+            Self::BeaconStrobe => "Beacon strobe",
+            Self::ProximitySensor => "Proximity sensor",
         }
     }
 
@@ -98,6 +121,16 @@ impl Blueprint {
     pub fn trip_temp_k(self) -> Option<f32> {
         match self {
             Self::ThermalRelay => Some(THERMAL_RELAY_TRIP_TEMP_K),
+            Self::BeaconStrobe => Some(BEACON_STROBE_TRIP_TEMP_K),
+            _ => None,
+        }
+    }
+
+    /// Within what distance of a target a device built from `self` closes, m (`None`: it is no
+    /// proximity switch).
+    pub fn sense_range_m(self) -> Option<f32> {
+        match self {
+            Self::ProximitySensor => Some(PROXIMITY_SENSOR_RANGE_M),
             _ => None,
         }
     }
@@ -112,6 +145,9 @@ impl Blueprint {
             Self::KnifeSwitch => knife_switch(registry, false),
             Self::ThermalRelay => thermal_relay(registry),
             Self::WoodenShovel => wooden_shovel(registry),
+            Self::HeaterCoil => heater_coil(registry),
+            Self::BeaconStrobe => beacon_strobe(registry),
+            Self::ProximitySensor => proximity_sensor(registry),
             Self::ResistorBar | Self::FuseHeater | Self::MicroLamp => self.build_circuit(registry),
         }
     }
@@ -220,6 +256,128 @@ fn thermal_relay(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintErro
     g.add_port_box(a, (2, 1, 0), (3, 3, 2))?;
     let b = g.add_port("B")?;
     g.add_port_box(b, (29, 1, 19), (30, 3, 21))?;
+    Ok(g)
+}
+
+/// The heater coil: one strand of the heater element, a cell across, runs to and fro through 15
+/// layers above a refractory base, a cell of air around it everywhere.
+///
+/// The length is what 12 V asks for. A strand of cross-section `w^2` and length `L` across `V`
+/// gives off `V^2 w / (4 rho L^2)` per area, and at 600 K a surface sheds about 8 kW/m^2; with the
+/// 9.7e-8 ohm m of the best heater metal that takes some 6.5 m of the thinnest strand (0.6 ohm,
+/// 19 A). A shorter one runs hotter with the inverse square: 1 m would melt.
+fn heater_coil(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    const LAYERS: u8 = 15;
+    const RUNS: u8 = 16;
+    let (near, far) = (3u8, 29u8);
+    let mut g = MicroGrid::new(BLUEPRINT_CELL_M)?;
+    let conductor = Some(best_conductor(registry)?);
+    let element = Some(heater_element(registry)?);
+    g.fill_box(
+        (0, 0, 0),
+        (32, 2, 32),
+        Some(refractory_insulator(registry)?),
+    );
+    // A short post at the lower end of the strand and one as high as the coil at its upper end.
+    g.fill_box((0, 2, 0), (2, 4, 2), conductor);
+    g.fill_box((0, 2, 30), (2, 32, 32), conductor);
+    for layer in 0..LAYERS {
+        let y = 3 + 2 * layer;
+        for run in 0..RUNS {
+            // Every other layer is wound back.
+            let z = if layer % 2 == 0 {
+                2 * run
+            } else {
+                2 * (RUNS - 1 - run)
+            };
+            g.fill_box((near, y, z), (far, y + 1, z + 1), element);
+            // The turn into the next run, or up into the next layer.
+            let x = if run % 2 == 0 { far - 1 } else { near };
+            if run + 1 < RUNS {
+                let between = if layer % 2 == 0 { z + 1 } else { z - 1 };
+                g.set((x, y, between), element)?;
+            } else if layer + 1 < LAYERS {
+                g.set((x, y + 1, z), element)?;
+            }
+        }
+    }
+    // The ends of the strand reach the posts.
+    g.set((near - 1, 3, 0), element)?;
+    g.set((near - 1, 31, 30), element)?;
+    let a = g.add_port("A")?;
+    g.add_port_box(a, (0, 2, 0), (1, 4, 2))?;
+    let b = g.add_port("B")?;
+    g.add_port_box(b, (0, 2, 30), (1, 4, 32))?;
+    Ok(g)
+}
+
+/// The beacon strobe: eight upright filament rods, two rows of four, joined in series by conductor
+/// caps; the first and the last stand on the posts of ports A and B.
+///
+/// The filament's length sets the pace, for the rods warm by `V^2 / (rho L^2 c)` whatever their
+/// thickness: 0.19 m gives about 370 K/s at the start, slow enough that the 30 K between closing
+/// and opening take several frames. Their thickness sets how hot they could get: well past the trip
+/// point, and far below the failure of the filament.
+fn beacon_strobe(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    const ROD: u8 = 4;
+    const RODS: u8 = 8;
+    let mut g = MicroGrid::new(BLUEPRINT_CELL_M)?;
+    let conductor = Some(best_conductor(registry)?);
+    let filament = Some(brightest_filament(registry)?);
+    g.fill_box(
+        (2, 0, 7),
+        (31, 3, 25),
+        Some(refractory_insulator(registry)?),
+    );
+    // Out along the front row and back along the rear one.
+    let foot = |rod: u8| {
+        if rod < RODS / 2 {
+            (4 + 7 * rod, 9)
+        } else {
+            (4 + 7 * (RODS - 1 - rod), 19)
+        }
+    };
+    for rod in 0..RODS {
+        let (x, z) = foot(rod);
+        g.fill_box((x, 6, z), (x + ROD, 30, z + ROD), filament);
+        if rod + 1 < RODS {
+            let (nx, nz) = foot(rod + 1);
+            let y = if rod % 2 == 0 { 30 } else { 4 };
+            g.fill_box(
+                (x.min(nx), y, z.min(nz)),
+                (x.max(nx) + ROD, y + 2, z.max(nz) + ROD),
+                conductor,
+            );
+        }
+    }
+    for (name, rod) in [("A", 0), ("B", RODS - 1)] {
+        let (x, z) = foot(rod);
+        g.fill_box((x, 3, z), (x + ROD, 6, z + ROD), conductor);
+        let port = g.add_port(name)?;
+        g.add_port_box(port, (x, 3, z), (x + 1, 6, z + ROD))?;
+    }
+    Ok(g)
+}
+
+/// The proximity sensor: two sensing pads of the best conductor on a refractory base, joined by an
+/// indicator strip of the heater element. The strip is short and thick, a fraction of a milliohm:
+/// the sensor is a switch and needs a load in series.
+fn proximity_sensor(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    let mut g = MicroGrid::new(BLUEPRINT_CELL_M)?;
+    let conductor = Some(best_conductor(registry)?);
+    let strip = Some(heater_element(registry)?);
+    g.fill_box(
+        (4, 0, 6),
+        (28, 3, 26),
+        Some(refractory_insulator(registry)?),
+    );
+    g.fill_box((6, 3, 8), (12, 6, 24), conductor);
+    g.fill_box((20, 3, 8), (26, 6, 24), conductor);
+    g.fill_box((12, 3, 14), (20, 5, 18), strip);
+    let a = g.add_port("A")?;
+    g.add_port_box(a, (6, 3, 14), (7, 6, 18))?;
+    let b = g.add_port("B")?;
+    g.add_port_box(b, (25, 3, 14), (26, 6, 18))?;
     Ok(g)
 }
 
