@@ -622,6 +622,23 @@ impl PlayerTool {
         ))
     }
 
+    /// The feet of the walking body at the last tick, m; `None` in fly mode.
+    pub fn body_feet_m(&self) -> Option<DVec3> {
+        (!self.is_fly()).then(|| self.player.body().position_m)
+    }
+
+    /// Something strikes the walking player for `damage_hp`: `text` says what, `cue` is heard.
+    pub fn strike(&mut self, damage_hp: f32, text: String, cue: Cue) {
+        self.player.strike(damage_hp);
+        self.cues.push(cue);
+        self.notify(text);
+    }
+
+    /// Shows `text` for a moment.
+    pub fn tell(&mut self, text: String) {
+        self.notify(text);
+    }
+
     /// How far the bare hand reaches, m.
     pub fn hand_reach_m(&self) -> f32 {
         self.tools.hand.reach_m
@@ -879,6 +896,9 @@ impl PlayerTool {
                     let next = next.and_then(|i| self.player.inventory().tools().get(i));
                     let next = next.map_or("your hands", |t| self.tool_name(&t.tool));
                     self.notify(format!("{} broke, now using {next}", self.tool_name(&tool)));
+                }
+                PlayerEvent::Struck { damage_hp } => {
+                    tracing::info!(damage_hp, "the player was struck")
                 }
                 PlayerEvent::Injured {
                     energy_j,
@@ -1677,6 +1697,21 @@ impl SharedPlayer {
     /// See [`PlayerTool::receive`].
     pub fn receive(&self, material: cw_core::ids::MaterialId, mass_mg: u64) {
         self.tool().receive(material, mass_mg);
+    }
+
+    /// See [`PlayerTool::body_feet_m`].
+    pub fn body_feet_m(&self) -> Option<DVec3> {
+        self.tool().body_feet_m()
+    }
+
+    /// See [`PlayerTool::strike`].
+    pub fn strike(&self, damage_hp: f32, text: String, cue: Cue) {
+        self.tool().strike(damage_hp, text, cue);
+    }
+
+    /// See [`PlayerTool::tell`].
+    pub fn tell(&self, text: String) {
+        self.tool().tell(text);
     }
 
     /// See [`PlayerTool::pay_ammo`].

@@ -263,6 +263,8 @@ struct Game {
     ballistics: crate::ballistics::BallisticsTool,
     /// `--set ballistics_demo=1`: the scripted wall that is shot at.
     ballistics_demo: Option<crate::ballistics_demo::BallisticsDemo>,
+    /// `--set mech_demo=1`: the scripted machine before a broken wall.
+    mech_demo: Option<crate::mech_demo::MechDemo>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -991,6 +993,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || crate::industry_demo::KEYS.contains(&key.as_str())
             || crate::hearth_demo::KEYS.contains(&key.as_str())
             || crate::ballistics_demo::KEYS.contains(&key.as_str())
+            || crate::mech_demo::KEYS.contains(&key.as_str())
             || crate::workbench::KEYS.contains(&key.as_str())
             || crate::night_lights::KEYS.contains(&key.as_str())
             || crate::micro_world::KEYS.contains(&key.as_str())
@@ -1357,7 +1360,13 @@ impl Game {
             None => None,
         };
         let ballistics = start_ballistics(&registry, setup.config.seed)?;
-        sim.set_after_tick(ballistics.after_tick(&player, animals.as_ref()))?;
+        let hook = ballistics.after_tick(&player, animals.as_ref());
+        sim.set_after_tick(crate::hostiles::after_tick(
+            hook,
+            &player,
+            animals.as_ref(),
+            &registry,
+        ))?;
         let nature = crate::nature::NatureSaver::new(
             &dir,
             plants.as_ref().map(|p| p.handle.clone()),
@@ -1441,6 +1450,7 @@ impl Game {
             ballistics_demo: crate::ballistics_demo::BallisticsDemo::from_overrides(
                 &opts.overrides,
             ),
+            mech_demo: crate::mech_demo::MechDemo::from_overrides(&opts.overrides),
             industry,
             hydro,
             atmos,
@@ -1672,7 +1682,13 @@ impl Game {
             _ => None,
         };
         let ballistics = start_ballistics(&registry, SCENE_SEED)?;
-        sim.set_after_tick(ballistics.after_tick(&player, animals.as_ref()))?;
+        let hook = ballistics.after_tick(&player, animals.as_ref());
+        sim.set_after_tick(crate::hostiles::after_tick(
+            hook,
+            &player,
+            animals.as_ref(),
+            &registry,
+        ))?;
         // Industry after the plants; in the lab it stands a working testbench on the pad.
         let industry = match industry_created {
             Some((mut subsystem, mut tool)) => {
@@ -1746,6 +1762,7 @@ impl Game {
             ballistics_demo: crate::ballistics_demo::BallisticsDemo::from_overrides(
                 &opts.overrides,
             ),
+            mech_demo: crate::mech_demo::MechDemo::from_overrides(&opts.overrides),
             industry,
             hydro: None,
             atmos: None,
@@ -2829,6 +2846,7 @@ impl App {
                     world.map(|w| (w, &*game.registry)),
                     &mut fauna,
                 );
+                smooth.set_fauna_stunned(&animals.stunned_ids());
                 smooth.set_fauna(animals.anatomy(), &fauna, dt_s);
                 crate::vegetation::bend_actors(feet, &fauna, animals.anatomy(), &mut bend);
                 // Shrubs and saplings to hide in and browse at (the scatter rules say which).
@@ -2918,6 +2936,23 @@ impl App {
                 l.emit(event);
             }
         }
+        if let Some(l) = lease.as_mut()
+            && let Some(demo) = game.mech_demo.as_mut()
+            && let Some(animals) = game.animals.as_ref()
+            && game.session.as_ref().is_none_or(Session::settled)
+        {
+            let built = demo.frame(
+                l.world(),
+                &game.registry,
+                &mut game.camera,
+                animals,
+                !game.player.is_fly(),
+                demo_dt_s,
+            );
+            if let Some(event) = built {
+                l.emit(event);
+            }
+        }
         game.ballistics.frame(display_tick, demo_dt_s as f32);
         game.ballistics.append_lights(&mut point_lights);
         if let Some(smooth) = game.renderer.smooth_mut() {
@@ -2937,6 +2972,9 @@ impl App {
             game.workbench.as_mut(),
             &game.player.sculpt_hands(game.lab.is_some()),
         );
+        // The proximity sensors see what lives and what runs, not the player whose they are.
+        let targets = (game.animals.as_ref()).map_or_else(Vec::new, AnimalsTool::positions_m);
+        game.micro.set_nearby_targets(&targets);
         game.micro.step(game.industry.as_ref(), demo_dt_s);
         game.play_sounds(demo_dt_s as f32);
         game.micro.append_lights(&mut point_lights);
@@ -3642,7 +3680,8 @@ impl App {
             && (game.industry_demo.as_ref())
                 .is_none_or(crate::industry_demo::IndustryDemo::shot_ready)
             && (game.hearth_demo.as_ref()).is_none_or(crate::hearth_demo::HearthDemo::shot_ready)
-            && (game.ballistics_demo.as_ref()).is_none_or(|d| d.shot_ready(&game.ballistics));
+            && (game.ballistics_demo.as_ref()).is_none_or(|d| d.shot_ready(&game.ballistics))
+            && (game.mech_demo.as_ref()).is_none_or(crate::mech_demo::MechDemo::shot_ready);
         let screenshot_ready = demo_ready
             && match (self.bench.as_ref(), game.session.as_ref()) {
                 // World benchmark: a frame of the flight (counted from the start of the flight).

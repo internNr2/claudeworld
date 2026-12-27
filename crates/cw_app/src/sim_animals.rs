@@ -669,6 +669,19 @@ impl AnimalsTool {
         }
     }
 
+    /// Ids of the units an EMP hit has disabled, as the renderer knows them.
+    pub fn stunned_ids(&self) -> Vec<u64> {
+        let snap = self.handle.snapshot();
+        let stunned = snap.combat.iter().filter(|c| c.stun_remaining_s > 0.0);
+        stunned.map(|c| c.hitbox.id.0).collect()
+    }
+
+    /// Where the animals and machines stand, m: what a proximity sensor reacts to.
+    pub fn positions_m(&self) -> Vec<[f64; 3]> {
+        let snap = self.handle.snapshot();
+        snap.animals.iter().map(|a| a.pos_m.to_array()).collect()
+    }
+
     /// The species data.
     pub fn registry(&self) -> &Arc<AnimalRegistry> {
         &self.registry

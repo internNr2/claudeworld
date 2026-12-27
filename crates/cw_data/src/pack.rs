@@ -231,7 +231,7 @@ pub(crate) fn ron_files(dir: &Path) -> Result<Vec<PathBuf>, DataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MachineRegistry, MaterialRegistry};
+    use crate::{MachineRegistry, MaterialRegistry, StructureRegistry};
 
     const MANIFEST: &str = r#"(name: "test_pack", display_name: "Test", description: "A test.")"#;
 
@@ -338,12 +338,22 @@ mod tests {
     }
 
     #[test]
-    fn the_example_pack_overrides_the_climate_only() {
+    fn the_example_pack_overrides_the_climate_and_the_ruins_only() {
         let root = crate::assets_dir().join("../packs/earth_2100");
         let pack = DataPack::open(Some(&root)).expect("pack");
         assert_eq!(pack.manifest().expect("manifest").name, "earth_2100");
         assert_eq!(pack.unused_files().expect("files"), Vec::<PathBuf>::new());
         assert_eq!(pack.resolve("climate.ron"), root.join("climate.ron"));
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let density = |path: &Path| {
+            let ruins = StructureRegistry::load_file(path, &materials).expect("structures");
+            assert!(ruins.enabled);
+            ruins.rules.iter().map(|r| r.density_per_km2).sum::<f32>()
+        };
+        let here = pack.resolve("structures.ron");
+        assert_eq!(here, root.join("structures.ron"));
+        let ratio = density(&here) / density(&bundled_dir().join("structures.ron"));
+        assert!((2.5..=3.5).contains(&ratio), "{ratio} times the ruins");
         assert_eq!(
             pack.resolve("machines.ron"),
             bundled_dir().join("machines.ron")

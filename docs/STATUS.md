@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-27 · `main` at Round 11 complete (Stages 1 to 5 merged), Round 12 Stage 1 on `feat/r12-s1-ballistics-destruction` · **1,368 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-27 · `main` at Round 11 complete, Round 12 (Stages 1 to 4B) integrated on `feat/r12-integration` · **1,441 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -63,13 +63,20 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 - **Round 11, Stage 4:** a living soundscape, still without audio files: leaves rustle with the wind and the foliage around the ears, crickets sing on mild dry evenings, birds call in the woods by day (most with a low sun), an owl hoots on calm nights, caves drip with echoes (`AmbientScheduler` in `cw_audio`, deterministic; silent when muted or scripted).
 - **Round 11, Stage 5:** the sun of a persistent world follows the climate's clock through dawn, noon, dusk and night (`day_sun.rs`; `--sun` and the debug sliders pin it); wood laid by hand is drawn in the smooth renderer (`PLACED_STATE_BIT`), natural trees still only once; no rain or snow under roofs and in caves (`roof.rs`); with the atmosphere simulation off the open air refills the oxygen store and only water takes the breath.
 
-### Tools of Destruction (Round 12)
-- **Round 12, Stage 1:** projectiles from `projectiles.ron` (slung stone, kinetic slug, EMP bolt) with gravity and drag, swept through every voxel so nothing is tunnelled through (`ProjectileWorld` in `cw_game`, 120 Hz, deterministic); ragged craters gated by hardness that feed the structural simulation, so shooting out a pillar brings down what stood on it; animals bear wounds; tracers, sparks, flashes and five procedural sounds; `T` / `Shift+T`, `--set ballistics_demo=1`.
+### Ruins, Machines & Extremes (Round 12)
+- **Round 12, Stage 1:** projectiles from `projectiles.ron` (slung stone, kinetic slug, EMP bolt) with gravity and drag, swept through every voxel so nothing is tunnelled through (`ProjectileWorld` in `cw_game`, 120 Hz, deterministic); ragged craters gated by hardness that feed the structural simulation, so shooting out a pillar brings down what stood on it; tracers, sparks, flashes and five procedural sounds; `T` / `Shift+T`, `--set ballistics_demo=1`.
+- **Round 12, Stage 2A:** weathered ruins stamped into the terrain at generation from `structures.ron` (foundations, bunkers, watchtowers, broken pillars): at most one per 64 m cell, on dry level ground, a pure function of the seed.
+- **Round 12, Stage 2B:** mechanical hostiles as data (`stalker_hound` in `animals.ron`): patrol, pursuit, strikes, health, EMP stun and salvage; armoured skinned mesh with a glowing visor that flickers out when stunned.
+- **Round 12, Stage 3:** data packs (`--pack packs/earth_2100`); a stone-ring `campfire` for the first night (`MachineRole::Hearth`); smoke and steam stop at ceilings; felled logs that return to the voxel grid are drawn.
+- **Round 12, Stage 4A:** heatwaves, superstorms and droughts of 2 to 5 game days from the seed (`extremes` in `cw_sim_climate`), with exact water books.
+- **Round 12, Stage 4B:** `HeaterCoil`, `BeaconStrobe` (flashes by itself) and `ProximitySensor` micro-blueprints.
+- **Round 12, integration:** projectiles take health from animals and machines (`hitboxes`, `apply_damage`; a machine rings of metal, a pulse only harms machines and stuns them); hounds hunt a walking player, their strikes hurt, and their salvage goes into the pack (`hostiles.rs`); placed proximity sensors react to animals and machines within 6 m, not to the player; `structures.ron` and `projectiles.ron` read through the data pack, and `earth_2100` has three times the ruins; `--set mech_demo=1`.
 
 ---
 
 ## Known Open Loops & Future Candidates
-- Projectile craters remove their mass from the world, and a thrown stone is gone (`ImpactKind::Voxel::carved_voxels` lists what was carved, for rubble later); falling debris is not hit by projectiles; EMP hits are reported but no machine reacts to them yet.
-- Wood laid before Round 11 Stage 5 carries no placed mark and stays invisible in the smooth renderer until it is laid again; so do logs of felled trees that return to the voxel grid (ADR 0009).
-- Smoke and steam of machines are drawn through roofs.
+- Hostile machines only appear where a scene or the Lab spawns them: nothing places them at the ruins of a world yet. They notice the player by distance alone, also through walls.
+- Projectile craters remove their mass from the world, and a thrown stone is gone (`ImpactKind::Voxel::carved_voxels` lists what was carved, for rubble later); falling debris is not hit by projectiles.
+- The extreme events have no place in the HUD and no section of their own in `packs/earth_2100/climate.ron` (it runs on the defaults of `ExtremesConfig`).
+- Wood laid before Round 11 Stage 5 carries no placed mark and stays invisible in the smooth renderer until it is laid again.
 - Expand `assets/data/` scientific catalog (more plant/tree species inspired by MIT `ProcThreeTree`, minerals/alloys, chemistry chains, fauna).

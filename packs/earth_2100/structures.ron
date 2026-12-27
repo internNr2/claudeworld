@@ -1,0 +1,53 @@
+// Ruins of the pack: a drowned and abandoned century left about three times as many of them as
+// `assets/data/structures.ron`, more decayed, with the pillars of public buildings among them.
+// Replaces that file as a whole; the format is described there. Give the pack worlds of its own:
+// other densities move the ruins of chunks that were not generated yet.
+(
+    enabled: true,
+    rules: [
+        (
+            name: "stone_foundation",
+            kind: Foundation,
+            wall_material: "limestone",
+            floor_material: "sandstone",
+            footprint_m: (5.0, 12.0),
+            height_m: (0.6, 2.2),
+            decay: 0.6,
+            density_per_km2: 16.0,
+            max_slope_deg: 18.0,
+        ),
+        (
+            name: "bunker_shell",
+            kind: BunkerShell,
+            wall_material: "granite",
+            floor_material: "granite",
+            footprint_m: (5.0, 10.0),
+            height_m: (2.7, 3.4),
+            decay: 0.45,
+            density_per_km2: 12.0,
+            max_slope_deg: 16.0,
+        ),
+        (
+            name: "watchtower_ruin",
+            kind: Watchtower,
+            wall_material: "limestone",
+            floor_material: "limestone",
+            footprint_m: (4.0, 6.0),
+            height_m: (7.0, 14.0),
+            decay: 0.55,
+            density_per_km2: 10.0,
+            max_slope_deg: 18.0,
+        ),
+        (
+            name: "broken_colonnade",
+            kind: BrokenPillars,
+            wall_material: "limestone",
+            floor_material: "sandstone",
+            footprint_m: (6.0, 12.0),
+            height_m: (2.0, 4.5),
+            decay: 0.6,
+            density_per_km2: 4.0,
+            max_slope_deg: 14.0,
+        ),
+    ],
+)

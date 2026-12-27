@@ -14,6 +14,7 @@
 //! - [`PlayerEvent::Landed`] (injurious): `max_hp x (v - v_injury) / (v_lethal - v_injury)`.
 //! - [`PlayerEvent::Injured`] `Impact`: `max_hp x damage_fraction` per event; each event is a
 //!   separate blow.
+//! - [`PlayerEvent::Struck`]: its hit points, as a blow.
 //! - [`PlayerEvent::Injured`] `Crush`: A2 reports the crush every tick while a body pins the
 //!   player. Charging each report as a blow would count one pin dozens of times, so a pin is one
 //!   *episode*: the damage of an episode is that of its strongest tick (the increase over the
@@ -543,6 +544,9 @@ impl Life {
                     ..
                 } => {
                     step.damage_hp[Hazard::Impact.index()] += max_hp * f64::from(damage_fraction);
+                }
+                PlayerEvent::Struck { damage_hp } => {
+                    step.damage_hp[Hazard::Impact.index()] += f64::from(damage_hp);
                 }
                 PlayerEvent::Injured {
                     damage_fraction,

@@ -17,6 +17,7 @@ mod far_trees;
 mod fell_demo;
 mod gpu_bench;
 mod hearth_demo;
+mod hostiles;
 mod hud_demo;
 mod industry_demo;
 mod lab;
@@ -28,6 +29,7 @@ mod machine_build;
 mod machine_links;
 mod machine_ops;
 mod machine_visuals;
+mod mech_demo;
 mod micro_sculpt;
 mod micro_wiring;
 mod micro_world;
@@ -142,7 +144,9 @@ claudeworld [options]
                              3: a campfire in it)
                              T shoots or throws the projectile in hand, Shift+T takes the next (a walking
                              player pays its ammo_tag, see projectiles.ron); ballistics_demo=1 builds a wall of
-                             stone and wood ahead of the camera and shoots at it
+                             stone and wood ahead of the camera and shoots at it; mech_demo=1 puts a hostile
+                             machine before a broken wall ahead of the camera (2: stunned; with --survival it
+                             attacks)
                              body: at a fire within 4 m C roasts food; weather_rain=0..1 also wets the player
                              saved in the world directory now and then and on exit: plants_state.ron,
                              animals_state.ron, player.ron; audio_settings.ron when the sound settings change

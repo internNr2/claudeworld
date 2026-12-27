@@ -3,9 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The bundled climate data.
 /// Largest shift of the mean temperature, K (a unit mistake guard).
 const MAX_OFFSET_K: f64 = 30.0;
+/// The bundled climate data.
 const BUNDLED: &str = include_str!("../../../assets/data/climate.ron");
 
 /// Errors loading or checking the climate data.

@@ -179,7 +179,7 @@ impl ProjectileRegistry {
 
     /// Loads `assets/data/projectiles.ron`.
     pub fn load_bundled(materials: &MaterialRegistry) -> Result<Self, ProjectilesError> {
-        let path = crate::assets_dir().join("data").join("projectiles.ron");
+        let path = crate::data_path("projectiles.ron");
         Self::load_file(&path, materials)
     }
 

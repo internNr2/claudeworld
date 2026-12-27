@@ -109,6 +109,11 @@ pub enum PlayerEvent {
         /// What hurt the player.
         cause: InjuryCause,
     },
+    /// A creature or machine struck the player.
+    Struck {
+        /// Health points it takes.
+        damage_hp: f32,
+    },
     /// The body landed. `injurious` when the speed is above the data's fall injury speed.
     Landed {
         /// Vertical speed at contact in m/s.
@@ -723,6 +728,17 @@ impl Player {
                 self.life_events.push(e);
             }
         }
+    }
+
+    /// A creature or machine strikes the player for `damage_hp` health points, charged at the next
+    /// [`Player::live`]. Nothing happens in fly mode, nor for a number that is not positive.
+    pub fn strike(&mut self, damage_hp: f32) {
+        if self.mode != Mode::Survival || !(damage_hp.is_finite() && damage_hp > 0.0) {
+            return;
+        }
+        let e = PlayerEvent::Struck { damage_hp };
+        self.events.push(e.clone());
+        self.life_events.push(e);
     }
 
     /// One 20 Hz tick. Does nothing in fly mode. `bodies` are the rigid bodies near the player

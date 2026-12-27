@@ -168,8 +168,14 @@ fn shot(
     })
 }
 
+/// The first material with `tag`.
+pub(crate) fn tagged(registry: &MaterialRegistry, tag: &str) -> Option<MaterialId> {
+    let has = |m: &cw_data::Material| m.tags.iter().any(|t| t == tag);
+    registry.iter().find(|(_, m)| has(m)).map(|(id, _)| id)
+}
+
 /// Brings a camera that hovers down to eye height over the ground. Returns whether it moved.
-fn stand(world: &VoxelWorld, camera: &mut FlyCamera) -> bool {
+pub(crate) fn stand(world: &VoxelWorld, camera: &mut FlyCamera) -> bool {
     let voxel_m = f64::from(VOXEL_SIZE_M);
     let eye = (camera.position_m / voxel_m).floor().as_ivec3();
     let air = (0..HOVER).take_while(|&down| world.get(VoxelPos(eye - IVec3::Y * down)).is_air());
@@ -188,11 +194,7 @@ fn build_wall(
     registry: &MaterialRegistry,
     camera: &FlyCamera,
 ) -> Option<SimEvent> {
-    let tagged = |tag: &str| {
-        let has = |m: &cw_data::Material| m.tags.iter().any(|t| t == tag);
-        registry.iter().find(|(_, m)| has(m)).map(|(id, _)| id)
-    };
-    let (stone, wood) = (tagged("stone")?, tagged("wood")?);
+    let (stone, wood) = (tagged(registry, "stone")?, tagged(registry, "wood")?);
     let voxel_m = f64::from(VOXEL_SIZE_M);
     let mut changed: Option<VoxelBox> = None;
     let top = (camera.position_m.y / voxel_m).floor() as i32 + OVER_EYE;
@@ -219,7 +221,7 @@ fn build_wall(
 }
 
 /// Fills the air under `top` down to the ground.
-fn build_column(
+pub(crate) fn build_column(
     world: &mut VoxelWorld,
     registry: &MaterialRegistry,
     top: IVec3,

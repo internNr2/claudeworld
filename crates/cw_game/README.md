@@ -76,3 +76,5 @@ Game rules above the simulations (PLAN section 6, `docs/milestones/M6.md`, ADR 0
 - A hit on a voxel carves a ragged crater out of what is no harder than `penetration_mohs`. `ImpactKind::Voxel::carved_voxels` lists what was removed and `ImpactEvent::carved_region()` is the box for `SimEvent::VoxelsRemoved`; the world marks the chunks dirty itself. Hits on a hitbox carry damage, impulse and `is_emp`; the caller applies them.
 - **The carved mass leaves the world** (like the debug brush); `carved_voxels` is there for whoever wants to turn it into rubble.
 - `line_of_fire_m`: distance to the first voxel in the way. Tests: `tests/ballistics.rs`.
+
+**Strikes (R12 integration).** `Player::strike(damage_hp)`: a creature or machine hits the walking player; the health points come off at the next `live` (`Hazard::Impact`, `PlayerEvent::Struck`).

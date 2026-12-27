@@ -84,6 +84,8 @@ pub struct MicroWorldTool {
     switch_grids: Option<(u64, u64, Arc<MicroDeviceMesh>)>,
     /// The grids of the blueprints that open of their own heat, and where they do, K.
     trip_grids: BTreeMap<u64, f32>,
+    /// The grids of the proximity switches, and how far they sense, m.
+    sense_grids: BTreeMap<u64, f32>,
     /// What there is to hear of the devices, their sculpting and wiring, until the app plays it.
     pub cues: Vec<Cue>,
     /// Last placement or fuse message, for the panel.
@@ -120,7 +122,8 @@ impl MicroWorldTool {
         let demo = demo_value >= 0.5;
         let stock = WireStock::from_registry(&registry).ok();
         let switch_grids = switch_grids(&registry);
-        let trip_grids = trip_grids(&registry);
+        let trip_grids = grids_with(&registry, Blueprint::trip_temp_k);
+        let sense_grids = grids_with(&registry, Blueprint::sense_range_m);
         Self {
             world,
             registry,
@@ -136,6 +139,7 @@ impl MicroWorldTool {
             salvage_mg: 0,
             switch_grids,
             trip_grids,
+            sense_grids,
             cues: Vec::new(),
             status,
         }
@@ -147,7 +151,7 @@ impl MicroWorldTool {
     }
 
     /// Places a compiled component at `pose` on `supply`; returns its id. One built from a
-    /// blueprint with a trip point gets it.
+    /// blueprint with a trip point or a sensing range gets it.
     pub fn place(
         &mut self,
         part: (Arc<MicroGrid>, Arc<CompiledBlackBox>, Arc<MicroMesh>),
@@ -156,14 +160,14 @@ impl MicroWorldTool {
     ) -> u32 {
         let (grid, compiled, mesh) = part;
         let id = self.world.place(grid, compiled, mesh, pose, supply);
-        self.set_trip(id);
+        self.set_switching(id);
         self.dirty = true;
         tracing::info!(id, pos = ?pose.pos_m, "micro-device placed");
         id
     }
 
-    /// Swaps the component of device `id` (its supply and switch stay, its trip point follows the
-    /// new grid).
+    /// Swaps the component of device `id` (its supply and switch stay, its trip point and
+    /// sensing range follow the new grid).
     pub fn replace(
         &mut self,
         id: u32,
@@ -172,14 +176,21 @@ impl MicroWorldTool {
     ) -> bool {
         self.dirty = true;
         let replaced = self.world.replace(id, part, pose);
-        self.set_trip(id);
+        self.set_switching(id);
         replaced
     }
 
-    /// Gives device `id` the trip point of the blueprint its grid is.
-    fn set_trip(&mut self, id: u32) {
+    /// Tells the proximity sensors where the living and the running things are now, world m.
+    pub fn set_nearby_targets(&mut self, positions_m: &[[f64; 3]]) {
+        self.world.set_nearby_targets(positions_m);
+    }
+
+    /// Gives device `id` the trip point and the sensing range of the blueprint its grid is.
+    fn set_switching(&mut self, id: u32) {
         if let Some(d) = self.world.device_mut(id) {
-            d.trip_temp_k = self.trip_grids.get(&d.grid.content_hash()).copied();
+            let grid = d.grid.content_hash();
+            d.trip_temp_k = self.trip_grids.get(&grid).copied();
+            d.sense_range_m = self.sense_grids.get(&grid).copied();
         }
     }
 
@@ -633,12 +644,16 @@ fn switch_grids(registry: &MaterialRegistry) -> Option<(u64, u64, Arc<MicroDevic
     Some((closed, open, Arc::new(mesh)))
 }
 
-/// Content hashes of the grids that trip, as built and as the sculpting seats them.
-fn trip_grids(registry: &MaterialRegistry) -> BTreeMap<u64, f32> {
+/// Content hashes of the grids of the blueprints that have a `property`, as built and as the
+/// sculpting seats them, with its value.
+fn grids_with(
+    registry: &MaterialRegistry,
+    property: impl Fn(Blueprint) -> Option<f32>,
+) -> BTreeMap<u64, f32> {
     let grids = Blueprint::ALL.into_iter().filter_map(|bp| {
-        let trip_k = bp.trip_temp_k()?;
+        let value = property(bp)?;
         let grid = bp.build(registry).ok()?;
-        Some([&grid, &grid.seated()].map(|g| (g.content_hash(), trip_k)))
+        Some([&grid, &grid.seated()].map(|g| (g.content_hash(), value)))
     });
     grids.flatten().collect()
 }
@@ -748,6 +763,46 @@ mod tests {
         assert_eq!(trip(&tool, id), None);
         assert!(tool.replace(id, part(relay), pose));
         assert_eq!(trip(&tool, id), relay.trip_temp_k());
+    }
+
+    #[test]
+    fn a_placed_proximity_sensor_lights_the_lamp_when_a_target_comes_near() {
+        let reg = Arc::new(MaterialRegistry::load_bundled().expect("materials"));
+        let mut tool = MicroWorldTool::new(Arc::clone(&reg), None, &[]);
+        let supply = BenchSupply {
+            emf_v: DEMO_LAMP_V,
+            source_resistance_ohm: 0.02,
+        };
+        let mut place = |bp, x_m: f64| {
+            let pose = DevicePose {
+                pos_m: DVec3::new(x_m, 0.0, 0.0),
+                yaw_rad: 0.0,
+                scale_m: DEFAULT_DEVICE_SCALE_M,
+            };
+            tool.place(build_part(bp, &reg).expect("part"), pose, supply)
+        };
+        let sensor = place(Blueprint::ProximitySensor, 0.0);
+        let lamp = place(Blueprint::MicroLamp, 1.0);
+        let device = |tool: &MicroWorldTool, id| tool.world().device(id).expect("placed").clone();
+        assert_eq!(device(&tool, sensor).sense_range_m, Some(6.0));
+        assert_eq!(device(&tool, lamp).sense_range_m, None);
+        let pin = |device, pin| PinRef { device, pin };
+        for (from, to) in [(Pin::B, Pin::A), (Pin::A, Pin::B)] {
+            let wired = tool.connect(pin(sensor, from), pin(lamp, to));
+            wired.expect("wired");
+        }
+        tool.set_power(lamp, true);
+        let mut light_lm = |targets: &[[f64; 3]]| {
+            for _ in 0..100 {
+                tool.set_nearby_targets(targets);
+                tool.step(None, 0.05);
+            }
+            device(&tool, lamp).reading().light_lm
+        };
+        assert_eq!(light_lm(&[]), 0.0, "nobody there");
+        assert_eq!(light_lm(&[[6.5, 0.0, 0.0]]), 0.0, "too far away");
+        assert!(light_lm(&[[40.0, 0.0, 0.0], [5.5, 0.0, 0.0]]) > 100.0);
+        assert_eq!(light_lm(&[[-7.0, 0.0, 0.0]]), 0.0, "gone again");
     }
 
     #[test]

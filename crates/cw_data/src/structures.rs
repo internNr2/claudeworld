@@ -213,12 +213,10 @@ impl StructureRegistry {
         Ok(registry)
     }
 
-    /// Loads and validates `assets/data/structures.ron`.
+    /// Loads and validates `structures.ron` from the active [data pack](crate::pack), else from
+    /// `assets/data`.
     pub fn load_bundled(materials: &MaterialRegistry) -> Result<Self, StructureError> {
-        Self::load_file(
-            &crate::assets_dir().join("data").join("structures.ron"),
-            materials,
-        )
+        Self::load_file(&crate::data_path("structures.ron"), materials)
     }
 
     /// Checks every rule (names, ranges, densities, known materials of a fitting phase).
