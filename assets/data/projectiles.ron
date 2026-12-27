@@ -8,7 +8,7 @@
 //   drag_coeff         k of the quadratic drag dv/dt = -k |v| v, in 1/m
 //                      (k = 0.5 rho_air c_d A / m; a sphere has c_d of about 0.47).
 //   gravity_scale      share of 9.81 m/s2 that pulls on it (0 flies straight).
-//   damage             hit points taken from what it hits.
+//   damage             hit points taken from what it hits (an EMP hit only harms machines).
 //   penetration_mohs   hardest material a hit breaks out, below 10: Mohs 10 withstands everything.
 //   crater_radius_m    reach of the crater around the hit, 0..=2 (a voxel is 0.1 m).
 //   tracer_color_srgb  colour of the tracer, the sparks and the flash.
@@ -60,7 +60,7 @@
             muzzle_speed_m_s: 85.0,
             drag_coeff: 0.0005,
             gravity_scale: 0.1,
-            damage: 120.0,
+            damage: 12.0, // it disables a machine (`emp_stun_s` in animals.ron) rather than wreck it
             penetration_mohs: 2.5,
             crater_radius_m: 0.08,
             tracer_color_srgb: (70, 190, 255),

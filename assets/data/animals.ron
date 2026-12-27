@@ -24,6 +24,9 @@
 //           browsers (shrub leaves, shoots and saplings make a large share of their diet).
 // Behaviour flags (optional, default false): seeks_shrub_cover (runs for understory cover when
 // fleeing and hides there), browses_shrubs (feeds at the edge of browseable shrubs and saplings).
+// Machines (the `mechanical` flag, with the diet `Nothing`) leave out metabolism, reproduction and elements; they
+// patrol patrol_radius_m around their post. The wilderness places wildlife by diet (herbivores and
+// predators), so a machine only appears where a scene or the Lab spawns it by name.
 (
     species: [
         (
@@ -32,6 +35,7 @@
             display_name: "Rabbit",
             diet: Herbivore,
             adult_mass_kg: 1.8,
+            max_health: 15.0, // health of wildlife: 12 per kg^(1/3)
             birth_mass_kg: 0.05, // [Fe94]
             max_age_days: 600.0, // 5 years of 120 game days
             walk_speed_m_s: 1.5,
@@ -96,6 +100,7 @@
             display_name: "Deer",
             diet: Herbivore,
             adult_mass_kg: 70.0,
+            max_health: 50.0,
             birth_mass_kg: 5.0, // [Ca87]
             max_age_days: 1800.0, // 15 years of 120 game days
             walk_speed_m_s: 1.4,
@@ -160,6 +165,7 @@
             display_name: "Wolf",
             diet: Predator,
             adult_mass_kg: 40.0,
+            max_health: 41.0,
             birth_mass_kg: 0.45, // [Me03]
             max_age_days: 1560.0, // 13 years of 120 game days
             walk_speed_m_s: 1.8,
@@ -214,6 +220,68 @@
                 tail_accent: 0.0,
                 rump_patch: 0.0,
                 coat_roughness: 0.88,
+                gait: Trot,
+            ),
+        ),
+        (
+            // Autonomous patrol quadruped. Game design values (CHECK), sized after the 30 to 50 kg
+            // quadruped robots of the 2020s (0.6 to 0.8 m tall, 1.6 to 3.7 m/s) with room for a
+            // century of progress in speed and armour.
+            name: "stalker_hound",
+            display_name: "Stalker hound",
+            diet: Nothing,
+            adult_mass_kg: 48.0,
+            walk_speed_m_s: 1.6,
+            run_speed_m_s: 8.0, // faster than a sprinting player, slower than a wolf
+            vision_radius_m: 45.0,
+            flee_radius_m: 0.0,
+            mechanical: true,
+            hostile_to_player: true,
+            max_health: 120.0,
+            emp_stun_s: 7.0,
+            emissive_eye_srgb: Some((255, 50, 36)),
+            salvage_drops: [("iron_ingot", 1.5), ("copper", 0.6)],
+            detect_range_m: 32.0,
+            attack_range_m: 1.8,
+            attack_damage: 12.0,
+            attack_interval_s: 1.2,
+            patrol_radius_m: 24.0,
+            body: (
+                length_m: 1.15,
+                width_m: 0.34,
+                height_m: 0.78,
+                body_color_srgb: (58, 62, 68),
+                accent_color_srgb: (96, 100, 106),
+            ),
+            anatomy: (
+                // Long low chassis on slim legs, wedge head carried forward, whip antenna tail.
+                body_length_m: 0.95,
+                shoulder_height_m: 0.76,
+                torso_radius_ratio: 0.14,
+                chest_depth_ratio: 0.15,
+                neck_length_ratio: 0.2,
+                neck_pitch_deg: 24.0,
+                head_length_ratio: 0.33,
+                snout_taper: 0.5,
+                ear_length_ratio: 0.42, // sensor fins
+                ear_width_ratio: 0.4,
+                ear_pitch_deg: 48.0,
+                ear_spread_deg: 14.0,
+                tail_length_ratio: 0.34,
+                tail_radius_ratio: 0.026,
+                tail_pitch_deg: 18.0,
+                leg_upper_ratio: 0.4,
+                leg_lower_ratio: 0.4,
+                leg_thickness_ratio: 0.062,
+                hind_leg_scale: 1.0,
+                antler_scale: 0.0,
+                coat_srgb: (74, 79, 86), // gunmetal armour
+                belly_srgb: (34, 36, 40), // dark joints and undercarriage
+                accent_srgb: (122, 126, 132), // bare plate edges
+                extremity_srgb: (24, 25, 28), // rubber feet, visor housing
+                tail_accent: 0.0,
+                rump_patch: 0.0,
+                coat_roughness: 0.32,
                 gait: Trot,
             ),
         ),

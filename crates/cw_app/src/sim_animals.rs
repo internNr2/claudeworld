@@ -18,8 +18,8 @@ use cw_render_smooth::scatter::UnderstoryCover;
 use cw_sim::ForagePort;
 use cw_sim_animals::locomotion::Terrain;
 use cw_sim_animals::{
-    AnimalId, AnimalSpeciesId, AnimalView, Animals, AnimalsConfig, AnimalsHandle, AnimalsSnapshot,
-    BehaviorState, CullMode, UnderstorySpot,
+    AnimalId, AnimalSpeciesId, AnimalView, Animals, AnimalsConfig, AnimalsHandle, BehaviorState,
+    CullMode, Hitbox, UnderstorySpot,
 };
 use cw_ui::{AnimalsPanelData, AnimalsSpeciesRow};
 use cw_voxel::VoxelWorld;
@@ -485,21 +485,14 @@ fn ray_sphere(
     (along > 0.0 && t <= max_m).then_some(t)
 }
 
-/// What a projectile can hit of the animals: an upright capsule each, as wide as the body is on
-/// average from all sides. They go by the ids of the animals.
-pub fn hitboxes(snapshot: &AnimalsSnapshot, registry: &AnimalRegistry) -> Vec<TargetHitbox> {
-    let hitbox = |a: &AnimalView| {
-        let spec = registry.get(a.species)?;
-        let scale = f64::from(body_scale(a.mass_kg, spec.adult_mass_kg));
-        let half_height_m = 0.5 * f64::from(spec.body.height_m) * scale;
-        Some(TargetHitbox {
-            id: a.id.0,
-            center_m: a.pos_m + DVec3::Y * half_height_m,
-            radius_m: 0.25 * f64::from(spec.body.length_m + spec.body.width_m) * scale,
-            half_height_m,
-        })
-    };
-    snapshot.animals.iter().filter_map(hitbox).collect()
+/// The hit volume of an animal or machine as the projectiles sweep it.
+pub fn target_of(hitbox: &Hitbox) -> TargetHitbox {
+    TargetHitbox {
+        id: hitbox.id.0,
+        center_m: hitbox.center_m,
+        radius_m: hitbox.radius_m,
+        half_height_m: hitbox.half_height_m,
+    }
 }
 
 /// The animals as the app uses them.

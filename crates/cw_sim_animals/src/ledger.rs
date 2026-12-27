@@ -69,9 +69,9 @@ pub struct AnimalStats {
     pub aged: u64,
     /// Animals removed by the Lab or the player.
     pub culled: u64,
-    /// Deaths from wounds.
+    /// Animals killed and machines wrecked by damage.
     #[serde(default)]
-    pub wounded: u64,
+    pub destroyed: u64,
     /// Plant biomass eaten, mg.
     pub grazed_mg: u64,
     /// Water drunk, litres (not booked anywhere: the hydro offers no port for it yet).

@@ -15,9 +15,7 @@ use crate::sim_host::AfterTick;
 use crate::survival::SharedPlayer;
 use cw_audio::SfxKind;
 use cw_core::glam::{DVec3, Vec3};
-use cw_data::{
-    AnimalRegistry, MaterialRegistry, ProjectileDef, ProjectileKind, ProjectileRegistry,
-};
+use cw_data::{MaterialRegistry, ProjectileDef, ProjectileKind, ProjectileRegistry};
 use cw_game::{
     ActorId, BALLISTICS_DT_S, BALLISTICS_STEPS_PER_TICK, FlightSegment, ImpactEvent, ImpactKind,
     ProjectileWorld, TargetHitbox, line_of_fire_m,
@@ -26,7 +24,7 @@ use cw_render::PointLight;
 use cw_render_smooth::SmoothRenderer;
 use cw_render_smooth::ballistic_fx::{BallisticFx, ImpactLook, Tracer};
 use cw_sim::SimEvent;
-use cw_sim_animals::{AnimalId, AnimalsHandle};
+use cw_sim_animals::{AnimalId, AnimalsHandle, Hitbox};
 use cw_voxel::VoxelWorld;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use winit::keyboard::KeyCode;
@@ -71,10 +69,26 @@ pub struct ScriptedShot {
 /// Something to see or hear.
 #[derive(Clone, Debug)]
 enum Note {
-    Shot { def_idx: usize, at_m: DVec3 },
+    Shot {
+        def_idx: usize,
+        at_m: DVec3,
+    },
     Flight(FlightSegment),
-    Impact(ImpactEvent),
-    NoAmmo { def_idx: usize },
+    /// `on_machine`: it struck an armoured body.
+    Impact {
+        hit: ImpactEvent,
+        on_machine: bool,
+    },
+    NoAmmo {
+        def_idx: usize,
+    },
+}
+
+/// A hit of a tick.
+struct Hit {
+    impact: ImpactEvent,
+    /// It struck an armoured body.
+    on_machine: bool,
 }
 
 /// What the player wants.
@@ -159,8 +173,8 @@ impl Range {
         now: f64,
         world: &mut VoxelWorld,
         materials: &MaterialRegistry,
-        targets: impl FnOnce() -> Vec<TargetHitbox>,
-    ) -> Vec<ImpactEvent> {
+        targets: impl FnOnce() -> Vec<Hitbox>,
+    ) -> Vec<Hit> {
         for shot in std::mem::take(&mut self.scripted) {
             self.shoot(now, &shot);
         }
@@ -171,16 +185,19 @@ impl Range {
         } else {
             targets()
         };
+        let volumes: Vec<TargetHitbox> = targets.iter().map(sim_animals::target_of).collect();
         for step in 0..BALLISTICS_STEPS_PER_TICK {
             let at = now + f64::from(step) * STEP_TICKS;
-            let impacts = self.flying.step(world, materials, &targets);
+            let impacts = self.flying.step(world, materials, &volumes);
             for segment in self.flying.segments().to_vec() {
                 self.note(at, Note::Flight(segment));
             }
             for impact in impacts {
                 let when = at + f64::from(impact.share) * STEP_TICKS;
-                self.note(when, Note::Impact(impact.clone()));
-                hits.push(impact);
+                let on_machine = struck_machine(&impact, &targets);
+                let hit = impact.clone();
+                self.note(when, Note::Impact { hit, on_machine });
+                hits.push(Hit { impact, on_machine });
             }
         }
         hits
@@ -257,18 +274,22 @@ impl BallisticsTool {
         let player = player.clone();
         let range = Arc::clone(&self.range);
         let materials = Arc::clone(&self.materials);
-        let animals = animals.map(|a| (a.handle.clone(), Arc::clone(a.registry())));
+        let animals = animals.map(|a| a.handle.clone());
         Box::new(move |world: &mut VoxelWorld, next_tick: u64| {
             let mut events = tick_player(world, next_tick);
             let mut range = lock(&range);
             // The state after this tick is drawn at `next_tick`.
             let now = next_tick.saturating_sub(1) as f64;
             range.pull_trigger(now, world, &materials, |def| player.pay_ammo(def));
-            let hits = range.tick(now, world, &materials, || hitboxes(animals.as_ref()));
+            let hits = range.tick(now, world, &materials, || {
+                animals
+                    .as_ref()
+                    .map_or_else(Vec::new, AnimalsHandle::hitboxes)
+            });
             for hit in &hits {
-                let region = hit.carved_region();
+                let region = hit.impact.carved_region();
                 events.extend(region.map(|region| SimEvent::VoxelsRemoved { region }));
-                wound(animals.as_ref().map(|(handle, _)| handle), hit);
+                pass_on(animals.as_ref(), hit);
             }
             events
         })
@@ -337,7 +358,7 @@ impl BallisticsTool {
                     }
                 }
                 Note::Shot { def_idx, at_m } => self.show_shot(def_idx, at_m),
-                Note::Impact(impact) => self.show_impact(&impact),
+                Note::Impact { hit, on_machine } => self.show_impact(&hit, on_machine),
                 Note::NoAmmo { def_idx } => {
                     let text = self.defs.get(def_idx).map(no_ammo_text);
                     self.toast = text.map(|t| (t, TOAST_S));
@@ -376,7 +397,7 @@ impl BallisticsTool {
         });
     }
 
-    fn show_impact(&mut self, impact: &ImpactEvent) {
+    fn show_impact(&mut self, impact: &ImpactEvent, on_machine: bool) {
         let Some(def) = self.defs.get(impact.def_idx) else {
             return;
         };
@@ -385,6 +406,7 @@ impl BallisticsTool {
                 let struck = self.materials.get(*material);
                 struck.map_or(SfxKind::ImpactSoft, Surface::impact)
             }
+            ImpactKind::Entity { .. } if on_machine => SfxKind::ImpactMetal,
             ImpactKind::Entity { .. } => SfxKind::ImpactSoft,
         };
         self.cues.push(Cue::at(kind, impact.position_m));
@@ -428,22 +450,24 @@ fn no_ammo_text(def: &ProjectileDef) -> String {
     )
 }
 
-type Animals = (AnimalsHandle, Arc<AnimalRegistry>);
-
-fn hitboxes(animals: Option<&Animals>) -> Vec<TargetHitbox> {
-    animals.map_or_else(Vec::new, |(handle, registry)| {
-        sim_animals::hitboxes(&handle.snapshot(), registry)
-    })
+/// Whether `impact` struck a machine among the `targets` (sorted by id).
+fn struck_machine(impact: &ImpactEvent, targets: &[Hitbox]) -> bool {
+    let ImpactKind::Entity { id, .. } = impact.kind else {
+        return false;
+    };
+    targets
+        .binary_search_by_key(&AnimalId(id), |t| t.id)
+        .is_ok_and(|i| targets[i].mechanical)
 }
 
-/// Passes a hit on. An electromagnetic pulse does nothing to an animal.
-fn wound(animals: Option<&AnimalsHandle>, hit: &ImpactEvent) {
+/// Passes a hit on. An electromagnetic pulse does nothing to flesh.
+fn pass_on(animals: Option<&AnimalsHandle>, hit: &Hit) {
     if let ImpactKind::Entity {
         id, damage, is_emp, ..
-    } = hit.kind
-        && let Some(animals) = animals.filter(|_| !is_emp)
+    } = hit.impact.kind
+        && let Some(animals) = animals.filter(|_| hit.on_machine || !is_emp)
     {
-        animals.wound(AnimalId(id), damage);
+        animals.apply_damage(AnimalId(id), damage, is_emp);
     }
 }
 
@@ -566,7 +590,7 @@ mod tests {
         rig.hook = rig.tool.after_tick(&rig.player, Some(&tool));
         let mut sim = Sim::new(7);
         sim.add_subsystem(Box::new(animals), 1);
-        // The biggest one is the easiest to hit; a slug still kills it.
+        // The biggest one is the easiest to hit; slugs still kill it.
         let (species, spec) = (tool.registry().iter())
             .max_by(|a, b| a.1.adult_mass_kg.total_cmp(&b.1.adult_mass_kg))
             .expect("species");
@@ -576,7 +600,7 @@ mod tests {
         sim.tick(&mut rig.world, &rig.materials);
 
         for (kind, dead) in [(ProjectileKind::Emp, 0), (ProjectileKind::Kinetic, 1)] {
-            let target = hitboxes(Some(&(tool.handle.clone(), Arc::clone(tool.registry()))))[0];
+            let target = tool.handle.hitboxes()[0];
             let muzzle_m = target.center_m - DVec3::Z * 2.5;
             rig.tool.shoot(ScriptedShot {
                 def_idx: rig.def(|d| d.kind == kind && d.ammo_tag.is_none()),
@@ -588,7 +612,7 @@ mod tests {
             assert!(rig.draw(1.0e9).contains(&SfxKind::ImpactSoft), "it is hit");
             sim.tick(&mut rig.world, &rig.materials);
             let snapshot = tool.handle.snapshot();
-            assert_eq!(snapshot.stats.wounded, dead, "{kind:?}");
+            assert_eq!(snapshot.stats.destroyed, dead, "{kind:?}");
             assert_eq!(snapshot.animals.is_empty(), dead == 1);
             // The cooldown of the shooter.
             for _ in 0..20 {

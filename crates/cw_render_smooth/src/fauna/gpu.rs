@@ -4,8 +4,8 @@
 //! shared vertex and index buffer. Each frame the animals inside the view or one of the two
 //! nearest shadow cascades are posed on the CPU ([`super::pose`]) and their bone palettes
 //! (current and previous frame, camera relative, 3 x 4 floats per bone) are written to a
-//! storage buffer; the instance buffer then holds one 16-byte record per draw (palette slot,
-//! roughness, brightness, seed), sorted by mesh so each species mesh is one instanced draw in
+//! storage buffer; the instance buffer then holds one 20-byte record per draw (palette slot,
+//! roughness, brightness, seed, optics power), sorted by mesh so each species mesh is one instanced draw in
 //! the main pass and in each shadow cascade.
 
 use super::mesh::{Detail, FaunaVertex, build_mesh};
@@ -13,7 +13,7 @@ use super::{BONES, FaunaInstance, PoseInput, Rig, pose, stride_m};
 use crate::frustum::Frustum;
 use cw_core::glam::{Affine3A, DVec3, Quat, Vec3};
 use cw_data::QuadrupedAnatomy;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const FAUNA_WGSL: &str = include_str!("../../assets/shaders/smooth_fauna.wgsl");
 const FAUNA_SHADOW_WGSL: &str = include_str!("../../assets/shaders/smooth_fauna_shadow.wgsl");
@@ -37,6 +37,7 @@ struct FaunaInstGpu {
     rough: f32,
     tint: f32,
     seed: f32,
+    optics: f32,
 }
 
 /// Where a mesh lives in the shared buffers.
@@ -60,11 +61,26 @@ fn variant(antlers: bool, far: bool) -> usize {
     usize::from(antlers) * 2 + usize::from(far)
 }
 
+/// How far a disabled unit lets its head hang (1 = grazing).
+const SLUMP: f32 = 0.45;
+
+/// Power of the glowing optics, 0 to 1: full, or nearly dead with short sparks while `stunned`.
+fn optics_power(stunned: bool, clock_s: f32) -> f32 {
+    if !stunned {
+        return 1.0;
+    }
+    let spark = (clock_s * 23.0).sin() * (clock_s * 7.3).sin();
+    0.04 + 0.4 * super::ss(0.5, 0.9, spark)
+}
+
 /// Animation state of one animal between frames.
 #[derive(Clone, Debug)]
 struct AnimalState {
     cycle: f32,
+    /// Clock of breathing and idle motion; it stands still while the animal is stunned.
     time_s: f32,
+    /// Clock of the optics.
+    optics_s: f32,
     head_down: f32,
     speed_m_s: f32,
     /// World position and bone transforms (heading applied, not yet camera relative) of the
@@ -141,6 +157,8 @@ pub(crate) struct FaunaGpu {
     instances: Option<wgpu::Buffer>,
     instance_capacity: usize,
     pending: Vec<FaunaInstance>,
+    /// Ids of the units disabled by an EMP hit.
+    stunned: BTreeSet<u64>,
     dt_s: f32,
     states: BTreeMap<u64, AnimalState>,
     frame: u64,
@@ -167,7 +185,7 @@ const VERTEX_ATTRS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
     0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Uint32
 ];
 const INSTANCE_ATTRS: [wgpu::VertexAttribute; 2] =
-    wgpu::vertex_attr_array![4 => Uint32, 5 => Float32x3];
+    wgpu::vertex_attr_array![4 => Uint32, 5 => Float32x4];
 
 fn layouts() -> [wgpu::VertexBufferLayout<'static>; 2] {
     [
@@ -326,6 +344,7 @@ impl FaunaGpu {
             instances: None,
             instance_capacity: 0,
             pending: Vec::new(),
+            stunned: BTreeSet::new(),
             dt_s: 0.0,
             states: BTreeMap::new(),
             frame: 0,
@@ -355,6 +374,11 @@ impl FaunaGpu {
         self.pending.clear();
         self.pending.extend_from_slice(animals);
         self.dt_s = dt_s.clamp(0.0, 0.25);
+    }
+
+    /// Replaces the ids of the disabled units (see `SmoothRenderer::set_fauna_stunned`).
+    pub(crate) fn set_stunned(&mut self, ids: &[u64]) {
+        self.stunned = ids.iter().copied().collect();
     }
 
     fn build_species(&mut self, device: &wgpu::Device, species: &[QuadrupedAnatomy]) {
@@ -468,10 +492,19 @@ impl FaunaGpu {
             let rig = &sp.rig;
             let scale = a.scale.max(0.05);
             let h = mix64(a.id);
+            let stunned = self.stunned.contains(&a.id);
+            let head_down = if a.head_down {
+                1.0
+            } else if stunned {
+                SLUMP
+            } else {
+                0.0
+            };
             let st = self.states.entry(a.id).or_insert_with(|| AnimalState {
                 cycle: unit(h, 8),
                 time_s: 40.0 * unit(h, 24),
-                head_down: if a.head_down { 1.0 } else { 0.0 },
+                optics_s: 0.0,
+                head_down,
                 speed_m_s: a.speed_m_s,
                 prev: None,
                 last_frame: 0,
@@ -483,9 +516,11 @@ impl FaunaGpu {
             st.speed_m_s += (a.speed_m_s - st.speed_m_s) * (dt * 6.0).min(1.0);
             let speed = st.speed_m_s.max(0.0);
             st.cycle = (st.cycle + dt * speed / stride_m(rig, scale, speed)).rem_euclid(1.0);
-            st.time_s += dt;
-            let goal = if a.head_down { 1.0 } else { 0.0 };
-            st.head_down += (goal - st.head_down).clamp(-1.5 * dt, 1.5 * dt);
+            st.optics_s += dt;
+            if !stunned {
+                st.time_s += dt;
+            }
+            st.head_down += (head_down - st.head_down).clamp(-1.5 * dt, 1.5 * dt);
             let rel = (a.pos_m - cam).as_vec3();
             let centre = rel + Vec3::Y * (sp.centre_y_m * scale);
             let r = sp.radius_m * scale;
@@ -534,6 +569,7 @@ impl FaunaGpu {
                 rough: rig.roughness,
                 tint: 0.9 + 0.2 * unit(h, 56),
                 seed: unit(h, 12),
+                optics: optics_power(stunned, st.optics_s),
             };
             if in_main {
                 let far = (dist2 as f32).sqrt() > NEAR_RADII * r;
@@ -724,7 +760,7 @@ mod tests {
 
     #[test]
     fn records_and_palettes_have_the_shader_layout() {
-        assert_eq!(size_of::<FaunaInstGpu>(), 16);
+        assert_eq!(size_of::<FaunaInstGpu>(), 20);
         assert_eq!(size_of::<FaunaVertex>(), 44);
         let m = Affine3A::from_cols_array(&[
             1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
@@ -738,6 +774,19 @@ mod tests {
             let v = r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3];
             assert!((v - q[k]).abs() < 1.0e-5);
         }
+    }
+
+    #[test]
+    fn optics_burn_steadily_and_only_flicker_while_stunned() {
+        let at = |k: u32| k as f32 / 60.0;
+        assert!((0..600).all(|k| optics_power(false, at(k)) == 1.0));
+        let stunned: Vec<f32> = (0..600).map(|k| optics_power(true, at(k))).collect();
+        assert!(stunned.iter().all(|p| (0.0..0.5).contains(p)));
+        let dark = stunned.iter().filter(|p| **p < 0.05).count();
+        assert!(
+            (300..590).contains(&dark),
+            "mostly dark with sparks: {dark}"
+        );
     }
 
     #[test]

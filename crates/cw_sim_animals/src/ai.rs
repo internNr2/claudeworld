@@ -132,6 +132,15 @@ pub fn decide(s: &Senses<'_>, i: usize, rng: &mut Pcg32) -> Decision {
     let cfg = s.cfg;
     let here = xz(a.pos_m);
 
+    // A machine has no needs: it walks from point to point around its post.
+    if sp.spec.mechanical {
+        let goal = match (a.state, a.goal_m) {
+            (BehaviorState::Wander, Some(g)) => g,
+            _ => probe_point(a.home_m, f64::from(sp.spec.patrol_radius_m), rng),
+        };
+        return Decision::to(BehaviorState::Wander, goal);
+    }
+
     // 1. Flee from the nearest animal that hunts us, to shrub cover if it seeks cover; an animal
     //    hidden in cover stays put unless the threat comes close.
     if sp.spec.flee_radius_m > 0.0 {
@@ -228,6 +237,7 @@ fn find_prey(s: &Senses<'_>, i: usize) -> Option<Decision> {
         let d2 = (xz(b.pos_m) - here).length_squared();
         if j != i
             && b.species != a.species
+            && !s.species[b.species.index()].spec.mechanical
             && s.species[b.species.index()].spec.adult_mass_kg <= sp.spec.prey_max_mass_kg
             && d2 <= r * r
         {

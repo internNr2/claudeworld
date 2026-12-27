@@ -2305,6 +2305,12 @@ impl SmoothRenderer {
         self.fauna.set(&self.device, species, animals, dt_s);
     }
 
+    /// Replaces the ids ([`FaunaInstance::id`]) of the units disabled by an EMP hit: their head
+    /// hangs, their idle motion stops and their optics go dark but for a flicker.
+    pub fn set_fauna_stunned(&mut self, ids: &[u64]) {
+        self.fauna.set_stunned(ids);
+    }
+
     /// Binds (or unbinds with `None`) the hydro shallow-water grid. The simulation's GPU buffers
     /// are read directly by the water pass; nothing is copied.
     pub fn set_water_grid(&mut self, device: &wgpu::Device, grid: Option<WaterGrid>) {

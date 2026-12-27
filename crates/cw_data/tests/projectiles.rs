@@ -24,7 +24,7 @@ fn the_bundled_presets_load_and_differ_as_they_should() {
     assert!(slug.muzzle_speed_m_s > emp.muzzle_speed_m_s);
     assert!(emp.muzzle_speed_m_s > stone.muzzle_speed_m_s);
     assert!(slug.crater_radius_m > stone.crater_radius_m);
-    assert!(emp.damage > slug.damage && emp.gravity_scale < 0.5);
+    assert!(emp.damage < slug.damage && emp.gravity_scale < 0.5);
     assert_eq!(reg.index_of("nothing"), None);
 }
 
