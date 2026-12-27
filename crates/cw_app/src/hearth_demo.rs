@@ -1,6 +1,6 @@
 //! `--set hearth_demo=1` (R11 stage 3): a hut around the camera with a burning furnace in it and
 //! raw food in the pack, for pictures of the shelter, the warmth of a fire and the roasting; `=2`
-//! builds the hut of wood. The hut, the charge and the food come from nothing, like the other
+//! builds the hut of wood, `=3` puts a campfire in the wooden hut. The hut, the charge and the food come from nothing, like the other
 //! demos.
 
 use crate::camera::FlyCamera;
@@ -46,6 +46,8 @@ pub struct HearthDemo {
     stage: Stage,
     /// Tag of the material the hut is built of.
     walls: &'static str,
+    /// What burns in it.
+    fire: MachineRole,
 }
 
 impl HearthDemo {
@@ -55,6 +57,11 @@ impl HearthDemo {
         Some(Self {
             stage: Stage::Build,
             walls: if mode >= 1.5 { "wood" } else { "stone" },
+            fire: if mode >= 2.5 {
+                MachineRole::Hearth
+            } else {
+                MachineRole::Furnace
+            },
         })
     }
 
@@ -75,7 +82,7 @@ impl HearthDemo {
         match &mut self.stage {
             Stage::Build => {
                 let defs = industry.definitions();
-                let def = defs.iter().find(|d| d.role == MachineRole::Furnace)?;
+                let def = defs.iter().find(|d| d.role == self.fire)?;
                 let at = place_m(camera, RIGHT_M, AHEAD_M);
                 let spot = find_spot(world, hands.registry, def, at, top_row(camera))?;
                 match machine_ops::build(industry, &def.name, spot.min, hands) {
@@ -97,7 +104,9 @@ impl HearthDemo {
                 industry.handle.snapshot().machine(*id)?;
                 let note = machine_ops::use_machine(industry, *id, hands);
                 tracing::info!("hearth demo: {note}");
-                preheat(industry, *id, START_K);
+                if self.fire == MachineRole::Furnace {
+                    preheat(industry, *id, START_K);
+                }
                 self.stage = Stage::Burn { s: 0.0 };
                 None
             }
@@ -179,6 +188,13 @@ mod tests {
 
     #[test]
     fn the_player_in_the_hut_is_sheltered_and_warm_and_can_roast() {
+        // At a furnace, and at a campfire that needs no iron, clay or tools.
+        for mode in [1.0, 3.0] {
+            shelter_warmth_and_a_roast(mode);
+        }
+    }
+
+    fn shelter_warmth_and_a_roast(mode: f32) {
         let mut rig = Rig::new(None);
         let mut player = test_player(&rig.materials);
         player.attach_machines(rig.tool.bodies());
@@ -193,7 +209,7 @@ mod tests {
         assert!(player.wetness() > 0.0);
         let eye = player.feet_m() + DVec3::new(0.0, 1.65, 0.0);
         let camera = FlyCamera::new(eye, 0.0, -30.0);
-        let set = [(DEMO_KEY.to_owned(), 1.0)];
+        let set = [(DEMO_KEY.to_owned(), mode)];
         let mut demo = HearthDemo::from_overrides(&set).expect("on");
         let materials = Arc::clone(&rig.materials);
         for _ in 0..200 {
@@ -215,13 +231,15 @@ mod tests {
         let furnace = place_m(&camera, RIGHT_M, AHEAD_M) - eye;
         let yaw = furnace.x.atan2(furnace.z) as f32;
         assert_eq!(player.roast_prompt(), None);
-        player.look(yaw, -0.5);
+        player.look(yaw, if mode < 2.5 { -0.5 } else { -0.63 });
         for tick in 61..=70 {
             player.tick(&mut rig.world, tick);
         }
         assert!(player.roast_prompt().is_some());
         // The stack above the body belongs to the furnace, too.
-        player.look(yaw, -0.2);
+        if mode < 2.5 {
+            player.look(yaw, -0.2);
+        }
         for tick in 71..=80 {
             player.tick(&mut rig.world, tick);
         }

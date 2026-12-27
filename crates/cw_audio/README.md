@@ -7,7 +7,7 @@ Procedural spatial audio. Every sound is computed at startup from seeded noise a
   - `update_listener(position_m, forward, up)` and `update_ambience(AmbientAudio, dt_s)`, once per frame.
   - `play_one_shot(kind, position_m, gain, pitch_jitter)` and `play_pitched(..)`: a sound in the world, or in the player's hands without a position.
   - `set_master_volume`, `set_muted` and their getters.
-- `SoundBank`, `BedKind` (looping wind, rain, water, fire, leaves, crickets), `SfxKind` (steps, digging, chopping, sculpting, wiring, machines, sizzling food, birds, owl, cave drips).
+- `SoundBank`, `BedKind` (looping wind, rain, water, fire, leaves, crickets), `SfxKind` (steps, digging, chopping, sculpting, wiring, machines, sizzling food, birds, owl, cave drips, shots, pulses and hits on rock, metal and soft ground).
 - `compute_ambient_gains(&AmbientLevels) -> AmbientGains`: pure mixing of the beds from the weather, the sun, the foliage, the air temperature and the shelter.
 - `AmbientScheduler::step(dt_s, &AmbientLevels) -> Option<AmbientCall>`: when a bird (day, woodland), an owl (night, woodland) or a drip (cave) is heard, from where, how loud and how high. The same seed and steps give the same calls. A muted engine does not step it.
 

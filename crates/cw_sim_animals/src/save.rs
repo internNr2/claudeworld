@@ -58,6 +58,16 @@ struct AnimalSave {
     target: Option<u64>,
     chase_s: f32,
     rest_s: f32,
+    /// `None` in saves from before there was health: undamaged.
+    #[serde(default)]
+    health: Option<f32>,
+    #[serde(default)]
+    stun_remaining_s: f32,
+    #[serde(default)]
+    attack_cooldown_s: f32,
+    /// `None` in saves from before there were machines: where it stands.
+    #[serde(default)]
+    home_m: Option<DVec2>,
     grounded: bool,
 }
 
@@ -107,6 +117,7 @@ impl AnimalsSave {
 /// Whether the numbers of an animal are ones it can live with.
 fn is_sound(a: &Animal) -> bool {
     let share = |v: f32| (0.0..=1.0).contains(&v);
+    let timer = |v: f32| v.is_finite() && v >= 0.0;
     let point = |p: Option<DVec2>| p.is_none_or(DVec2::is_finite);
     a.pos_m.is_finite()
         && a.age_days.is_finite()
@@ -121,6 +132,11 @@ fn is_sound(a: &Animal) -> bool {
         ]
         .iter()
         .all(|v| v.is_finite())
+        && a.health.is_finite()
+        && a.health > 0.0
+        && timer(a.stun_remaining_s)
+        && timer(a.attack_cooldown_s)
+        && a.home_m.is_finite()
         && [a.goal_m, a.food_memory_m, a.water_memory_m]
             .into_iter()
             .all(point)
@@ -147,6 +163,10 @@ impl Animals {
             target: a.target.map(|t| t.0),
             chase_s: a.chase_s,
             rest_s: a.rest_s,
+            health: Some(a.health),
+            stun_remaining_s: a.stun_remaining_s,
+            attack_cooldown_s: a.attack_cooldown_s,
+            home_m: Some(a.home_m),
             grounded: a.grounded,
         });
         let bites = self.pending_prev.iter();
@@ -173,6 +193,7 @@ impl Animals {
             let Some(species) = self.species.iter().position(|i| i.spec.name == s.species) else {
                 return Err(AnimalsSaveError::UnknownSpecies(s.species.clone()));
             };
+            let max_health = self.species[species].spec.max_health;
             let animal = Animal {
                 yaw_rad: s.yaw_rad,
                 walk_phase: s.walk_phase,
@@ -186,10 +207,14 @@ impl Animals {
                 target: s.target.map(AnimalId),
                 chase_s: s.chase_s,
                 rest_s: s.rest_s,
+                stun_remaining_s: s.stun_remaining_s,
+                attack_cooldown_s: s.attack_cooldown_s,
+                home_m: s.home_m.unwrap_or(DVec2::new(s.pos_m.x, s.pos_m.z)),
                 grounded: s.grounded,
                 ..Animal::new(
                     AnimalId(s.id),
                     cw_data::AnimalId(species as u16),
+                    s.health.unwrap_or(max_health),
                     s.pos_m,
                     s.age_days,
                     s.elements_ug,

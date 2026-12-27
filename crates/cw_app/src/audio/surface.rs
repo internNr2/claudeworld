@@ -55,6 +55,16 @@ impl Surface {
         }
     }
 
+    /// The sound of a projectile that hits `m`.
+    pub fn impact(m: &Material) -> SfxKind {
+        match Self::of(m) {
+            _ if m.tags.iter().any(|t| t == "metal") => SfxKind::ImpactMetal,
+            Self::Hard => SfxKind::ImpactRock,
+            Self::Wood => SfxKind::ChopWood,
+            Self::Soft | Self::Foliage | Self::Snow | Self::Water => SfxKind::ImpactSoft,
+        }
+    }
+
     /// The sound of a stroke that takes it away.
     pub fn dig(self) -> SfxKind {
         match self {
@@ -91,6 +101,22 @@ mod tests {
             assert!(!all.is_empty(), "{tag}");
             for m in all {
                 assert_eq!(Surface::of(m), surface, "{} has the tag {tag}", m.name);
+            }
+        }
+    }
+
+    #[test]
+    fn projectiles_ring_on_metal_crack_rock_and_thud_into_earth() {
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        for (tag, kind) in [
+            ("metal", SfxKind::ImpactMetal),
+            ("rock", SfxKind::ImpactRock),
+            ("soil", SfxKind::ImpactSoft),
+            ("wood", SfxKind::ChopWood),
+        ] {
+            let tagged = |m: &&Material| m.tags.iter().any(|t| t == tag);
+            for m in registry.iter().map(|(_, m)| m).filter(tagged) {
+                assert_eq!(Surface::impact(m), kind, "{}", m.name);
             }
         }
     }

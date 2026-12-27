@@ -276,16 +276,12 @@ impl RecipesData {
         Self::parse(&text, path, materials, tools)
     }
 
-    /// Loads `assets/data/recipes.ron`.
+    /// Loads `assets/data/recipes.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled(
         materials: &MaterialRegistry,
         tools: &ToolsData,
     ) -> Result<Self, RecipesError> {
-        Self::load_file(
-            &crate::assets_dir().join("data").join("recipes.ron"),
-            materials,
-            tools,
-        )
+        Self::load_file(&crate::data_path("recipes.ron"), materials, tools)
     }
 
     /// The recipe called `name`.

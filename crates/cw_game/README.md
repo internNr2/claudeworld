@@ -68,3 +68,13 @@ Game rules above the simulations (PLAN section 6, `docs/milestones/M6.md`, ADR 0
 
 - Without an atmosphere (`AirPort` not attached) the player breathes the standard air of the gas data, so the oxygen store refills in the open; with the head under water it drains as before. No gas is taken from or given to the world. With an attached atmosphere nothing changed: a sealed chamber still runs out.
 - `laid_voxel(registry, material)` is the voxel a hand lays: a solid carries `PLACED_STATE_BIT`. Every placement goes through it (hand, brush, death drop, inventory fill).
+
+## R12 stage 1: ballistics
+
+- `ProjectileWorld` (`ballistics.rs`): `fire(def_idx, owner, muzzle_m, dir)` respects the cooldown of each owner; `step(world, materials, targets)` advances everything by `BALLISTICS_DT_S` (1/120 s, `BALLISTICS_STEPS_PER_TICK` = 6 a simulation tick) with gravity and quadratic drag, and returns the `ImpactEvent`s.
+- Each step is swept through every voxel on its way (3D DDA) and against the `TargetHitbox`es (upright capsules), and the nearest hit counts, so nothing is tunnelled through. A shooter does not hit itself.
+- A hit on a voxel carves a ragged crater out of what is no harder than `penetration_mohs`. `ImpactKind::Voxel::carved_voxels` lists what was removed and `ImpactEvent::carved_region()` is the box for `SimEvent::VoxelsRemoved`; the world marks the chunks dirty itself. Hits on a hitbox carry damage, impulse and `is_emp`; the caller applies them.
+- **The carved mass leaves the world** (like the debug brush); `carved_voxels` is there for whoever wants to turn it into rubble.
+- `line_of_fire_m`: distance to the first voxel in the way. Tests: `tests/ballistics.rs`.
+
+**Strikes (R12 integration).** `Player::strike(damage_hp)`: a creature or machine hits the walking player; the health points come off at the next `live` (`Hazard::Impact`, `PlayerEvent::Struck`).

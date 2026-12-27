@@ -21,7 +21,7 @@ fn skin_vertex(m: &FaunaMesh, bones: &[Affine3A; BONES], i: usize) -> (Vec3, Vec
     let v = &m.vertices[i];
     let s = v.skin;
     let (b0, b1, w) = (
-        (s & 255) as usize,
+        (s & 31) as usize,
         ((s >> 8) & 255) as usize,
         ((s >> 16) & 255) as f32 / 255.0,
     );

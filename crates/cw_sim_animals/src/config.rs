@@ -63,6 +63,8 @@ pub struct AnimalsConfig {
     pub grid_cell_m: f64,
     /// No births beyond this many animals.
     pub max_animals: usize,
+    /// Health points an animal recovers per game day (machines do not mend themselves).
+    pub healed_hp_per_day: f32,
     /// How far a fleeing animal that seeks shrub cover looks for it, m.
     pub cover_search_m: f64,
     /// An animal counts as inside cover within the spot's radius plus this, m.
@@ -109,6 +111,7 @@ impl Default for AnimalsConfig {
             search_probes: 16,
             grid_cell_m: 8.0,
             max_animals: 2000,
+            healed_hp_per_day: 10.0,
             cover_search_m: 16.0,
             cover_margin_m: 0.5,
             cover_max_threat_cos: 0.3,

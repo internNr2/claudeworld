@@ -23,6 +23,7 @@ fn quiet(mut cfg: ClimateConfig) -> ClimateConfig {
     cfg.storm.storm_interval_mean_days = 1.0e9;
     cfg.cloudburst.interval_mean_days = 0.0;
     cfg.drought.interval_mean_days = 0.0;
+    cfg.extremes.enabled = false;
     cfg
 }
 

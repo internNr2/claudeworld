@@ -2,9 +2,16 @@
 //! puffs marched in the fragment shader (`vs_plume`, `fs_plume` of `smooth_smoke.wgsl`) in the
 //! box around it, lit like the smoke of the atmosphere window and stopped at the opaque depth.
 //! Without plumes nothing is uploaded or drawn.
+//!
+//! Under a roof a plume rises straight (the wind is outside) and thins out below the ceiling; in
+//! the open it ends where the wind drives it into something. The voxels along its axis are read
+//! once a frame, for the plumes that are drawn only: at most two times 50 each.
 
+use crate::mesher::MaterialTable;
+use crate::roof::clearance_m;
 use bytemuck::{Pod, Zeroable};
 use cw_core::glam::{DVec3, Vec2, Vec3};
+use cw_voxel::VoxelRead;
 
 /// Most plumes drawn at once (the nearest).
 pub const MAX_PLUMES: usize = 16;
@@ -45,8 +52,27 @@ struct PlumeGpu {
     base: [f32; 4],
     /// Lean at the top (x, z) (m), height (m), extinction (1/m).
     shape: [f32; 4],
-    /// Albedo, rise speed (m/s), seed, 0.
+    /// Albedo, rise speed (m/s), seed, height of the ceiling over the foot (m; the height of the
+    /// plume or more: none).
     look: [f32; 4],
+}
+
+impl PlumeGpu {
+    /// Fits the plume under what is over it. `clearance` gives the free height above the foot of
+    /// the plume along a path (the drift at a height), none if nothing is in the way.
+    fn meet_ceiling(&mut self, clearance: impl Fn(&dyn Fn(f32) -> Vec2) -> Option<f32>) {
+        if let Some(free_m) = clearance(&|_| Vec2::ZERO) {
+            [self.shape[0], self.shape[1]] = [0.0; 2];
+            self.look[3] = free_m;
+            return;
+        }
+        let [x, z, height_m, _] = self.shape;
+        // The axis of `pl_density`.
+        let axis = |h: f32| Vec2::new(x, z) * (h / height_m).clamp(0.0, 1.0).powf(1.5);
+        if let Some(free_m) = clearance(&axis) {
+            self.look[3] = free_m;
+        }
+    }
 }
 
 /// The nearest plumes in view, farthest first so that they blend in order.
@@ -55,8 +81,9 @@ fn plan(
     cam: DVec3,
     wind_m_s: [f32; 2],
     visible: impl Fn(Vec3, Vec3) -> bool,
+    clearance: impl Fn(&Plume, &dyn Fn(f32) -> Vec2) -> Option<f32>,
 ) -> Vec<PlumeGpu> {
-    let mut near: Vec<(f64, PlumeGpu)> = plumes
+    let mut near: Vec<(f64, &Plume, PlumeGpu)> = plumes
         .iter()
         .filter(|p| p.is_drawn())
         .filter_map(|p| {
@@ -72,15 +99,21 @@ fn plan(
                 let gpu = PlumeGpu {
                     base: rel.extend(p.radius_m).to_array(),
                     shape: [lean.x, lean.y, p.height_m, p.density_per_m],
-                    look: [p.albedo.clamp(0.0, 1.0), RISE_M_S, seed, 0.0],
+                    look: [p.albedo.clamp(0.0, 1.0), RISE_M_S, seed, p.height_m],
                 };
-                (p.base_m.distance_squared(cam), gpu)
+                (p.base_m.distance_squared(cam), p, gpu)
             })
         })
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));
     near.truncate(MAX_PLUMES);
-    near.into_iter().rev().map(|(_, g)| g).collect()
+    (near.into_iter().rev())
+        .map(|(_, p, mut gpu)| {
+            gpu.meet_ceiling(|path| clearance(p, path));
+            gpu
+        })
+        .filter(|gpu| gpu.look[3] > 0.0)
+        .collect()
 }
 
 /// Pipeline, uniform and list of the plumes.
@@ -172,10 +205,13 @@ impl PlumeGpuState {
         self.plumes.extend_from_slice(plumes);
     }
 
-    /// Uploads the plumes in view; returns whether there are any.
-    pub(crate) fn prepare(
+    /// Uploads the plumes in view, kept under the roofs of `world`; returns whether there are any.
+    #[allow(clippy::too_many_arguments)] // one frame's inputs
+    pub(crate) fn prepare<W: VoxelRead + ?Sized>(
         &mut self,
         queue: &wgpu::Queue,
+        world: &W,
+        table: &MaterialTable,
         cam: DVec3,
         wind_m_s: [f32; 2],
         enabled: bool,
@@ -185,7 +221,9 @@ impl PlumeGpuState {
         if !enabled || self.plumes.is_empty() {
             return false;
         }
-        let gpu = plan(&self.plumes, cam, wind_m_s, visible);
+        let gpu = plan(&self.plumes, cam, wind_m_s, visible, |p, path| {
+            clearance_m(world, table, p.base_m, p.height_m, path)
+        });
         if !gpu.is_empty() {
             queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&gpu));
         }
@@ -224,6 +262,50 @@ mod tests {
         }
     }
 
+    /// Nothing overhead.
+    fn open(_: &Plume, _: &dyn Fn(f32) -> Vec2) -> Option<f32> {
+        None
+    }
+
+    #[test]
+    fn smoke_stays_under_the_roof_over_its_chimney() {
+        let reg = cw_data::MaterialRegistry::load_bundled().expect("materials");
+        let table = MaterialTable::from_registry_opts(&reg, true);
+        let wood = (0..reg.len()).find(|&i| table.is_wood(i)).expect("wood");
+        let laid = cw_voxel::Voxel::placed(cw_core::ids::MaterialId(wood as u16));
+        let p = cw_core::coords::VoxelPos::new;
+        let bounds = cw_voxel::VoxelBounds::new(p(0, 0, 0), p(320, 320, 320));
+        let mut world = cw_voxel::VoxelWorld::new(bounds);
+        // A roof of 6 x 6 m, its underside at 5 m.
+        world.fill_box(p(100, 50, 100), p(160, 51, 160), laid);
+        let smoke = |x: f64, y: f64, wind| {
+            let plume = Plume {
+                base_m: DVec3::new(x, y, 13.0),
+                ..at(0.0)
+            };
+            let clear = |q: &Plume, path: &dyn Fn(f32) -> Vec2| {
+                clearance_m(&world, &table, q.base_m, q.height_m, path)
+            };
+            plan(&[plume], DVec3::ZERO, wind, |_, _| true, clear)
+        };
+        let gale = [8.0, 0.0];
+        // Inside: straight up in any wind, and gone at the ceiling.
+        let inside = smoke(13.0, 3.5, gale)[0];
+        assert!((inside.look[3] - 1.5).abs() < 1.0e-3, "{inside:?}");
+        assert_eq!(inside.shape[..2], [0.0, 0.0]);
+        // Too low to reach it, over it, beside it: the whole plume, leaning.
+        for (x, y) in [(13.0, 1.5), (13.0, 5.2), (17.0, 3.5)] {
+            let free = smoke(x, y, gale)[0];
+            assert_eq!(free.look[3], 3.0, "{x} {y}");
+            assert!(free.shape[0] > 1.0);
+        }
+        // Beside it in the wind that blows it in under the eaves: it ends there.
+        let blown = smoke(9.8, 3.5, gale)[0];
+        assert!((blown.look[3] - 1.5).abs() < 1.0e-3 && blown.shape[0] > 1.0);
+        // An outlet inside the roof smokes nowhere.
+        assert!(smoke(13.0, 5.05, [0.0; 2]).is_empty());
+    }
+
     #[test]
     fn the_nearest_plumes_in_view_are_drawn_far_ones_first() {
         let cam = DVec3::new(500.0, 20.0, 0.0);
@@ -236,16 +318,16 @@ mod tests {
             height_m: f32::NAN,
             ..at(1.5)
         });
-        let gpu = plan(&plumes, cam, [0.0; 2], |_, _| true);
+        let gpu = plan(&plumes, cam, [0.0; 2], |_, _| true, open);
         assert_eq!(gpu.len(), MAX_PLUMES);
         assert_eq!(gpu[0].base[2], MAX_PLUMES as f32 - 1.0);
         assert_eq!(gpu[MAX_PLUMES - 1].base, [0.0, 0.0, 0.0, 0.1]);
-        assert!(plan(&plumes, cam, [0.0; 2], |_, _| false).is_empty());
+        assert!(plan(&plumes, cam, [0.0; 2], |_, _| false, open).is_empty());
     }
 
     #[test]
     fn the_wind_leans_a_plume_over_but_never_lays_it_down() {
-        let lean = |wind| plan(&[at(0.0)], DVec3::ZERO, wind, |_, _| true)[0].shape;
+        let lean = |wind| plan(&[at(0.0)], DVec3::ZERO, wind, |_, _| true, open)[0].shape;
         assert_eq!(lean([0.0, 0.0])[..2], [0.0, 0.0]);
         let breeze = lean([1.0, 0.0]);
         assert!(breeze[0] > 0.5 && breeze[1] == 0.0);

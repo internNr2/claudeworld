@@ -1,5 +1,6 @@
 //! Data-driven registries. Game content (materials today; gases, reactions and species later)
-//! lives in RON files under `assets/data/` and is loaded and validated here.
+//! lives in RON files under `assets/data/` and is loaded and validated here. A data pack
+//! ([`pack`]) can replace any of the files.
 
 pub mod animal;
 pub mod clouds;
@@ -8,13 +9,16 @@ pub mod gas;
 pub mod machine;
 pub mod material;
 pub mod needs;
+pub mod pack;
 pub mod plant;
 pub mod player;
+pub mod projectiles;
 pub mod reaction;
 pub mod recipes;
 pub mod registry;
 pub mod scatter;
 pub mod stamp;
+pub mod structures;
 pub mod texture_set;
 pub mod tools;
 
@@ -38,12 +42,17 @@ pub use needs::{
     ActivityFactors, AirData, ExposureData, FoodData, HealthData, HeatData, MetabolismData,
     NeedsData, ReserveData, SmokeData, ToxinData, WaterData,
 };
+pub use pack::{DataPack, PackError, PackManifest, data_path};
 pub use plant::{
     BarkStyle, CELL_AREA_M2, GrowthForm, PlantMorphology, PlantRegistry, PlantSpecies, PlantsError,
     PlantsFile, PollutionData, SoilData, SpeciesId,
 };
 pub use player::{
     BodyData, CarryData, DebrisData, InjuryData, MovementData, PlayerData, PlayerDataError,
+};
+pub use projectiles::{
+    MAX_CRATER_RADIUS_M, MAX_MUZZLE_SPEED_M_S, ProjectileDef, ProjectileKind, ProjectileRegistry,
+    ProjectilesError, UNBREAKABLE_MOHS,
 };
 pub use reaction::{
     ProcessReaction, Reaction, ReactionError, ReactionRegistry, Respiration, Rule, Stoichiometry,
@@ -58,6 +67,10 @@ pub use scatter::{
     ScatterRule,
 };
 pub use stamp::{FACETED_ROCK_VARIANTS, FacetedRock, PropStamp, StampShape};
+pub use structures::{
+    ResolvedStructureRule, STRUCTURE_CELL_M, StructureError, StructureKind, StructureRegistry,
+    StructureRule,
+};
 pub use texture_set::{TextureSetDef, TextureSetRegistry, TextureSource};
 pub use tools::{
     HandDef, MAX_CHOP_RADIUS_M, MAX_FOOTPRINT_VOXELS, MIN_CHOP_RADIUS_M, MaterialRole, ToolAction,
@@ -79,7 +92,7 @@ pub fn assets_dir() -> PathBuf {
         .map_or_else(|| manifest.join("assets"), |root| root.join("assets"))
 }
 
-/// Returns the directory holding material definition files.
+/// Returns the directory holding the bundled material definition files.
 pub fn materials_dir() -> PathBuf {
     assets_dir().join("data").join("materials")
 }

@@ -127,7 +127,11 @@ pub fn create(
     if crate::sim_hydro::override_value(overrides, OFF_KEY).is_some_and(|v| v > 0.5) {
         return Ok(None);
     }
-    let mut cfg = ClimateConfig::bundled().context("cannot load the climate data")?;
+    let climate_path = cw_data::data_path("climate.ron");
+    let text = std::fs::read_to_string(&climate_path)
+        .with_context(|| format!("cannot read {}", climate_path.display()))?;
+    let mut cfg = ClimateConfig::from_ron(&text)
+        .with_context(|| format!("cannot load {}", climate_path.display()))?;
     if let Some(d) = crate::sim_hydro::override_value(overrides, DAY_KEY) {
         cfg.start_day = f64::from(d);
     }

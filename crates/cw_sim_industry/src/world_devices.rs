@@ -16,6 +16,9 @@
 //! **Thermal trip.** A device with a `trip_temp_k` is a thermostat: once its hot spot reaches
 //! that temperature it is an open switch, and it closes again [`TRIP_HYSTERESIS_K`] below.
 //!
+//! **Proximity.** A device with a `sense_range_m` is an open switch until a target comes that near
+//! ([`MicroDeviceWorld::set_nearby_targets`]).
+//!
 //! **Books.** `generator_in + bench_in = device_in + wire_loss + source_loss + dumped +
 //! buffered` exactly,
 //! and every device's own ledger closes (`electrical in = light + heat to ambient + stored`).
@@ -149,6 +152,12 @@ pub struct PlacedMicroDevice {
     /// below the band. Like `switch_open` it passes no current; unlike a blown fuse it closes
     /// again by itself. A device without a trip point is never tripped.
     pub tripped: bool,
+    /// It is a proximity switch: it conducts only while a target is within this distance of
+    /// `pose.pos_m`, m (`None`: it conducts regardless of targets).
+    pub sense_range_m: Option<f32>,
+    /// A target was in range at the last [`MicroDeviceWorld::set_nearby_targets`]. Without a
+    /// `sense_range_m` it means nothing and stays false.
+    pub triggered: bool,
     /// Its terminals in grid edges from the foot of the device (`None`: no such port).
     pins: [Option<Vec3>; 2],
     node: BlackBoxNode,
@@ -218,7 +227,7 @@ impl PlacedMicroDevice {
     }
 
     /// Power the device would take from a supply at its set point now, W (the source loss
-    /// included; 0 when off, blown or tripped).
+    /// included; 0 when off, blown or open).
     fn nominal_power_w(&self) -> f64 {
         let y = self.conductance_s();
         let r = f64::from(self.source_r_ohm).max(0.0);
@@ -229,10 +238,15 @@ impl PlacedMicroDevice {
         v * v * y / (1.0 + r * y)
     }
 
-    /// Conductance from port A to port B now, S: 0 once blown, while its switch is open or
-    /// while it is tripped.
+    /// Whether it passes no current though it is intact: flipped open, tripped, or a proximity
+    /// switch with nothing in range.
+    fn is_open(&self) -> bool {
+        self.switch_open || self.tripped || (self.sense_range_m.is_some() && !self.triggered)
+    }
+
+    /// Conductance from port A to port B now, S: 0 once blown or while it is open.
     pub(crate) fn conductance_s(&self) -> f64 {
-        if self.node.state().blown || self.switch_open || self.tripped {
+        if self.node.state().blown || self.is_open() {
             0.0
         } else {
             self.compiled.conductance_s(0, 0).max(0.0)
@@ -250,14 +264,10 @@ impl PlacedMicroDevice {
         (device_j + loss_j, loss_j)
     }
 
-    /// Steps the device with `v` across it (port A against port B; an open switch or a tripped
-    /// device takes no current from it); returns the electrical energy it took, J.
+    /// Steps the device with `v` across it (port A against port B; an open device takes no
+    /// current from it); returns the electrical energy it took, J.
     pub(crate) fn advance(&mut self, feed: Feed, v: f64, dt_s: f32) -> f64 {
-        let on_parts_v = if self.switch_open || self.tripped {
-            0.0
-        } else {
-            v
-        };
+        let on_parts_v = if self.is_open() { 0.0 } else { v };
         let e = self.node.step(&[on_parts_v, 0.0], dt_s);
         self.reading = DeviceReading {
             feed,
@@ -440,6 +450,8 @@ impl MicroDeviceWorld {
             switch_open: false,
             trip_temp_k: None,
             tripped: false,
+            sense_range_m: None,
+            triggered: false,
             grid,
             compiled,
             mesh,
@@ -454,9 +466,10 @@ impl MicroDeviceWorld {
         &mut self.devices[at]
     }
 
-    /// Swaps the component of device `id` for a newly compiled one at `pose`; its supply, switch
-    /// and trip point and its wires stay, it starts cold with a closed fuse, a closed trip and
-    /// fresh books. Returns whether the device exists.
+    /// Swaps the component of device `id` for a newly compiled one at `pose`; its supply, switch,
+    /// trip point, sensing range and its wires stay, it starts cold with a closed fuse, a closed
+    /// trip and fresh books, and a proximity switch is open until the next targets. Returns whether
+    /// the device exists.
     pub fn replace(
         &mut self,
         id: u32,
@@ -473,6 +486,8 @@ impl MicroDeviceWorld {
         d.node = BlackBoxNode::new(Arc::clone(&d.compiled), ambient_k);
         // Cold again, so the trip is closed at once rather than one step later.
         d.tripped = false;
+        // It may stand somewhere else now.
+        d.triggered = false;
         d.reading = DeviceReading::default();
         true
     }
@@ -521,6 +536,20 @@ impl MicroDeviceWorld {
             d.reading = DeviceReading::default();
         }
         self.net.cool(self.ambient_k);
+    }
+
+    /// Tells the proximity switches where the targets are now (world metres): a device with a
+    /// `sense_range_m` is triggered while any of them is at most that far from its foot. Holds
+    /// until the next call; a world that is never told has no targets.
+    pub fn set_nearby_targets(&mut self, positions_m: &[[f64; 3]]) {
+        for d in &mut self.devices {
+            let pos_m = d.pose.pos_m;
+            d.triggered = d.sense_range_m.is_some_and(|range_m| {
+                positions_m
+                    .iter()
+                    .any(|t| DVec3::from_array(*t).distance(pos_m) <= f64::from(range_m))
+            });
+        }
     }
 
     /// The generator a device at `pos_m` is wired to: the nearest within [`WIRING_RANGE_M`]

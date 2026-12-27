@@ -37,3 +37,13 @@ Animals (PLAN section 5; M7b task B): needs-driven agents in the simulated windo
 - Tests: `tests/understory.rs` (hide, alert radius, browse, exact C/N/P/K books with hiding and browsing, determinism whatever the order of the spots); the shared scenes are in `tests/common/mod.rs`.
 
 **Saving (R11 stage 3, `save.rs`).** `Animals::to_save() -> AnimalsSave` and `restore(&AnimalsSave)`; while the simulation runs, `AnimalsHandle::request_save` and `take_save`. Versioned RON with the species by name, every living agent, the ledger, the counters, and the bites and deposits on their way through the forage port. `restore` checks the books and changes nothing on an error (`AnimalsSaveError`). Tests: `tests/save.rs`.
+
+**Machines and fighting (R12 stage 2B, `combat.rs`).** Chosen by the data (`mechanical`, `hostile_to_player`), never by name.
+- A machine has no needs, does not age or reproduce, holds no C, N, P or K (the books never see it) and is no prey. It walks between random points within `patrol_radius_m` of its post (`Animal::home_m`, where it was spawned).
+- `AnimalsHandle::set_player(Option<pos_m>)` tells hostile units where the player is. Within `detect_range_m` (straight distance, no line of sight) a unit runs up to `attack_range_m` (state `Hunt`), faces the player and strikes once per `attack_interval_s`; `take_attacks() -> Vec<HostileAttack>` hands the strikes over (the newest 256 are kept).
+- `hitboxes() -> Vec<Hitbox>` (also `AnimalsSnapshot::combat` with health and stun, parallel to `animals`): upright cylinders `(id, center_m, radius_m, half_height_m, mechanical)` for ray casts.
+- `apply_damage(id, damage, is_emp)` is applied at the next tick, in order. An EMP hit freezes a species with `emp_stun_s > 0` for that long (repeated hits refresh the time, they do not add up). Animals recover `healed_hp_per_day`, machines do not. At 0 health the agent dies (`DeathCause::Destroyed`, `AnimalStats::destroyed`): an animal's body goes to the soil, a machine leaves a `SalvageEvent` (`take_salvage()`). A salvage material the registry lacks is reported by `invariants()`. `harvest_id` refuses machines.
+- `spawn_species(name, pos_m)` spawns a full-grown individual by name.
+- Saves carry health, stun, attack cooldown and post; older saves load undamaged. Pending attacks and salvage events are not saved.
+- Limit: salvage is only the part of a machine's mass listed in the data; the rest of the wreck, like the machine itself, is outside any mass book.
+- Tests: `tests/combat.rs`.

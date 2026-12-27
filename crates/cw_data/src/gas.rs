@@ -346,9 +346,9 @@ impl GasRegistry {
         Ok(reg)
     }
 
-    /// Loads `assets/data/gases.ron`.
+    /// Loads `assets/data/gases.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled() -> Result<Self, GasError> {
-        Self::load_file(&crate::assets_dir().join("data").join("gases.ron"))
+        Self::load_file(&crate::data_path("gases.ron"))
     }
 
     /// Number of species.

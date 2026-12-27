@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used)]
 
-use cw_data::{AnimalRegistry, AnimalsError, Diet};
+use cw_data::{AnimalRegistry, AnimalsError, Diet, MaterialRegistry};
 use std::path::Path;
 
 fn bundled_text() -> String {
@@ -26,7 +26,7 @@ fn message(r: Result<AnimalRegistry, AnimalsError>) -> String {
 #[test]
 fn bundled_animals_load() {
     let reg = AnimalRegistry::load_bundled().expect("bundled animals.ron");
-    assert_eq!(reg.len(), 3);
+    assert_eq!(reg.len(), 4);
     let get = |n: &str| reg.get(reg.id_of(n).expect(n)).expect("species");
     let (rabbit, deer, wolf) = (get("rabbit"), get("deer"), get("wolf"));
     assert_eq!(rabbit.diet, Diet::Herbivore);
@@ -164,4 +164,85 @@ fn anatomy_defaults_apply_and_bad_anatomy_is_rejected() {
     assert!(m.contains("horns"), "{m}");
     let m = message(parse_with("gait: BoundHop,", "gait: Slither,"));
     assert!(m.contains("Slither"), "{m}");
+}
+
+#[test]
+fn the_bundled_machine_loads_and_wildlife_stays_wildlife() {
+    let reg = AnimalRegistry::load_bundled().expect("bundled animals.ron");
+    let materials = MaterialRegistry::load_bundled().expect("materials");
+    reg.validate_salvage(&materials).expect("real materials");
+    let get = |n: &str| reg.get(reg.id_of(n).expect(n)).expect("species");
+    // Saves and starting herds refer to the wildlife: it keeps its place in the file.
+    let names: Vec<_> = reg.species().iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["rabbit", "deer", "wolf", "stalker_hound"]);
+    let hound = get("stalker_hound");
+    assert!(hound.mechanical && hound.hostile_to_player);
+    assert_eq!((hound.max_health, hound.emp_stun_s), (120.0, 7.0));
+    assert_eq!(hound.emissive_eye_srgb, Some((255, 50, 36)));
+    assert_eq!(hound.salvage_drops.len(), 2);
+    // The wilderness picks herds by diet, so it never picks a machine.
+    assert_eq!(hound.diet, Diet::Nothing);
+    // The renderer sees only the anatomy.
+    assert!(hound.anatomy.mechanical);
+    assert_eq!(hound.anatomy.emissive_eye_srgb, hound.emissive_eye_srgb);
+    for n in ["rabbit", "deer", "wolf"] {
+        let s = get(n);
+        assert!(
+            !s.mechanical && !s.hostile_to_player && !s.anatomy.mechanical,
+            "{n}"
+        );
+        let expected = 12.0 * s.adult_mass_kg.cbrt();
+        assert!((s.max_health - expected).abs() < 1.0, "{n}");
+        assert_eq!(s.emp_stun_s, 0.0, "{n}");
+        assert!(
+            s.emissive_eye_srgb.is_none() && s.salvage_drops.is_empty(),
+            "{n}"
+        );
+    }
+}
+
+#[test]
+fn bad_machine_data_is_rejected() {
+    for (from, to, what) in [
+        ("max_health: 120.0", "max_health: 0.0", "max_health"),
+        ("emp_stun_s: 7.0", "emp_stun_s: -1.0", "emp_stun_s"),
+        (
+            "attack_range_m: 1.8",
+            "attack_range_m: 40.0",
+            "attack_range_m",
+        ),
+        ("detect_range_m: 32.0,", "", "detect_range_m"),
+        ("patrol_radius_m: 24.0,", "", "patrol_radius_m"),
+        (
+            "(\"iron_ingot\", 1.5)",
+            "(\"iron_ingot\", 90.0)",
+            "salvage_drops",
+        ),
+        (
+            "(\"iron_ingot\", 1.5)",
+            "(\"iron_ingot\", -1.5)",
+            "salvage_drops",
+        ),
+        ("diet: Nothing", "diet: Herbivore", "diet Nothing"),
+        (
+            "mechanical: true,",
+            "c_frac: 0.1, mechanical: true,",
+            "fractions",
+        ),
+        // An animal still needs its biology, and has no scrap.
+        ("max_age_days: 600.0,", "", "max_age_days"),
+        ("diet: Predator", "diet: Nothing", "only a machine"),
+        (
+            "seeks_shrub_cover: true,",
+            "salvage_drops: [(\"copper\", 0.1)],",
+            "only a machine",
+        ),
+    ] {
+        let m = message(parse_with(from, to));
+        assert!(m.contains(what), "{from} -> {to}: {m}");
+    }
+    let materials = MaterialRegistry::load_bundled().expect("materials");
+    let reg = parse_with("\"iron_ingot\"", "\"unobtainium\"").expect("parses");
+    let m = reg.validate_salvage(&materials).expect_err("unknown");
+    assert!(m.contains("unobtainium"), "{m}");
 }

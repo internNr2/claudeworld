@@ -27,6 +27,7 @@ fn message(machine: &str) -> String {
 fn bundled_machines_load() {
     let reg = MachineRegistry::load_bundled().expect("machines");
     for name in [
+        "campfire",
         "kiln",
         "bloomery_furnace",
         "boiler",
@@ -38,11 +39,43 @@ fn bundled_machines_load() {
     ] {
         assert!(reg.get(name).is_some(), "missing {name}");
     }
-    assert_eq!(reg.len(), 8);
+    assert_eq!(reg.len(), 9);
     assert_eq!(reg.with_role(MachineRole::Pipe).count(), 1);
     let kiln = reg.get("kiln").expect("kiln");
     assert_eq!(kiln.role, MachineRole::Kiln);
     assert!(kiln.chamber_volume_m3 <= kiln.box_volume_m3());
+}
+
+#[test]
+fn a_campfire_is_low_and_built_of_what_lies_around() {
+    use cw_data::{MaterialRole, RecipeOutput};
+    let machines = MachineRegistry::load_bundled().expect("machines");
+    let fire = machines.get("campfire").expect("campfire");
+    assert_eq!(fire.role, MachineRole::Hearth);
+    assert_eq!(fire.size_voxels, [7, 4, 7]);
+    let materials = cw_data::MaterialRegistry::load_bundled().expect("materials");
+    let tools = cw_data::ToolsData::load_bundled(&materials).expect("tools");
+    let recipes = cw_data::RecipesData::load_bundled(&materials, &tools).expect("recipes");
+    let recipe = (recipes.recipes.iter())
+        .find(|r| r.output == RecipeOutput::Machine("campfire".into()))
+        .expect("recipe");
+    // The loose items of the scatter rules pay for it, in a few pieces of each.
+    let scatter = cw_data::ScatterRegistry::load_bundled().expect("scatter");
+    for input in &recipe.inputs {
+        let fits = |name: &str| {
+            let m = materials.id_of(name).and_then(|id| materials.get(id));
+            let m = m.expect("material");
+            match &input.what {
+                MaterialRole::Material(n) => &m.name == n,
+                MaterialRole::Tag(t) => m.tags.contains(t),
+            }
+        };
+        let pieces = (scatter.iter().filter_map(|r| r.pickup.as_ref()))
+            .filter(|p| fits(&p.material))
+            .map(|p| (input.mass_kg / p.mass_kg).ceil())
+            .fold(f32::INFINITY, f32::min);
+        assert!(pieces <= 4.0, "{:?}: {pieces}", input.what);
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
   main pass without MSAA, a physical atmosphere, auto exposure and AgX.
 - **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `pump_meshing`, `set_far_terrain`,
-  `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_cloud_weather`, `cloud_data`,
+  `set_dynamic_boxes`, `set_fauna`, `set_fauna_stunned`, `set_water_grid`, `set_water_state`, `set_cloud_weather`, `cloud_data`,
   `set_cloud_data`, `set_point_lights`, `render`,
   `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `CloudWeather`, `WEATHER_SIZE`,
   `coverage_byte`, `celestial::{key_light, cloud_light, night_sky, moon_direction, KeyLight, NightSky}`,
@@ -131,6 +131,13 @@ buffer, and draws one instanced draw per species mesh into the G-buffer (`smooth
 fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 0 and 1
 (`smooth_fauna_shadow.wgsl`). Cascade 1 shares the dynamic-caster overlay with the boxes.
 `examples/fauna_preview.rs` renders a CPU contact sheet of every species and pose.
+
+Species with `mechanical: true` get an armoured machine on the same rig and poses instead
+(`fauna/chassis.rs`): closed lofts of chamfered sections, flat shaded, each bound rigidly to one
+bone (only the waist bends), about 1.3k triangles near. Bits 5 and 6 of the skin word mark metal
+(tinted highlight and mirrored sky, as for the micro devices) and the visor, which emits
+`emissive_eye_srgb`. `SmoothRenderer::set_fauna_stunned(ids)` marks units disabled by an EMP hit:
+the head hangs, the idle motion stops and the visor goes dark but for a flicker.
 
 ## Goal Stage 1 (performance)
 
@@ -416,3 +423,9 @@ Voxels stay the truth; meshes here are proxies of them.
 - Seasons (`foliage_season.rs`, `smooth_season.wgsl`): `SeasonLook` packs the autumn and blossom colours of a species or scatter rule into two floats per instance (24-bit sRGB, negative codes for "by leaf style" and "evergreen"). Trees, impostors, felled bodies and scatter share `coded_foliage`. Blossom is drawn as small flowers on the leaf cards in spring.
 - Hanging vines (`understory::vine_mesh`, `scatter/place/hanging.rs`): the mesh hangs from its origin on its local +z side. The placement looks for a lip next to the rolled column, or for a ceiling with daylight within 2.4 m, and measures the open air in every column the tendrils reach; a vine shrinks to its drop or is left out. They sway with the scatter wind but never towards the wall.
 - Cost of `collect_scatter` (test world, 9 interleaved runs, median of the differences): vines add 60 to 74 us per chunk, reading the surface from the chunk itself saves more than that; net -68 us (flat ground) and -24 us (cliffs) of about 0.4 ms.
+
+**R12 stage 1: tracers, sparks and flashes (`ballistic_fx.rs`).** `BallisticFx` turns shots and hits into `Bolt`s (glowing capsules, at most `MAX_BOLTS`) and short-lived `PointLight`s: `muzzle`, `impact(&ImpactLook)`, `advance(dt_s)`, `bolts(&[Tracer], dt_s)`, `append_lights`. `SmoothRenderer::set_bolts` draws them in the pass of the ambient particles (role 3 in `smooth_ambient_particles.wgsl`). Only a picture: it changes nothing in the world.
+
+**R12 Stage 3.**
+- Plumes meet ceilings: `roof::clearance_m` reads the voxels along the axis of each drawn plume (at most 16 plumes, two times about 50 voxels a frame). Under a roof a plume rises straight and thins out over the last 0.35 m (`look.w` in `smooth_smoke.wgsl`); one that the wind drives into something ends there. `RoofMap` is not used for it: it holds the outside of the highest roof and only while it rains.
+- `machine_mesh` draws `MachineRole::Hearth` as a low ring of stones with embers and crossed logs; `mouth_m(role, size)` puts its flame between them.

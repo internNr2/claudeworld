@@ -91,9 +91,9 @@ impl TextureSetRegistry {
         Self::parse(&text, path)
     }
 
-    /// Loads `assets/data/texture_sets.ron`.
+    /// Loads `assets/data/texture_sets.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled() -> Result<Self, DataError> {
-        Self::load_file(&crate::assets_dir().join("data").join("texture_sets.ron"))
+        Self::load_file(&crate::data_path("texture_sets.ron"))
     }
 
     /// Number of sets.

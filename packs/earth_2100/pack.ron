@@ -1,0 +1,7 @@
+// Manifest of the data pack (format: `cw_data::pack`). Run it with
+//     claudeworld --pack packs/earth_2100 --world saves/earth_2100 --survival
+(
+    name: "earth_2100",
+    display_name: "Earth 2100",
+    description: "Survival at the end of a century of unchecked warming: hotter land, long droughts, storms that come twice as often and hit harder, and the ruins of those who lived through it.",
+)

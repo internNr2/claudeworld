@@ -78,7 +78,7 @@ pub struct MicroDeviceMesh {
 }
 
 /// Linear value of an sRGB byte.
-fn srgb_to_linear(c: u8) -> f32 {
+pub(crate) fn srgb_to_linear(c: u8) -> f32 {
     let c = f32::from(c) / 255.0;
     if c <= 0.04045 {
         c / 12.92

@@ -7,7 +7,7 @@ use crate::micro_sculpt::refusal;
 use crate::sim_industry::IndustryTool;
 use cw_core::coords::VoxelPos;
 use cw_core::ids::MaterialId;
-use cw_data::{MaterialRegistry, RecipeDef, RecipeOutput, RecipesData};
+use cw_data::{MachineRole, MaterialRegistry, RecipeDef, RecipeOutput, RecipesData};
 use cw_game::{Inventory, MachineItem, pick_inputs};
 use cw_sim_chem::MachineId;
 use std::collections::BTreeMap;
@@ -163,7 +163,10 @@ pub fn use_machine(industry: &IndustryTool, id: MachineId, hands: &mut Hands<'_>
         return "it has burst: take it apart".into();
     }
     let made: u64 = m.products_mg.iter().map(|p| p.1).sum();
-    let works = m.lit && m.charged;
+    // A burning campfire always has a little ash: that is no reason to stop stoking it.
+    let open_fire =
+        (industry.definitions().get(&m.def_name)).is_some_and(|d| d.role == MachineRole::Hearth);
+    let works = m.lit && (m.charged || open_fire);
     if made >= if works { WORTH_COLLECTING_MG } else { 1 } {
         return collect(industry, id, hands);
     }
@@ -330,6 +333,36 @@ mod tests {
         let missing = u128::from(start_mg - p.inventory.mass_mg());
         assert_eq!(missing, loaded - extracted);
         assert!(missing > 0, "carbon left as gas");
+    }
+
+    #[test]
+    fn a_first_night_fire_of_loose_stones_and_sticks_warms_and_is_stoked() {
+        // Four stones, two sticks for the build and three to burn.
+        let mut p = Player::with(&[("granite", 6), ("oak_wood", 2)]);
+        let id = p.build("campfire", 0).expect("build");
+        assert_eq!((p.has("granite"), p.has("oak_wood")), (0, KG));
+        assert!(p.use_it(id).starts_with("loaded"));
+        assert_eq!(p.has("oak_wood"), 0);
+        let snap = p.rig.run(200);
+        assert!(snap.machine(id).expect("campfire").lit);
+        // It warms at 4 m, and food can be roasted at it.
+        let mut bodies = p.rig.tool.bodies();
+        let middle = cw_core::glam::DVec3::new(0.35, 0.2, 0.35);
+        let mut heat = Vec::new();
+        let away = cw_core::glam::DVec3::X;
+        bodies.append_heat(middle + 4.0 * away, 4.0, 500.0, &mut heat);
+        assert_eq!(heat.len(), 1);
+        assert!(heat[0].temperature_k > 1000.0);
+        let seen = bodies.look_at(middle + 2.0 * away, -away, 4.0, 500.0);
+        assert!(seen.is_some_and(|(_, hot)| hot));
+        // Its ash does not get in the way of the next stick.
+        p.inventory.add(p.id("oak_wood"), KG / 2).expect("add");
+        let note = p.use_it(id);
+        assert!(note.starts_with("loaded"), "{note}");
+        // Taken apart it gives the stones back.
+        p.act(|industry, hands| dismantle(industry, id, hands));
+        assert_eq!(p.has("granite"), 6 * KG);
+        p.rig.run(1);
     }
 
     #[test]

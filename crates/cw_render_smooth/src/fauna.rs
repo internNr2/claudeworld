@@ -8,9 +8,11 @@
 //!   foot targets follow the species' footfall pattern ([`GaitKind`]) with planted stance and a
 //!   lifted swing, [`solve_2bone_ik`] bends each leg onto its target, and the spine, neck, head
 //!   and tail add bob, flex, breathing and an idle head turn.
+//! - `fauna/chassis.rs` builds the armoured machine of a mechanical species on the same rig.
 //! - `fauna/gpu.rs` uploads the bone palettes of the visible animals and draws every species
 //!   mesh in instanced draws into the G-buffer and the two nearest shadow cascades.
 
+mod chassis;
 pub mod gpu;
 pub mod mesh;
 
@@ -187,6 +189,10 @@ pub struct Rig {
     pub roughness: f32,
     /// Footfall pattern.
     pub gait: GaitKind,
+    /// Whether it is a machine (see `fauna/chassis.rs`).
+    pub mechanical: bool,
+    /// Linear colour of the glowing optics of a machine.
+    pub eye_glow: Option<Vec3>,
 }
 
 impl Rig {
@@ -334,6 +340,8 @@ impl Rig {
             },
             roughness: a.coat_roughness,
             gait: a.gait,
+            mechanical: a.mechanical,
+            eye_glow: a.emissive_eye_srgb.map(|(r, g, b)| linear([r, g, b])),
         }
     }
 
@@ -746,6 +754,16 @@ mod tests {
             .collect()
     }
 
+    /// Vertices at the same place count as one: flat-shaded parts do not share them.
+    fn welded(m: &mesh::FaunaMesh) -> Vec<u32> {
+        let mut first = std::collections::BTreeMap::new();
+        m.vertices
+            .iter()
+            .enumerate()
+            .map(|(i, v)| *first.entry(v.pos.map(f32::to_bits)).or_insert(i as u32))
+            .collect()
+    }
+
     #[test]
     fn meshes_are_closed_outward_and_finite() {
         for a in bundled() {
@@ -763,13 +781,21 @@ mod tests {
                     assert!((0.0..=1.0).contains(&f));
                     assert!(v.color.iter().all(|c| (0.0..=1.0).contains(c)));
                 }
+                let weld = welded(&m);
                 for &(i0, i1) in &m.parts {
                     let tris = &m.indices[i0 as usize..i1 as usize];
                     // Watertight: every edge is used once in each direction.
                     let mut edges = std::collections::BTreeMap::new();
                     for t in tris.chunks_exact(3) {
                         for k in 0..3 {
-                            *edges.entry((t[k], t[(k + 1) % 3])).or_insert(0) += 1;
+                            let (a, b) = (t[k] as usize, t[(k + 1) % 3] as usize);
+                            // Animals share the vertices of a part, machines weld by position.
+                            let edge = if rig.mechanical {
+                                (weld[a], weld[b])
+                            } else {
+                                (t[k], t[(k + 1) % 3])
+                            };
+                            *edges.entry(edge).or_insert(0) += 1;
                         }
                     }
                     for (&(a, b), &n) in &edges {
@@ -798,9 +824,65 @@ mod tests {
             }
             let near = build_mesh(&rig, false, Detail::Near).indices.len() / 3;
             let far = build_mesh(&rig, false, Detail::Far).indices.len() / 3;
-            assert!((2000..9000).contains(&near), "near {near}");
-            assert!(far * 3 < near, "far {far} near {near}");
+            if rig.mechanical {
+                assert!((600..3000).contains(&near), "near {near}");
+                assert!(far < near, "far {far} near {near}");
+            } else {
+                assert!((2000..9000).contains(&near), "near {near}");
+                assert!(far * 3 < near, "far {far} near {near}");
+            }
         }
+    }
+
+    #[test]
+    fn machines_are_flat_metal_plates_with_glowing_optics_and_animals_are_not() {
+        use super::mesh::{GLOW_BIT, METAL_BIT};
+        let mut machines = 0;
+        for a in bundled() {
+            let rig = Rig::new(&a);
+            for detail in [Detail::Near, Detail::Far] {
+                let m = build_mesh(&rig, false, detail);
+                let has = |bit: u32| m.vertices.iter().filter(|v| v.skin & bit != 0).count();
+                if !a.mechanical {
+                    assert_eq!((has(METAL_BIT), has(GLOW_BIT)), (0, 0));
+                    continue;
+                }
+                machines += 1;
+                // Every vertex is either armour or optics, and every triangle is flat.
+                assert_eq!(has(METAL_BIT) + has(GLOW_BIT), m.vertices.len());
+                assert!(has(GLOW_BIT) > 0 && has(GLOW_BIT) * 10 < m.vertices.len());
+                for t in m.indices.chunks_exact(3) {
+                    let [p, q, r] = [t[0], t[1], t[2]].map(|i| &m.vertices[i as usize]);
+                    assert_eq!((p.normal, q.normal), (q.normal, r.normal));
+                }
+                let bones: std::collections::BTreeSet<usize> =
+                    m.vertices.iter().map(|v| unpack_skin(v.skin).0).collect();
+                assert_eq!(bones.len(), BONES, "every bone moves something");
+                // The optics sit on the head in the colour of the data, the armour is darker.
+                let luma = |c: [f32; 4]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                for v in &m.vertices {
+                    assert_eq!(unpack_skin(v.skin).3, 0.0, "no fur");
+                    if v.skin & GLOW_BIT != 0 {
+                        assert_eq!(unpack_skin(v.skin).0, bone::HEAD);
+                        assert_eq!(Some(Vec3::from_slice(&v.color[..3])), rig.eye_glow);
+                    } else {
+                        assert!(luma(v.color) < 0.25);
+                    }
+                }
+            }
+            // Without a colour in the data the visor is dark glass.
+            let blind = Rig::new(&QuadrupedAnatomy {
+                emissive_eye_srgb: None,
+                ..a.clone()
+            });
+            let m = build_mesh(&blind, false, Detail::Near);
+            assert!(
+                m.vertices
+                    .iter()
+                    .all(|v| !a.mechanical || v.skin & GLOW_BIT == 0)
+            );
+        }
+        assert!(machines > 0);
     }
 
     #[test]

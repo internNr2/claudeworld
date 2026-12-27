@@ -224,8 +224,8 @@ fn energy_and_mass_conservation() {
         }
         assert_eq!(
             lit,
-            bp == Blueprint::MicroLamp,
-            "{bp:?}: only the filament gives light"
+            matches!(bp, Blueprint::MicroLamp | Blueprint::BeaconStrobe),
+            "{bp:?}: only the filaments give light"
         );
         assert!(node.ledger().electrical_in_j > 0.0);
     }
@@ -344,9 +344,15 @@ fn mesh_is_watertight_and_greedy() {
     }
     for bp in Blueprint::CIRCUITS {
         let m = bake_micro_mesh(&bp.build(&reg).expect("bp"), &reg);
+        // The heater coil's 240 separate runs of wire have more faces than anything else.
+        let most = match bp {
+            Blueprint::HeaterCoil => 5000,
+            _ => 2000,
+        };
         assert!(
-            m.triangle_count() > 0 && m.triangle_count() < 2000,
-            "{bp:?}"
+            m.triangle_count() > 0 && m.triangle_count() < most,
+            "{bp:?}: {}",
+            m.triangle_count()
         );
     }
 }

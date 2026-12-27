@@ -11,6 +11,7 @@ use cw_core::time::TICK_DT_S;
 use cw_data::{
     AnimalBody, AnimalRegistry, AnimalSpecies, Diet, MaterialRegistry, Phase, QuadrupedAnatomy,
 };
+use cw_game::TargetHitbox;
 use cw_render::DynamicBox;
 use cw_render_smooth::fauna::FaunaInstance;
 use cw_render_smooth::scatter::UnderstoryCover;
@@ -18,7 +19,7 @@ use cw_sim::ForagePort;
 use cw_sim_animals::locomotion::Terrain;
 use cw_sim_animals::{
     AnimalId, AnimalSpeciesId, AnimalView, Animals, AnimalsConfig, AnimalsHandle, BehaviorState,
-    CullMode, UnderstorySpot,
+    CullMode, Hitbox, UnderstorySpot,
 };
 use cw_ui::{AnimalsPanelData, AnimalsSpeciesRow};
 use cw_voxel::VoxelWorld;
@@ -484,6 +485,16 @@ fn ray_sphere(
     (along > 0.0 && t <= max_m).then_some(t)
 }
 
+/// The hit volume of an animal or machine as the projectiles sweep it.
+pub fn target_of(hitbox: &Hitbox) -> TargetHitbox {
+    TargetHitbox {
+        id: hitbox.id.0,
+        center_m: hitbox.center_m,
+        radius_m: hitbox.radius_m,
+        half_height_m: hitbox.half_height_m,
+    }
+}
+
 /// The animals as the app uses them.
 pub struct AnimalsTool {
     /// Snapshot and commands.
@@ -656,6 +667,19 @@ impl AnimalsTool {
             self.handle.set_understory(spots.clone());
             self.understory = spots;
         }
+    }
+
+    /// Ids of the units an EMP hit has disabled, as the renderer knows them.
+    pub fn stunned_ids(&self) -> Vec<u64> {
+        let snap = self.handle.snapshot();
+        let stunned = snap.combat.iter().filter(|c| c.stun_remaining_s > 0.0);
+        stunned.map(|c| c.hitbox.id.0).collect()
+    }
+
+    /// Where the animals and machines stand, m: what a proximity sensor reacts to.
+    pub fn positions_m(&self) -> Vec<[f64; 3]> {
+        let snap = self.handle.snapshot();
+        snap.animals.iter().map(|a| a.pos_m.to_array()).collect()
     }
 
     /// The species data.

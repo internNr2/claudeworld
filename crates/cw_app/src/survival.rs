@@ -622,6 +622,23 @@ impl PlayerTool {
         ))
     }
 
+    /// The feet of the walking body at the last tick, m; `None` in fly mode.
+    pub fn body_feet_m(&self) -> Option<DVec3> {
+        (!self.is_fly()).then(|| self.player.body().position_m)
+    }
+
+    /// Something strikes the walking player for `damage_hp`: `text` says what, `cue` is heard.
+    pub fn strike(&mut self, damage_hp: f32, text: String, cue: Cue) {
+        self.player.strike(damage_hp);
+        self.cues.push(cue);
+        self.notify(text);
+    }
+
+    /// Shows `text` for a moment.
+    pub fn tell(&mut self, text: String) {
+        self.notify(text);
+    }
+
     /// How far the bare hand reaches, m.
     pub fn hand_reach_m(&self) -> f32 {
         self.tools.hand.reach_m
@@ -880,6 +897,9 @@ impl PlayerTool {
                     let next = next.map_or("your hands", |t| self.tool_name(&t.tool));
                     self.notify(format!("{} broke, now using {next}", self.tool_name(&tool)));
                 }
+                PlayerEvent::Struck { damage_hp } => {
+                    tracing::info!(damage_hp, "the player was struck")
+                }
                 PlayerEvent::Injured {
                     energy_j,
                     damage_fraction,
@@ -979,6 +999,21 @@ impl PlayerTool {
         if let Err(e) = self.player.inventory_mut().add(material, mass_mg) {
             tracing::error!(?material, mass_mg, "cannot take the harvest: {e}");
         }
+    }
+
+    /// Takes the ammunition of one shot of `def` out of the pack: its mass, of the first material
+    /// with the tag that there is enough of. Flying, and what needs no ammunition, costs nothing.
+    /// Returns whether it could be paid.
+    pub fn pay_ammo(&mut self, def: &cw_data::ProjectileDef) -> bool {
+        let Some(tag) = def.ammo_tag.as_ref().filter(|_| !self.is_fly()) else {
+            return true;
+        };
+        let need_mg = (f64::from(def.mass_kg) * cw_game::MG_PER_KG).round() as u64;
+        let fits = |id| (self.registry.get(id)).is_some_and(|m| m.tags.contains(tag));
+        let ammo = (self.player.inventory().materials())
+            .find(|&(id, mg)| mg >= need_mg && fits(id))
+            .map(|(id, _)| id);
+        ammo.is_some_and(|id| self.player.inventory_mut().take(id, need_mg).is_ok())
     }
 
     /// Game seconds per second of hand work (`tools.ron`).
@@ -1610,7 +1645,7 @@ impl SharedPlayer {
         Self(Arc::new(Mutex::new(tool)))
     }
 
-    fn tool(&self) -> MutexGuard<'_, PlayerTool> {
+    pub(crate) fn tool(&self) -> MutexGuard<'_, PlayerTool> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1662,6 +1697,26 @@ impl SharedPlayer {
     /// See [`PlayerTool::receive`].
     pub fn receive(&self, material: cw_core::ids::MaterialId, mass_mg: u64) {
         self.tool().receive(material, mass_mg);
+    }
+
+    /// See [`PlayerTool::body_feet_m`].
+    pub fn body_feet_m(&self) -> Option<DVec3> {
+        self.tool().body_feet_m()
+    }
+
+    /// See [`PlayerTool::strike`].
+    pub fn strike(&self, damage_hp: f32, text: String, cue: Cue) {
+        self.tool().strike(damage_hp, text, cue);
+    }
+
+    /// See [`PlayerTool::tell`].
+    pub fn tell(&self, text: String) {
+        self.tool().tell(text);
+    }
+
+    /// See [`PlayerTool::pay_ammo`].
+    pub fn pay_ammo(&self, def: &cw_data::ProjectileDef) -> bool {
+        self.tool().pay_ammo(def)
     }
 
     /// The player's hands for the sculpting workspace; `free`: sculpting costs nothing even in
@@ -2061,6 +2116,11 @@ impl PlayerTool {
     /// Mass of a material in the inventory, mg.
     pub(crate) fn carried_mg(&self, id: MaterialId) -> u64 {
         self.player.inventory().material_mg(id)
+    }
+
+    /// Puts a material into the inventory.
+    pub(crate) fn give_mg(&mut self, id: MaterialId, mg: u64) {
+        self.player.inventory_mut().add(id, mg).expect("room");
     }
 
     /// The last message.

@@ -106,6 +106,9 @@ impl ScriptedPlayer {
                 | PlayerEvent::CraftCancelled { .. }
                 | PlayerEvent::Ignite { .. }
                 | PlayerEvent::ToolBroke { .. } => {}
+                PlayerEvent::Struck { damage_hp } => {
+                    println!("tick {tick:5}: player struck, {damage_hp:.0} hp");
+                }
                 PlayerEvent::Injured {
                     energy_j,
                     damage_fraction,

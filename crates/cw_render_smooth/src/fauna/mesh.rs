@@ -6,7 +6,8 @@
 //! chest and head) and a baked crease occlusion hides the seams. Normals are area-weighted
 //! averages of the part's own faces, and each part's winding is checked against its signed
 //! volume, so no part can come out inside-out. Vertices carry linear colour (countershading and
-//! markings), baked occlusion and two bone indices with a blend weight.
+//! markings), baked occlusion and two bone indices with a blend weight. Mechanical species get
+//! the faceted armour of `fauna/chassis.rs` on the same rig instead.
 
 use super::{BONES, Rig, bone, is_front, side};
 use cw_core::glam::{Mat3, Vec3};
@@ -21,8 +22,9 @@ pub struct FaunaVertex {
     pub normal: [f32; 3],
     /// Linear albedo and baked occlusion in `w`.
     pub color: [f32; 4],
-    /// Skinning and surface: bits 0..8 first bone, 8..16 second bone, 16..24 weight of the
-    /// second bone (0..255), 24..32 fur amount (0 = glossy eye or hoof, 255 = full coat).
+    /// Skinning and surface: bits 0..5 first bone, 5 metal ([`METAL_BIT`]), 6 glowing optics
+    /// ([`GLOW_BIT`]), 8..16 second bone, 16..24 weight of the second bone (0..255), 24..32 fur
+    /// amount (0 = glossy eye or hoof, 255 = full coat).
     pub skin: u32,
 }
 
@@ -64,6 +66,11 @@ impl Detail {
     }
 }
 
+/// Bit of a skin word that marks bare or painted metal.
+pub const METAL_BIT: u32 = 1 << 5;
+/// Bit of a skin word that marks optics emitting their vertex colour.
+pub const GLOW_BIT: u32 = 1 << 6;
+
 /// Packs the skin word of a vertex.
 pub fn pack_skin(b0: usize, b1: usize, w1: f32, fur: f32) -> u32 {
     debug_assert!(b0 < BONES && b1 < BONES);
@@ -74,7 +81,7 @@ pub fn pack_skin(b0: usize, b1: usize, w1: f32, fur: f32) -> u32 {
 /// Unpacks a skin word into (first bone, second bone, weight of the second, fur).
 pub fn unpack_skin(s: u32) -> (usize, usize, f32, f32) {
     (
-        (s & 255) as usize,
+        (s & 31) as usize,
         ((s >> 8) & 255) as usize,
         ((s >> 16) & 255) as f32 / 255.0,
         (s >> 24) as f32 / 255.0,
@@ -395,6 +402,9 @@ fn lerp(a: Vec3, b: Vec3, t: f32) -> Vec3 {
 
 /// Builds the mesh of `rig` at `detail`; `antlers` adds the antlers (when the species has any).
 pub fn build_mesh(rig: &Rig, antlers: bool, detail: Detail) -> FaunaMesh {
+    if rig.mechanical {
+        return super::chassis::build(rig, detail);
+    }
     let mut bld = Builder::default();
     torso(&mut bld, rig, detail);
     neck(&mut bld, rig, detail);

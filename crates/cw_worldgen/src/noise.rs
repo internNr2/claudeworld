@@ -88,6 +88,10 @@ pub mod stream {
     pub const CAVE_WARP_Z: u64 = 35;
     /// Slow vertical wander of the cave network.
     pub const CAVE_WANDER: u64 = 36;
+    /// Broken wall tops, roofs and floors of ruins.
+    pub const STRUCTURE_DECAY: u64 = 37;
+    /// Chipped wall faces of ruins.
+    pub const STRUCTURE_CHIPS: u64 = 38;
 }
 
 /// Builds an OpenSimplex2 noise source.

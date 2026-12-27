@@ -5,6 +5,7 @@
 //! matches on a species name.
 
 use crate::error::DataError;
+use crate::registry::MaterialRegistry;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,8 @@ pub enum Diet {
     Predator,
     /// Eats plants and hunts.
     Omnivore,
+    /// Eats nothing (machines, see [`AnimalSpecies::mechanical`]).
+    Nothing,
 }
 
 /// How a quadruped moves its legs (selects the footfall pattern of the smooth renderer).
@@ -107,6 +110,14 @@ pub struct QuadrupedAnatomy {
     pub coat_roughness: f32,
     /// Footfall pattern.
     pub gait: GaitKind,
+    /// Draw an armoured machine instead of an animal. Not part of the `anatomy` group: the
+    /// registry copies [`AnimalSpecies::mechanical`] here for the renderer.
+    #[serde(skip)]
+    pub mechanical: bool,
+    /// Colour of the glowing optics, sRGB. Not part of the `anatomy` group: the registry copies
+    /// [`AnimalSpecies::emissive_eye_srgb`] here for the renderer.
+    #[serde(skip)]
+    pub emissive_eye_srgb: Option<(u8, u8, u8)>,
 }
 
 impl Default for QuadrupedAnatomy {
@@ -140,6 +151,8 @@ impl Default for QuadrupedAnatomy {
             rump_patch: 0.0,
             coat_roughness: 0.85,
             gait: GaitKind::Trot,
+            mechanical: false,
+            emissive_eye_srgb: None,
         }
     }
 }
@@ -201,7 +214,14 @@ pub struct AnimalBody {
     pub accent_color_srgb: [u8; 3],
 }
 
-/// One animal species. Values follow the literature ranges quoted in `animals.ron`.
+fn default_max_health() -> f32 {
+    100.0
+}
+
+/// One animal species, or one kind of autonomous machine ([`AnimalSpecies::mechanical`]). Values
+/// follow the literature ranges quoted in `animals.ron`. The metabolism, reproduction, diet and
+/// element fields may be left out for a machine only (they default to 0, which is out of range
+/// for an animal).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AnimalSpecies {
@@ -214,8 +234,10 @@ pub struct AnimalSpecies {
     /// Mass of a full-grown animal, kg.
     pub adult_mass_kg: f32,
     /// Mass at birth, kg.
+    #[serde(default)]
     pub birth_mass_kg: f32,
     /// Age at which it dies of old age, game days.
+    #[serde(default)]
     pub max_age_days: f32,
     /// Walking speed, m/s (physical).
     pub walk_speed_m_s: f32,
@@ -226,28 +248,40 @@ pub struct AnimalSpecies {
     /// Distance of a predator at which it flees, m (0 for animals that never flee).
     pub flee_radius_m: f32,
     /// Basal metabolic rate, W (physical; the animal books it at game time).
+    #[serde(default)]
     pub basal_metabolic_rate_w: f32,
     /// Fresh food (dry plant matter or meat) it needs per game day, kg.
+    #[serde(default)]
     pub food_need_kg_per_day: f32,
     /// Water it needs per game day, litres.
+    #[serde(default)]
     pub water_need_l_per_day: f32,
     /// Share of the eaten mass that becomes body (the rest is excreted), in (0, 1).
+    #[serde(default)]
     pub assimilation_efficiency: f32,
     /// Share of the energy reserve above which it may reproduce, in (0, 1).
+    #[serde(default)]
     pub repro_min_energy_frac: f32,
     /// Game days between litters.
+    #[serde(default)]
     pub repro_cooldown_days: f32,
     /// Young per litter.
+    #[serde(default)]
     pub litter_size: u8,
     /// Predators hunt species whose adult mass is at most this, kg (0 for herbivores).
+    #[serde(default)]
     pub prey_max_mass_kg: f32,
     /// Carbon, mass fraction of the body.
+    #[serde(default)]
     pub c_frac: f32,
     /// Nitrogen, mass fraction of the body.
+    #[serde(default)]
     pub n_frac: f32,
     /// Phosphorus, mass fraction of the body.
+    #[serde(default)]
     pub p_frac: f32,
     /// Potassium, mass fraction of the body.
+    #[serde(default)]
     pub k_frac: f32,
     /// How it is drawn.
     pub body: AnimalBody,
@@ -261,6 +295,41 @@ pub struct AnimalSpecies {
     /// When hungry, it walks to browseable shrubs and saplings and feeds at their edge.
     #[serde(default)]
     pub browses_shrubs: bool,
+    /// A machine: it never starves, thirsts, ages, grazes, hunts or reproduces (it runs on its
+    /// internal battery) and patrols around the place where it was put.
+    #[serde(default)]
+    pub mechanical: bool,
+    /// It pursues and attacks the player within [`AnimalSpecies::detect_range_m`].
+    #[serde(default)]
+    pub hostile_to_player: bool,
+    /// Damage it takes before it dies, in health points.
+    #[serde(default = "default_max_health")]
+    pub max_health: f32,
+    /// How long an EMP hit disables it, s (0: immune).
+    #[serde(default)]
+    pub emp_stun_s: f32,
+    /// Colour of the glowing optics, sRGB (`None`: ordinary dark eyes). Machines only.
+    #[serde(default)]
+    pub emissive_eye_srgb: Option<(u8, u8, u8)>,
+    /// What a destroyed machine leaves behind: material names and masses in kg, together at most
+    /// its own mass. Animals leave their body to the soil instead.
+    #[serde(default)]
+    pub salvage_drops: Vec<(String, f32)>,
+    /// Distance at which a hostile unit notices the player, m.
+    #[serde(default)]
+    pub detect_range_m: f32,
+    /// Distance at which a hostile unit stops and attacks, m.
+    #[serde(default)]
+    pub attack_range_m: f32,
+    /// Damage of one attack, in health points.
+    #[serde(default)]
+    pub attack_damage: f32,
+    /// Time between two attacks, s.
+    #[serde(default)]
+    pub attack_interval_s: f32,
+    /// Radius around its post within which a machine patrols, m.
+    #[serde(default)]
+    pub patrol_radius_m: f32,
 }
 
 /// Contents of `animals.ron`.
@@ -325,11 +394,6 @@ impl AnimalSpecies {
             return Err(format!("{n}.display_name is empty"));
         }
         positive_up_to(&format!("{n}.adult_mass_kg"), self.adult_mass_kg, 1.0e4)?;
-        positive_up_to(&format!("{n}.birth_mass_kg"), self.birth_mass_kg, 1.0e3)?;
-        if self.birth_mass_kg >= self.adult_mass_kg {
-            return Err(format!("{n}: birth_mass_kg must be below adult_mass_kg"));
-        }
-        positive_up_to(&format!("{n}.max_age_days"), self.max_age_days, 1.0e5)?;
         positive_up_to(&format!("{n}.walk_speed_m_s"), self.walk_speed_m_s, 30.0)?;
         positive_up_to(&format!("{n}.run_speed_m_s"), self.run_speed_m_s, 40.0)?;
         if self.run_speed_m_s < self.walk_speed_m_s {
@@ -344,6 +408,28 @@ impl AnimalSpecies {
             0.0,
             500.0,
         )?;
+        if self.mechanical {
+            self.validate_machine()?;
+        } else {
+            self.validate_biology()?;
+        }
+        self.validate_combat()?;
+        let b = &self.body;
+        positive_up_to(&format!("{n}.body.length_m"), b.length_m, 10.0)?;
+        positive_up_to(&format!("{n}.body.width_m"), b.width_m, 5.0)?;
+        positive_up_to(&format!("{n}.body.height_m"), b.height_m, 5.0)?;
+        self.anatomy.validate(n)?;
+        Ok(())
+    }
+
+    /// Checks what only a living animal has: growth, metabolism, reproduction, diet, elements.
+    fn validate_biology(&self) -> Result<(), String> {
+        let n = &self.name;
+        positive_up_to(&format!("{n}.birth_mass_kg"), self.birth_mass_kg, 1.0e3)?;
+        if self.birth_mass_kg >= self.adult_mass_kg {
+            return Err(format!("{n}: birth_mass_kg must be below adult_mass_kg"));
+        }
+        positive_up_to(&format!("{n}.max_age_days"), self.max_age_days, 1.0e5)?;
         positive_up_to(
             &format!("{n}.basal_metabolic_rate_w"),
             self.basal_metabolic_rate_w,
@@ -392,6 +478,7 @@ impl AnimalSpecies {
             Diet::Predator | Diet::Omnivore if self.prey_max_mass_kg <= 0.0 => {
                 return Err(format!("{n}: a hunter needs prey_max_mass_kg > 0"));
             }
+            Diet::Nothing => return Err(format!("{n}: only a machine eats nothing")),
             _ => {}
         }
         let fracs = [self.c_frac, self.n_frac, self.p_frac, self.k_frac];
@@ -401,12 +488,59 @@ impl AnimalSpecies {
         if fracs.iter().sum::<f32>() > 1.0 {
             return Err(format!("{n}: c, n, p and k fractions sum above 1"));
         }
-        let b = &self.body;
-        positive_up_to(&format!("{n}.body.length_m"), b.length_m, 10.0)?;
-        positive_up_to(&format!("{n}.body.width_m"), b.width_m, 5.0)?;
-        positive_up_to(&format!("{n}.body.height_m"), b.height_m, 5.0)?;
-        self.anatomy.validate(n)?;
+        if self.emissive_eye_srgb.is_some() || !self.salvage_drops.is_empty() {
+            return Err(format!(
+                "{n}: only a machine has emissive_eye_srgb and salvage_drops"
+            ));
+        }
         Ok(())
+    }
+
+    /// Checks what only a machine has. It holds none of the tracked elements, so its scrap must
+    /// fit in its own mass.
+    fn validate_machine(&self) -> Result<(), String> {
+        let n = &self.name;
+        if self.diet != Diet::Nothing || self.prey_max_mass_kg != 0.0 {
+            return Err(format!(
+                "{n}: a machine has diet Nothing and prey_max_mass_kg 0"
+            ));
+        }
+        if self.element_ppm() != [0; 4] {
+            return Err(format!("{n}: a machine has no c, n, p and k fractions"));
+        }
+        positive_up_to(&format!("{n}.patrol_radius_m"), self.patrol_radius_m, 500.0)?;
+        for (material, kg) in &self.salvage_drops {
+            positive_up_to(&format!("{n}.salvage_drops.{material}"), *kg, 1.0e4)?;
+        }
+        let scrap_kg: f32 = self.salvage_drops.iter().map(|d| d.1).sum();
+        if scrap_kg > self.adult_mass_kg {
+            return Err(format!(
+                "{n}: salvage_drops weigh {scrap_kg} kg, more than adult_mass_kg"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks health, EMP stun and the attack of a hostile unit.
+    fn validate_combat(&self) -> Result<(), String> {
+        let n = &self.name;
+        positive_up_to(&format!("{n}.max_health"), self.max_health, 1.0e6)?;
+        finite_in(&format!("{n}.emp_stun_s"), self.emp_stun_s, 0.0, 600.0)?;
+        if !self.hostile_to_player {
+            return Ok(());
+        }
+        positive_up_to(&format!("{n}.detect_range_m"), self.detect_range_m, 500.0)?;
+        positive_up_to(
+            &format!("{n}.attack_range_m"),
+            self.attack_range_m,
+            self.detect_range_m,
+        )?;
+        positive_up_to(&format!("{n}.attack_damage"), self.attack_damage, 1.0e6)?;
+        positive_up_to(
+            &format!("{n}.attack_interval_s"),
+            self.attack_interval_s,
+            600.0,
+        )
     }
 }
 
@@ -419,7 +553,7 @@ pub struct AnimalRegistry {
 
 impl AnimalRegistry {
     /// Validates `file` and builds the registry.
-    pub fn from_file_data(file: AnimalsFile) -> Result<Self, String> {
+    pub fn from_file_data(mut file: AnimalsFile) -> Result<Self, String> {
         if file.species.is_empty() {
             return Err("no species defined".to_owned());
         }
@@ -433,10 +567,29 @@ impl AnimalRegistry {
                 return Err(format!("species `{}` is defined twice", s.name));
             }
         }
+        for s in &mut file.species {
+            s.anatomy.mechanical = s.mechanical;
+            s.anatomy.emissive_eye_srgb = s.emissive_eye_srgb;
+        }
         Ok(Self {
             species: file.species,
             by_name,
         })
+    }
+
+    /// Checks that `materials` has every material the machines drop as salvage.
+    pub fn validate_salvage(&self, materials: &MaterialRegistry) -> Result<(), String> {
+        for s in &self.species {
+            for (material, _) in &s.salvage_drops {
+                if materials.id_of(material).is_none() {
+                    return Err(format!(
+                        "{}.salvage_drops: unknown material `{material}`",
+                        s.name
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Parses and validates RON text (`origin` only names the file in errors).
@@ -460,12 +613,12 @@ impl AnimalRegistry {
         Self::parse(&text, path)
     }
 
-    /// Path of the bundled `assets/data/animals.ron`.
+    /// Path of `assets/data/animals.ron`, or of the file the active data pack has in its place.
     pub fn bundled_path() -> PathBuf {
-        crate::assets_dir().join("data").join("animals.ron")
+        crate::data_path("animals.ron")
     }
 
-    /// Loads `assets/data/animals.ron`.
+    /// Loads `assets/data/animals.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled() -> Result<Self, AnimalsError> {
         Self::load_file(&Self::bundled_path())
     }

@@ -1,7 +1,8 @@
 //! The thread-safe handle of the animals: a snapshot for the renderer and the Lab, and the
-//! commands the Lab and the demos send.
+//! commands the Lab, the demos and the player's weapons send.
 
 use crate::agent::{AnimalId, AnimalSpeciesId, BehaviorState};
+use crate::combat::{CombatView, Hitbox, HostileAttack, SalvageEvent};
 use crate::ledger::{AnimalLedger, AnimalStats, ELEMENTS};
 use crate::save::AnimalsSave;
 use crate::understory::UnderstorySpot;
@@ -71,6 +72,8 @@ pub struct AnimalsSnapshot {
     pub game_days: f64,
     /// Every living animal, sorted by id.
     pub animals: Vec<AnimalView>,
+    /// Hit volume, health and stun of every living animal, in the order of `animals`.
+    pub combat: Vec<CombatView>,
     /// Counts per species, in the order of the data.
     pub species: Vec<SpeciesCount>,
     /// The element books.
@@ -102,6 +105,13 @@ pub(crate) enum Command {
     },
     CullSpecies(AnimalSpeciesId, CullMode),
     Cull(AnimalId, CullMode),
+    /// A full-grown individual.
+    SpawnAdult(AnimalSpeciesId, DVec3),
+    Damage {
+        id: AnimalId,
+        damage: f32,
+        is_emp: bool,
+    },
 }
 
 #[derive(Default)]
@@ -113,6 +123,11 @@ pub(crate) struct Shared {
     pub new_understory: Option<Vec<UnderstorySpot>>,
     pub save_wanted: bool,
     pub save: Option<AnimalsSave>,
+    /// Names of the species, by index (they never change while the simulation runs).
+    pub species_names: Vec<String>,
+    pub player_m: Option<DVec3>,
+    pub attacks: Vec<HostileAttack>,
+    pub salvage: Vec<SalvageEvent>,
 }
 
 pub(crate) fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -147,6 +162,51 @@ impl AnimalsHandle {
         });
     }
 
+    /// Spawns a full-grown individual of the species called `species_name` at the next tick, on
+    /// the ground below or above `pos_m`. Returns its species, or `None` (and spawns nothing) if
+    /// the data has no such species.
+    pub fn spawn_species(&self, species_name: &str, pos_m: DVec3) -> Option<AnimalSpeciesId> {
+        let mut shared = lock(&self.shared);
+        let i = shared
+            .species_names
+            .iter()
+            .position(|n| n == species_name)?;
+        let species = AnimalSpeciesId(u16::try_from(i).ok()?);
+        shared.commands.push(Command::SpawnAdult(species, pos_m));
+        Some(species)
+    }
+
+    /// Tells the hostile units where the player is, from the next tick until the next call
+    /// (`None`: nobody to attack).
+    pub fn set_player(&self, pos_m: Option<DVec3>) {
+        lock(&self.shared).player_m = pos_m.filter(|p| p.is_finite());
+    }
+
+    /// The hit volumes of the living agents after the last tick, sorted by id.
+    pub fn hitboxes(&self) -> Vec<Hitbox> {
+        self.snapshot().combat.iter().map(|c| c.hitbox).collect()
+    }
+
+    /// Hits agent `id` at the next tick: takes `damage` health points and, if `is_emp`, stuns it
+    /// for its species' `emp_stun_s`. Without health left it dies; a machine then leaves a
+    /// [`SalvageEvent`]. Hits on an agent that is gone do nothing.
+    pub fn apply_damage(&self, id: AnimalId, damage: f32, is_emp: bool) {
+        lock(&self.shared)
+            .commands
+            .push(Command::Damage { id, damage, is_emp });
+    }
+
+    /// The attacks on the player since the last call, oldest first (only the newest 256 are kept).
+    pub fn take_attacks(&self) -> Vec<HostileAttack> {
+        std::mem::take(&mut lock(&self.shared).attacks)
+    }
+
+    /// The scrap of the machines destroyed since the last call, oldest first. It is not part of a
+    /// save: take it before saving.
+    pub fn take_salvage(&self) -> Vec<SalvageEvent> {
+        std::mem::take(&mut lock(&self.shared).salvage)
+    }
+
     /// Removes every animal of `species` at the next tick.
     pub fn cull_species(&self, species: AnimalSpeciesId, mode: CullMode) {
         lock(&self.shared)
@@ -161,7 +221,8 @@ impl AnimalsHandle {
 
     /// Harvests animal `id`: it is removed at the next tick and its whole body is booked as
     /// `harvested_out_ug` (nothing goes to the soil). Returns what it held at the last tick, or
-    /// `None` if it is not alive in the snapshot or a harvest of it is already queued.
+    /// `None` if it is not alive in the snapshot, is a machine (destroy it for its salvage) or a
+    /// harvest of it is already queued.
     pub fn harvest_id(&self, id: AnimalId) -> Option<HarvestedAnimal> {
         let mut shared = lock(&self.shared);
         let queued = shared
@@ -176,6 +237,7 @@ impl AnimalsHandle {
             .animals
             .binary_search_by_key(&id, |a| a.id)
             .ok()
+            .filter(|&i| !shared.snapshot.combat[i].hitbox.mechanical)
             .map(|i| shared.snapshot.animals[i])?;
         shared.commands.push(Command::Cull(id, CullMode::Harvest));
         Some(HarvestedAnimal {
