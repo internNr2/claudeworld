@@ -1,0 +1,59 @@
+// Procedural ruins stamped into the terrain at generation (worldgen reads this file; nothing in Rust
+// names a rule or a material). `enabled: false` gives a pure wilderness; a post-apocalyptic pack raises
+// the densities and names its own concrete as the material.
+//
+// kind             Foundation     low broken walls around a floor slab, with a doorway
+//                  BunkerShell    hollow walls with a doorway, embrasures and a partly fallen roof slab
+//                  Watchtower     tall roofless shell with a doorway and slit windows on every storey
+//                  BrokenPillars  a raised platform with two rows of snapped pillars
+// wall_material    a solid; also the footing, the pillars, the roof and the rubble
+// floor_material   a solid or loose ground
+// footprint_m      (min, max) length of each side, m (3 to 24)
+// height_m         (min, max) height above the floor, m (0.3 to 24; bunkers and towers from 2.6)
+// decay            0 intact .. 1 almost levelled: how much of the wall tops and the roof is broken away
+//                  and how much rubble lies around
+// density_per_km2  expected sites per km^2 of buildable country; 0 switches the rule off. A site whose
+//                  64 m cell has no dry, level spot is dropped, so hills and sea hold far fewer.
+//                  There is at most one site per cell: all rules together must stay below 244.
+// max_slope_deg    steepest ground a site may stand on (0 to 30)
+//
+// The site of a cell is drawn from the cumulative densities in file order: changing densities or the
+// order of rules moves the ruins of unvisited chunks.
+(
+    enabled: true,
+    rules: [
+        (
+            name: "stone_foundation",
+            kind: Foundation,
+            wall_material: "limestone",
+            floor_material: "sandstone",
+            footprint_m: (5.0, 9.0),
+            height_m: (0.6, 1.6),
+            decay: 0.55,
+            density_per_km2: 6.0,
+            max_slope_deg: 16.0,
+        ),
+        (
+            name: "bunker_shell",
+            kind: BunkerShell,
+            wall_material: "granite",
+            floor_material: "granite",
+            footprint_m: (5.0, 8.0),
+            height_m: (2.7, 3.2),
+            decay: 0.35,
+            density_per_km2: 4.0,
+            max_slope_deg: 14.0,
+        ),
+        (
+            name: "watchtower_ruin",
+            kind: Watchtower,
+            wall_material: "limestone",
+            floor_material: "limestone",
+            footprint_m: (4.0, 5.5),
+            height_m: (7.0, 11.0),
+            decay: 0.45,
+            density_per_km2: 4.0,
+            max_slope_deg: 18.0,
+        ),
+    ],
+)

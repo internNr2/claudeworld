@@ -27,10 +27,11 @@ use crate::data::{BiomeData, PatchConditions, RegolithData, WorldgenData};
 use crate::error::WorldgenError;
 use crate::noise::{Fractal, simplex, smoothstep, stream};
 use crate::plan::{FLAG_LAKE, FLAG_OCEAN, WorldPlan};
+use crate::structures::{GroundColumn, GroundSample, StructureSite, Structures};
 use cliffs::{Cliffs, Terraced};
 use cw_core::consts::{BRICK_SIZE, CHUNK_BRICKS, CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
-use cw_data::{MaterialRegistry, PlantRegistry};
+use cw_data::{MaterialRegistry, PlantRegistry, StructureRegistry};
 use cw_voxel::{Brick, BrickArray, Chunk, ChunkSource, Voxel};
 use fastnoise_lite::FastNoiseLite;
 use ores::{OreContext, OreIndex};
@@ -170,6 +171,8 @@ struct ColumnSet {
     trees: Vec<Arc<trees::CachedTree>>,
     /// The physical props that reach this chunk column, in stamping order.
     props: Vec<PropSpawn>,
+    /// The structure that reaches this chunk column, if any.
+    structure: Option<Arc<StructureSite>>,
 }
 
 /// Per plan cell grids (x-fastest, the layout of the plan maps) for drawing distant terrain.
@@ -225,6 +228,8 @@ pub struct PlanChunkSource {
     tree_cache: Mutex<trees::TreeCache>,
     /// The physical scatter rules (voxel-stamped boulders, ADR 0009).
     props: props::PropsRt,
+    /// The structure rules (ruins).
+    structures: Structures,
 }
 
 fn voxel_of(
@@ -427,14 +432,59 @@ impl PlanChunkSource {
             max_tree_m,
             tree_cache: Mutex::new(trees::TreeCache::default()),
             props: props::PropsRt::new(scatter),
+            structures: Structures::new(
+                seed,
+                &StructureRegistry::load_bundled(registry)?,
+                registry,
+            )?,
             plan,
         })
     }
 
-    /// Height of the tallest tree of any biome in metres. Terrain bounds used to decide that a
-    /// chunk is air must add it, or the top of a tall crown is cut off flat.
+    /// Replaces the bundled structure rules (`structures.ron`) by `structures`: another ruin
+    /// pack, or a disabled registry for a world without ruins.
+    pub fn with_structures(
+        mut self,
+        structures: &StructureRegistry,
+        registry: &MaterialRegistry,
+    ) -> Result<Self, WorldgenError> {
+        self.structures = Structures::new(self.plan.config().seed, structures, registry)?;
+        // The cached trees kept clear of the old structures.
+        self.tree_cache = Mutex::new(trees::TreeCache::default());
+        Ok(self)
+    }
+
+    /// The structures whose footprint overlaps the rectangle `min_m ..= max_m` (`(x, z)`, metres),
+    /// ordered by grid row, then column. A pure function of the seed, the plan and the rules.
+    pub fn structures_in_area(&self, min_m: (f32, f32), max_m: (f32, f32)) -> Vec<StructureSite> {
+        self.structures
+            .sites_in(min_m, max_m, |x, z| self.ground_sample(x, z))
+            .map(Arc::unwrap_or_clone)
+            .collect()
+    }
+
+    /// Whether a structure stands within `radius_m` (horizontally) of `(x_m, z_m)`.
+    fn structure_near(&self, x_m: f32, z_m: f32, radius_m: f32) -> bool {
+        self.structures
+            .near((x_m, z_m), radius_m, |x, z| self.ground_sample(x, z))
+    }
+
+    /// What the placement of structures asks about the ground at a point.
+    fn ground_sample(&self, x_m: f32, z_m: f32) -> GroundSample {
+        let sf = self.surface(x_m, z_m);
+        GroundSample {
+            height_m: sf.h_m,
+            slope: sf.slope,
+            cliff: sf.ter.mask > 0.0,
+            water_level_m: (!sf.wl.is_nan()).then_some(sf.wl),
+        }
+    }
+
+    /// Height in metres that the tallest tree of any biome or structure rises above the ground.
+    /// Terrain bounds used to decide that a chunk is air must add it, or the top of a tall crown
+    /// (or tower) is cut off flat.
     pub fn max_tree_m(&self) -> f32 {
-        self.max_tree_m
+        self.max_tree_m.max(self.structures.max_rise_m())
     }
 
     /// The plan this generator reads.
@@ -709,7 +759,7 @@ impl PlanChunkSource {
         for j in j0..=j1 {
             for i in i0..=i1 {
                 top = top.max(
-                    hg.at(i, j) + MAX_DETAIL_M + 3.0 + self.cliffs.max_rise_m() + self.max_tree_m,
+                    hg.at(i, j) + MAX_DETAIL_M + 3.0 + self.cliffs.max_rise_m() + self.max_tree_m(),
                 );
                 let wl = wg.at(i, j);
                 if !wl.is_nan() {
@@ -1039,6 +1089,9 @@ impl PlanChunkSource {
             .collect();
         let trees = self.trees_near(cx, cz);
         let props = self.props_near(cx, cz);
+        let structure = self
+            .structures
+            .site_of_chunk(cx, cz, |x, z| self.ground_sample(x, z));
         let stride = self.strata.max_bounds();
         let mut bounds = vec![0.0f32; CS * CS * stride];
         let mut scratch = Vec::with_capacity(stride);
@@ -1053,6 +1106,7 @@ impl PlanChunkSource {
             stride,
             trees,
             props,
+            structure,
         }
     }
 
@@ -1085,7 +1139,17 @@ impl PlanChunkSource {
             .map(props::top_cell)
             .max()
             .unwrap_or(i32::MIN);
-        if highest.max(bush_top).max(tree_top).max(prop_top) < base_j {
+        let structure_top = set
+            .structure
+            .as_deref()
+            .map_or(i32::MIN, |s| s.top_j(highest));
+        if highest
+            .max(bush_top)
+            .max(tree_top)
+            .max(prop_top)
+            .max(structure_top)
+            < base_j
+        {
             return None;
         }
         let max_ceiling = columns
@@ -1141,6 +1205,14 @@ impl PlanChunkSource {
         self.stamp_ores(pos, columns, &mut buf);
         if base_j <= max_ceiling {
             self.caves.carve(pos, columns, &mut buf, self.water);
+        }
+        // After ores and caves, which would treat the masonry as host rock.
+        if let Some(site) = &set.structure {
+            self.structures
+                .stamp(site, pos, &mut buf, |c| GroundColumn {
+                    top_j: columns[c].top_j,
+                    wet: columns[c].water_j > columns[c].top_j,
+                });
         }
         // Physical props last: nothing after them may change the voxels their proxy stands for.
         props::stamp_props(&set.props, pos, &mut buf);

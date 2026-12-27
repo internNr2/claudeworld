@@ -13,6 +13,7 @@ pub mod grid;
 pub mod lab;
 pub mod noise;
 pub mod plan;
+pub mod structures;
 pub mod test_scene;
 
 pub use chunk::{
@@ -27,4 +28,5 @@ pub use lab::{
     LAB_HEIGHT_M, LAB_SIZE_M, LabPlantSite, generate_lab, showcase_sites, terrain::LabTerrain,
 };
 pub use plan::{FLAG_CHANNEL, FLAG_LAKE, FLAG_OCEAN, FLAG_RIVER, PlanSummary, WorldPlan};
+pub use structures::StructureSite;
 pub use test_scene::{DEFAULT_SIZE_M, generate};

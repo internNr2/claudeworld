@@ -11,6 +11,7 @@
 //! air (the downhill side). The renderer's proxy test checks exactly that state.
 
 use super::{CS, PlanChunkSource};
+use crate::structures;
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
 use cw_core::glam::{IVec3, Quat, Vec3};
@@ -240,6 +241,10 @@ impl PlanChunkSource {
             }
         }
         let scale = rule.scale_range.0 + (rule.scale_range.1 - rule.scale_range.0) * u(4);
+        // The ruin is stamped first and a boulder may not stand in it, nor in its rubble.
+        if self.structure_near(xm, zm, scale + structures::RUBBLE_REACH_M) {
+            return None;
+        }
         if self.tree_trunk_near(xm, zm, scale * 0.6 + TREE_CLEARANCE_M) {
             return None;
         }
