@@ -201,6 +201,144 @@ impl WindConfig {
     }
 }
 
+/// What one kind of extreme event does at full intensity (see `crate::extremes`). Every effect is
+/// linear in the intensity: at half intensity half of the departure from ordinary weather.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtremeEffects {
+    /// Relative frequency among the kinds (0 = never scheduled).
+    pub weight: f64,
+    /// Departure of the air temperature in K.
+    pub temp_anomaly_k: f64,
+    /// Factor on the synoptic wind.
+    pub wind_multiplier: f64,
+    /// Factor on the evaporation demand.
+    pub evap_multiplier: f64,
+    /// Factor on the rain of events and on the rate at which cloud rains out.
+    pub precip_multiplier: f64,
+    /// Rain the event itself brings in mm/h, before `precip_multiplier` and the wetness of the
+    /// place.
+    pub rain_mm_h: f64,
+}
+
+/// Extreme events: multi-day heatwaves, superstorms and droughts (see `crate::extremes`). The
+/// default values are plausible choices, not sourced (check).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ExtremesConfig {
+    /// Whether events are scheduled (events forced by hand always work).
+    pub enabled: bool,
+    /// How extreme the climate is: divides the mean gap between events and multiplies their
+    /// strength, which is limited to 1 (0 = no events, 1 = today). To go beyond today's strongest
+    /// event, raise the effects of the kinds.
+    pub severity_scale: f64,
+    /// Mean of the random part of the gap between two events, in game days.
+    pub interval_mean_days: f64,
+    /// Fixed part of the gap (and of the time before the first event), in game days.
+    pub cooldown_days: f64,
+    /// Shortest event in game days, ramps included.
+    pub duration_min_days: f64,
+    /// Longest event in game days, ramps included.
+    pub duration_max_days: f64,
+    /// Length of the ramp in and of the ramp out in game days (at most half the event each).
+    pub ramp_days: f64,
+    /// Weakest strength drawn at severity 1 (the strongest is 1).
+    pub strength_min: f64,
+    /// Heatwaves.
+    pub heatwave: ExtremeEffects,
+    /// Superstorms.
+    pub superstorm: ExtremeEffects,
+    /// Droughts (short and sharp, on top of the long dry spells of [`DroughtConfig`]).
+    pub drought: ExtremeEffects,
+}
+
+impl Default for ExtremesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            severity_scale: 1.0,
+            interval_mean_days: 60.0,
+            cooldown_days: 12.0,
+            duration_min_days: 2.0,
+            duration_max_days: 5.0,
+            ramp_days: 0.5,
+            strength_min: 0.6,
+            heatwave: ExtremeEffects {
+                weight: 1.0,
+                temp_anomaly_k: 14.0,
+                wind_multiplier: 0.7,
+                evap_multiplier: 2.2,
+                precip_multiplier: 1.0,
+                rain_mm_h: 0.0,
+            },
+            superstorm: ExtremeEffects {
+                weight: 1.0,
+                temp_anomaly_k: -4.0,
+                wind_multiplier: 3.2,
+                evap_multiplier: 1.0,
+                precip_multiplier: 2.8,
+                rain_mm_h: 10.0,
+            },
+            drought: ExtremeEffects {
+                weight: 1.0,
+                temp_anomaly_k: 6.0,
+                wind_multiplier: 1.0,
+                evap_multiplier: 2.0,
+                precip_multiplier: 0.15,
+                rain_mm_h: 0.0,
+            },
+        }
+    }
+}
+
+impl ExtremesConfig {
+    /// Checks the values.
+    pub fn validate(&self) -> Result<(), ClimateError> {
+        let bad = |m: &str| Err(ClimateError::Invalid(format!("extremes: {m}")));
+        let not_negative = |v: f64| v.is_finite() && v >= 0.0;
+        if ![
+            self.severity_scale,
+            self.interval_mean_days,
+            self.cooldown_days,
+            self.ramp_days,
+        ]
+        .into_iter()
+        .all(not_negative)
+        {
+            return bad("severity, interval, cooldown and ramp must be finite and not negative");
+        }
+        if !(self.duration_min_days > 0.0
+            && self.duration_max_days >= self.duration_min_days
+            && self.duration_max_days.is_finite())
+        {
+            return bad("durations must satisfy 0 < min <= max");
+        }
+        if !(0.0..=1.0).contains(&self.strength_min) {
+            return bad("strength_min must be within 0..=1");
+        }
+        let kinds = [&self.heatwave, &self.superstorm, &self.drought];
+        for e in kinds {
+            if !e.temp_anomaly_k.is_finite()
+                || ![
+                    e.weight,
+                    e.wind_multiplier,
+                    e.evap_multiplier,
+                    e.precip_multiplier,
+                    e.rain_mm_h,
+                ]
+                .into_iter()
+                .all(not_negative)
+            {
+                return bad("weights, multipliers and rain must be finite and not negative");
+            }
+        }
+        if self.enabled && kinds.iter().map(|e| e.weight).sum::<f64>() <= 0.0 {
+            return bad("at least one kind needs a weight");
+        }
+        Ok(())
+    }
+}
+
 /// One point of the table of annual temperature amplitude against latitude.
 pub type AmplitudePoint = (f64, f64);
 
@@ -304,6 +442,9 @@ pub struct ClimateConfig {
     /// The surface wind (optional in the data file: the defaults of [`WindConfig`]).
     #[serde(default)]
     pub wind: WindConfig,
+    /// Extreme events (optional in the data file: the defaults of [`ExtremesConfig`]).
+    #[serde(default)]
+    pub extremes: ExtremesConfig,
 }
 
 impl ClimateConfig {
@@ -368,7 +509,8 @@ impl ClimateConfig {
         {
             return bad("storm schedule values must be positive");
         }
-        self.wind.validate()
+        self.wind.validate()?;
+        self.extremes.validate()
     }
 
     /// Latitude in degrees at the world position `z_m` of a world that is `size_z_m` deep.
@@ -440,6 +582,28 @@ mod tests {
         assert_eq!(c.wind, WindConfig::default());
         let wild = BUNDLED.replace("max_wind_m_s: 25.0", "max_wind_m_s: -1.0");
         assert!(ClimateConfig::from_ron(&wild).is_err());
+    }
+
+    #[test]
+    fn the_extremes_section_is_optional_and_checked() {
+        let c = ClimateConfig::bundled().expect("data");
+        assert_eq!(c.extremes, ExtremesConfig::default());
+        let with = |section: &str| {
+            let end = BUNDLED.rfind(')').expect("end of the data");
+            ClimateConfig::from_ron(&format!("{}{section})", &BUNDLED[..end]))
+        };
+        let severe = with("extremes: (severity_scale: 2.0),").expect("partial section");
+        assert_eq!(severe.extremes.severity_scale, 2.0);
+        assert_eq!(severe.extremes.heatwave, ExtremesConfig::default().heatwave);
+        for bad in [
+            "severity_scale: -1.0",
+            "duration_min_days: 0.0",
+            "duration_min_days: 9.0",
+            "strength_min: 1.5",
+            "unknown: 1.0",
+        ] {
+            assert!(with(&format!("extremes: ({bad}),")).is_err(), "{bad}");
+        }
     }
 
     #[test]

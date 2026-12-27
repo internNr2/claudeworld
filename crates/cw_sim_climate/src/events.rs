@@ -6,7 +6,7 @@ use crate::weather::{Storm, Weather, normal};
 use cw_core::rng::{Pcg32, derive_seed};
 
 /// Millimetres per hour in m/s.
-const MM_H_TO_M_S: f64 = 1.0e-3 / 3600.0;
+pub(crate) const MM_H_TO_M_S: f64 = 1.0e-3 / 3600.0;
 /// Stream id of the footprints of storms.
 const FOOTPRINT_STREAM: u64 = 0x434c_4d54_464f_4f54;
 /// Stream id of the schedule of cloudbursts.
@@ -183,7 +183,7 @@ fn unit_pair(rng: &mut Pcg32) -> (f64, f64) {
     )
 }
 
-fn exponential_gap_s(rng: &mut Pcg32, mean_s: f64) -> f64 {
+pub(crate) fn exponential_gap_s(rng: &mut Pcg32, mean_s: f64) -> f64 {
     -(1.0 - f64::from(rng.next_f32())).max(1.0e-9).ln() * mean_s
 }
 

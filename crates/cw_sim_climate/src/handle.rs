@@ -3,6 +3,7 @@
 
 use crate::climate::{BLOCK_SIZE_M, BlockReading, Ledger, Stores};
 use crate::events::WeatherEvent;
+use crate::extremes::{ExtremeEventState, ExtremeKind};
 use cw_sim::climate::{ClimateWindow, StormRequest};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -62,8 +63,11 @@ pub(crate) struct Shared {
     pub focus: Option<(f64, f64)>,
     pub events: Vec<WeatherEvent>,
     pub storms: Vec<StormRequest>,
+    /// Extreme events to start: kind, intensity, duration in game days.
+    pub extremes: Vec<(ExtremeKind, f32, f32)>,
     pub fixed: Option<Option<f64>>,
     pub snapshot: Arc<ClimateSnapshot>,
+    pub extreme: ExtremeEventState,
     pub want_checkpoint: bool,
     pub checkpoint: Option<Vec<u8>>,
     pub checkpoint_interval_ticks: u64,
@@ -104,6 +108,22 @@ impl ClimateHandle {
     /// Starts an event at absolute climate time (tests, scripted scenes).
     pub fn trigger_event(&self, event: WeatherEvent) {
         lock(&self.shared).events.push(event);
+    }
+
+    /// Starts an extreme event over the whole window at the next update (demos, tests, scripted
+    /// scenes): the intensity on its plateau (0 to 1) and its duration in game days, ramps
+    /// included. It joins what is already going on, without a jump. [`ExtremeKind::None`] and
+    /// durations that are not positive start nothing.
+    pub fn force_event(&self, kind: ExtremeKind, intensity: f32, duration_days: f32) {
+        lock(&self.shared)
+            .extremes
+            .push((kind, intensity, duration_days));
+    }
+
+    /// What the extreme events did to the weather at the last update (published together with
+    /// [`ClimateHandle::snapshot`]).
+    pub fn extreme(&self) -> ExtremeEventState {
+        lock(&self.shared).extreme
     }
 
     /// A constant climate with this sea-level air temperature in K, or the normal climate with
