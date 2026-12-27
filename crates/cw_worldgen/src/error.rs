@@ -52,6 +52,9 @@ pub enum WorldgenError {
     /// The scatter rules (`scatter.ron`) could not be loaded or resolved.
     #[error("cannot load scatter rules: {0}")]
     Scatter(#[from] cw_data::DataError),
+    /// The structure rules (`structures.ron`) could not be loaded or resolved.
+    #[error("cannot load structure rules: {0}")]
+    Structures(#[from] cw_data::StructureError),
     /// A cached plan file is corrupt, truncated or from another format version.
     #[error("bad plan file {}: {reason}", path.display())]
     BadPlanFile {

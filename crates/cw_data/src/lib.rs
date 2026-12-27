@@ -15,6 +15,7 @@ pub mod recipes;
 pub mod registry;
 pub mod scatter;
 pub mod stamp;
+pub mod structures;
 pub mod texture_set;
 pub mod tools;
 
@@ -58,6 +59,10 @@ pub use scatter::{
     ScatterRule,
 };
 pub use stamp::{FACETED_ROCK_VARIANTS, FacetedRock, PropStamp, StampShape};
+pub use structures::{
+    ResolvedStructureRule, STRUCTURE_CELL_M, StructureError, StructureKind, StructureRegistry,
+    StructureRule,
+};
 pub use texture_set::{TextureSetDef, TextureSetRegistry, TextureSource};
 pub use tools::{
     HandDef, MAX_CHOP_RADIUS_M, MAX_FOOTPRINT_VOXELS, MIN_CHOP_RADIUS_M, MaterialRole, ToolAction,

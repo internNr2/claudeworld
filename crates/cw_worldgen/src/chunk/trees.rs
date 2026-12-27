@@ -33,6 +33,8 @@ const EMPTY_CAPACITY: usize = 1 << 16;
 const REACH_PER_HEIGHT: f32 = 0.65;
 /// Margin above the mature height in metres (leader lean, foliage above the tip).
 const HEIGHT_MARGIN_M: f32 = 1.5;
+/// Free space kept between the crown of a tree and a structure, m.
+const TREE_STRUCTURE_CLEARANCE_M: f32 = 0.5;
 /// Voxels a trunk root is extended downwards into air.
 const ROOT_DEPTH: i32 = 2;
 
@@ -429,6 +431,13 @@ impl PlanChunkSource {
             .or(t.species.last())?;
         let u = ((anchor.shape >> 48) & 0xFFFF) as f32 / 65_536.0;
         let growth_t = t.min_growth_t + u * (t.max_growth_t - t.min_growth_t);
+        // No tree whose crown would reach a ruin: the ruin would cut voxels out of it that the
+        // instanced tree still draws.
+        let crown_m =
+            species.shape.radius_per_height * species.morph.max_height_m * growth_t.powf(0.85);
+        if self.structure_near(xm, zm, crown_m + TREE_STRUCTURE_CLEARANCE_M) {
+            return None;
+        }
         Some(TreeSite {
             ground_m: sf.h_m,
             top_j,
