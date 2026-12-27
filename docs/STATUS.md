@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-26 · `main` at Round 10 complete, Round 11 Stages 1 to 4 merged, Stage 5 on `feat/r11-s5-daycycle-huts-rain` · **1,344 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-27 · `main` at Round 11 complete (Stages 1 to 5 merged), Round 12 Stage 1 on `feat/r12-s1-ballistics-destruction` · **1,368 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -34,6 +34,7 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 | `K` / `Shift+K` / `U` | String 3D copper wire / remove wires / flip knife switch |
 | `N` / `Shift+N` | Build / dismantle `cw_sim_chem` machines (`E` load/collect/ignite, `O` vent, `J` link) |
 | `C` / `X` | Roast raw food at the aimed fire or hot machine / eat the richest food |
+| `T` / `Shift+T` | Shoot or throw the projectile in hand (hold to repeat; costs its ammunition on foot, free in fly mode) / next projectile |
 | `L` / `M` | Toggle handheld lantern / open Micro-Voxel Workbench window |
 | `Tab` / `F1` / `Esc` / `F3` | Inventory / Controls & Audio Volume / Pause & Save / Debug windows |
 
@@ -62,9 +63,13 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 - **Round 11, Stage 4:** a living soundscape, still without audio files: leaves rustle with the wind and the foliage around the ears, crickets sing on mild dry evenings, birds call in the woods by day (most with a low sun), an owl hoots on calm nights, caves drip with echoes (`AmbientScheduler` in `cw_audio`, deterministic; silent when muted or scripted).
 - **Round 11, Stage 5:** the sun of a persistent world follows the climate's clock through dawn, noon, dusk and night (`day_sun.rs`; `--sun` and the debug sliders pin it); wood laid by hand is drawn in the smooth renderer (`PLACED_STATE_BIT`), natural trees still only once; no rain or snow under roofs and in caves (`roof.rs`); with the atmosphere simulation off the open air refills the oxygen store and only water takes the breath.
 
+### Tools of Destruction (Round 12)
+- **Round 12, Stage 1:** projectiles from `projectiles.ron` (slung stone, kinetic slug, EMP bolt) with gravity and drag, swept through every voxel so nothing is tunnelled through (`ProjectileWorld` in `cw_game`, 120 Hz, deterministic); ragged craters gated by hardness that feed the structural simulation, so shooting out a pillar brings down what stood on it; animals bear wounds; tracers, sparks, flashes and five procedural sounds; `T` / `Shift+T`, `--set ballistics_demo=1`.
+
 ---
 
 ## Known Open Loops & Future Candidates
+- Projectile craters remove their mass from the world, and a thrown stone is gone (`ImpactKind::Voxel::carved_voxels` lists what was carved, for rubble later); falling debris is not hit by projectiles; EMP hits are reported but no machine reacts to them yet.
 - Wood laid before Round 11 Stage 5 carries no placed mark and stays invisible in the smooth renderer until it is laid again; so do logs of felled trees that return to the voxel grid (ADR 0009).
 - Smoke and steam of machines are drawn through roofs.
 - Expand `assets/data/` scientific catalog (more plant/tree species inspired by MIT `ProcThreeTree`, minerals/alloys, chemistry chains, fauna).

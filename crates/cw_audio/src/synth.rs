@@ -107,11 +107,21 @@ pub enum SfxKind {
     OwlHoot,
     /// A drop falls into a pool in a cave.
     CaveDrip,
+    /// A shot leaves the barrel, or a sling cracks.
+    ProjectileFire,
+    /// An energy weapon discharges.
+    EmpFire,
+    /// A projectile chips rock.
+    ImpactRock,
+    /// A projectile thuds into earth or a body.
+    ImpactSoft,
+    /// A projectile clangs on metal.
+    ImpactMetal,
 }
 
 impl SfxKind {
     /// Every one-shot, in the order of the enum.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 28] = [
         Self::StepSoft,
         Self::StepHard,
         Self::StepWood,
@@ -135,6 +145,11 @@ impl SfxKind {
         Self::BirdTrill,
         Self::OwlHoot,
         Self::CaveDrip,
+        Self::ProjectileFire,
+        Self::EmpFire,
+        Self::ImpactRock,
+        Self::ImpactSoft,
+        Self::ImpactMetal,
     ];
 }
 
@@ -707,6 +722,48 @@ fn one_shot(kind: SfxKind) -> Vec<f32> {
             let walls = [(0.13, 0.42), (0.28, 0.25), (0.45, 0.14), (0.66, 0.07)];
             m.echoes(&walls, 2_200.0);
         }
+        SfxKind::ProjectileFire => {
+            m = new(0.45);
+            // The crack, the body of the bang under it, and what comes back from the hills.
+            m.noise(hit(0.004, 2.2).rise(0.0005), (900.0, 13_000.0));
+            m.noise(hit(0.022, 1.3), (180.0, 2_600.0));
+            m.tone(hit(0.03, 1.1), (190.0, 55.0));
+            m.echoes(&[(0.075, 0.14), (0.14, 0.08)], 1_400.0);
+        }
+        SfxKind::EmpFire => {
+            m = new(0.5);
+            // A falling chirp that a mains hum makes rough, with sparks crawling after it.
+            let mut phase = 0.0f32;
+            m.add(hit(0.07, 1.0).rise(0.002), |t, _| {
+                let hz = 320.0 + 3_400.0 * (-t / 0.045).exp();
+                phase = (phase + hz / RATE).fract();
+                let rough = 0.6 + 0.4 * (TAU * 118.0 * t).sin().signum();
+                rough * ((TAU * phase).sin() + 0.35 * (3.0 * TAU * phase).sin())
+            });
+            m.noise(hit(0.006, 0.9), (2_500.0, 14_000.0));
+            m.grains(34, (0.03, 0.38), hit(0.002, 0.45), (3_500.0, 13_000.0));
+        }
+        SfxKind::ImpactRock => {
+            m = new(0.5);
+            m.noise(hit(0.005, 1.8), (1_100.0, 10_000.0));
+            m.ring(hit(0.022, 0.5), 1_450.0, &[1.0, 1.63, 2.44]);
+            m.tone(hit(0.035, 0.8), (150.0, 70.0));
+            // Chips that patter down.
+            m.grains(26, (0.04, 0.42), hit(0.004, 0.4), (1_300.0, 7_000.0));
+        }
+        SfxKind::ImpactSoft => {
+            m = new(0.32);
+            m.tone(hit(0.045, 1.3).rise(0.003), (105.0, 48.0));
+            m.noise(hit(0.03, 1.1).rise(0.003), (70.0, 750.0));
+            m.grains(12, (0.05, 0.24), hit(0.006, 0.2), (500.0, 2_600.0));
+        }
+        SfxKind::ImpactMetal => {
+            m = new(0.6);
+            // The modes of a plate: no two in harmony.
+            m.ring(hit(0.075, 0.8), 830.0, &[1.0, 1.59, 2.76, 4.07, 5.4]);
+            m.noise(hit(0.003, 1.5), (2_000.0, 13_000.0));
+            m.grains(10, (0.01, 0.16), hit(0.002, 0.35), (4_000.0, 12_000.0));
+        }
     }
     m.finish()
 }
@@ -788,6 +845,27 @@ mod tests {
         let taps = [0.0, 0.13, 0.28, 0.45, 0.66].map(at);
         assert!(taps.windows(2).all(|w| w[1] < 0.8 * w[0]), "{taps:?}");
         assert!(taps[1] > 3.0 * at(0.1), "a pause before the echo");
+    }
+
+    #[test]
+    fn shots_and_hits_sound_like_what_they_are() {
+        let bank = SoundBank::generate();
+        let low = |k| share_within(bank.sfx(k), 100.0, 700.0);
+        let high = |k| share_within(bank.sfx(k), 2_000.0, 12_000.0);
+        assert!(low(SfxKind::ImpactSoft) > 0.7, "earthy");
+        assert!(high(SfxKind::ImpactRock) > 2.0 * high(SfxKind::ImpactSoft));
+        assert!(high(SfxKind::EmpFire) > high(SfxKind::ImpactSoft));
+        // Metal rings on after the stone has fallen silent.
+        let late = |k| {
+            let s = bank.sfx(k);
+            rms(&s[samples(0.1)..samples(0.2)]) / rms(&s[..samples(0.05)])
+        };
+        assert!(late(SfxKind::ImpactMetal) > 1.5 * late(SfxKind::ImpactRock));
+        // The crack comes at once.
+        let shot = bank.sfx(SfxKind::ProjectileFire);
+        let peak = shot.iter().map(|s| s.abs()).fold(0.0, f32::max);
+        let first = shot.iter().position(|s| s.abs() == peak);
+        assert!(first.is_some_and(|i| i < samples(0.02)), "{first:?}");
     }
 
     fn rms(s: &[f32]) -> f32 {

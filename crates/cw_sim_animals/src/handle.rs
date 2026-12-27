@@ -102,6 +102,7 @@ pub(crate) enum Command {
     },
     CullSpecies(AnimalSpeciesId, CullMode),
     Cull(AnimalId, CullMode),
+    Wound(AnimalId, f32),
 }
 
 #[derive(Default)]
@@ -157,6 +158,15 @@ impl AnimalsHandle {
     /// Removes one animal at the next tick.
     pub fn cull(&self, id: AnimalId, mode: CullMode) {
         lock(&self.shared).commands.push(Command::Cull(id, mode));
+    }
+
+    /// Wounds animal `id` by `damage_hp` at the next tick. Wounds add up and heal slowly; when
+    /// they reach its health (see [`crate::AnimalsConfig::health_hp_at_1_kg`]) it dies and its
+    /// body goes to the soil.
+    pub fn wound(&self, id: AnimalId, damage_hp: f32) {
+        lock(&self.shared)
+            .commands
+            .push(Command::Wound(id, damage_hp));
     }
 
     /// Harvests animal `id`: it is removed at the next tick and its whole body is booked as

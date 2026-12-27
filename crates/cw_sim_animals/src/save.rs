@@ -58,6 +58,9 @@ struct AnimalSave {
     target: Option<u64>,
     chase_s: f32,
     rest_s: f32,
+    /// Absent in saves from before there were wounds.
+    #[serde(default)]
+    wounds_hp: f32,
     grounded: bool,
 }
 
@@ -118,6 +121,7 @@ fn is_sound(a: &Animal) -> bool {
             a.repro_cooldown_days,
             a.chase_s,
             a.rest_s,
+            a.wounds_hp,
         ]
         .iter()
         .all(|v| v.is_finite())
@@ -147,6 +151,7 @@ impl Animals {
             target: a.target.map(|t| t.0),
             chase_s: a.chase_s,
             rest_s: a.rest_s,
+            wounds_hp: a.wounds_hp,
             grounded: a.grounded,
         });
         let bites = self.pending_prev.iter();
@@ -186,6 +191,7 @@ impl Animals {
                 target: s.target.map(AnimalId),
                 chase_s: s.chase_s,
                 rest_s: s.rest_s,
+                wounds_hp: s.wounds_hp,
                 grounded: s.grounded,
                 ..Animal::new(
                     AnimalId(s.id),

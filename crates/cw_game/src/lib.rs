@@ -5,13 +5,14 @@
 //! ([`PlayerScript`]). Task A2 adds the meeting with rigid-body debris: the capsule for the
 //! physics world ([`Player::capsule`]), the hits on it ([`Player::apply_hits`]) and the blunt
 //! injury event ([`PlayerEvent::Injured`]). Inventory, needs and crafting follow in later tasks
-//! of M6.
+//! of M6. Projectiles, craters and hits are [`ProjectileWorld`] (R12 stage 1).
 //!
 //! Plain structs, no ECS (M7 brings one if creatures need it). The crate depends on `cw_core`,
 //! `cw_data`, `cw_voxel` and `cw_physics`, never on a `cw_sim_*` crate: what the player needs
 //! from a simulation arrives through a narrow port (today the water port of
 //! `cw_physics::character`). Everything here is headless and tested without a window.
 
+mod ballistics;
 mod crafting;
 mod death;
 mod exposure;
@@ -25,6 +26,10 @@ mod save;
 mod script;
 mod water;
 
+pub use ballistics::{
+    ActorId, BALLISTICS_DT_S, BALLISTICS_STEPS_PER_TICK, CarvedVoxel, FlightSegment, ImpactEvent,
+    ImpactKind, Projectile, ProjectileWorld, TargetHitbox, line_of_fire_m,
+};
 pub use crafting::{
     CraftError, advance as advance_craft, can_craft, cancel as cancel_craft, craftable,
     pick_inputs, start as start_craft,

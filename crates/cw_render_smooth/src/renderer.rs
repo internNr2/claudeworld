@@ -797,6 +797,7 @@ pub struct SmoothRenderer {
     /// Bodies that push the vegetation aside (packed per frame around the camera).
     bend_actors: Vec<crate::wind::BendActor>,
     point_lights: Vec<PointLight>,
+    bolts: Vec<crate::ballistic_fx::Bolt>,
     /// Point lights the last prepared frame shades.
     point_lights_drawn: usize,
     /// The last prepared frame has water to draw (opaque depth is copied and the water drawn).
@@ -1666,6 +1667,7 @@ impl SmoothRenderer {
             precip,
             bend_actors: Vec::new(),
             point_lights: Vec::new(),
+            bolts: Vec::new(),
             point_lights_drawn: 0,
             water_active: false,
             smoke_active: false,
@@ -2452,6 +2454,13 @@ impl SmoothRenderer {
     pub fn set_point_lights(&mut self, lights: &[PointLight]) {
         self.point_lights.clear();
         self.point_lights.extend_from_slice(lights);
+    }
+
+    /// Replaces the tracers and sparks drawn this frame (see [`crate::ballistic_fx`]; at most
+    /// [`crate::ballistic_fx::MAX_BOLTS`]). An empty list costs nothing.
+    pub fn set_bolts(&mut self, bolts: &[crate::ballistic_fx::Bolt]) {
+        self.bolts.clear();
+        self.bolts.extend_from_slice(bolts);
     }
 
     /// Time the last sync took, in milliseconds.
@@ -4853,8 +4862,12 @@ impl SmoothRenderer {
         // The flames of the point lights first (the buffer keeps the first particles).
         let mut drawn = crate::lights::flame_glows(&self.point_lights, cam);
         drawn.extend_from_slice(particles);
-        self.ambient_gpu
-            .upload(queue, if lit { &drawn } else { &[] });
+        let (bolts, drawn) = if lit {
+            (&self.bolts[..], &drawn[..])
+        } else {
+            (&[][..], &[][..])
+        };
+        self.ambient_gpu.upload(queue, (bolts, cam), drawn);
         self.ambient_active = !self.ambient_gpu.is_empty();
     }
 

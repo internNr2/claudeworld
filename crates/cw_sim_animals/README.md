@@ -37,3 +37,5 @@ Animals (PLAN section 5; M7b task B): needs-driven agents in the simulated windo
 - Tests: `tests/understory.rs` (hide, alert radius, browse, exact C/N/P/K books with hiding and browsing, determinism whatever the order of the spots); the shared scenes are in `tests/common/mod.rs`.
 
 **Saving (R11 stage 3, `save.rs`).** `Animals::to_save() -> AnimalsSave` and `restore(&AnimalsSave)`; while the simulation runs, `AnimalsHandle::request_save` and `take_save`. Versioned RON with the species by name, every living agent, the ledger, the counters, and the bites and deposits on their way through the forage port. `restore` checks the books and changes nothing on an error (`AnimalsSaveError`). Tests: `tests/save.rs`.
+
+**Wounds (R12 stage 1).** `AnimalsHandle::wound(id, damage_hp)` hurts an animal at the next tick. It bears `health_hp_at_1_kg` times the cube root of its mass, heals `wounds_healed_hp_per_day`, and dies of `DeathCause::Wounds` beyond that; the body goes to the soil like any other, so the books stay exact. Wounds are saved and hashed.

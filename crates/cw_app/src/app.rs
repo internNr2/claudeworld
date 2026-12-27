@@ -257,6 +257,10 @@ struct Game {
     industry_demo: Option<crate::industry_demo::IndustryDemo>,
     /// `--set hearth_demo=1`: the scripted hut with a fire.
     hearth_demo: Option<crate::hearth_demo::HearthDemo>,
+    /// Shooting (`T`), the projectiles in the air and what they look and sound like.
+    ballistics: crate::ballistics::BallisticsTool,
+    /// `--set ballistics_demo=1`: the scripted wall that is shot at.
+    ballistics_demo: Option<crate::ballistics_demo::BallisticsDemo>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -619,6 +623,20 @@ fn start_audio(
     GameAudio::new(Arc::clone(registry), enabled, dir)
 }
 
+/// The projectiles of a new game over the world of `seed`.
+fn start_ballistics(
+    registry: &Arc<MaterialRegistry>,
+    seed: u64,
+) -> Result<crate::ballistics::BallisticsTool> {
+    let defs = cw_data::ProjectileRegistry::load_bundled(registry);
+    let defs = Arc::new(defs.context("cannot load the projectiles")?);
+    Ok(crate::ballistics::BallisticsTool::new(
+        defs,
+        Arc::clone(registry),
+        seed,
+    ))
+}
+
 /// `--set` key: 0 submits the GPU simulation ticks as they are recorded instead of spreading them
 /// over the frames that follow (default 1, see [`cw_gpu::SimSubmitQueue`]).
 const SIM_GPU_DEFER_KEY: &str = "sim_gpu_defer";
@@ -970,6 +988,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_industry::KEYS.contains(&key.as_str())
             || crate::industry_demo::KEYS.contains(&key.as_str())
             || crate::hearth_demo::KEYS.contains(&key.as_str())
+            || crate::ballistics_demo::KEYS.contains(&key.as_str())
             || crate::workbench::KEYS.contains(&key.as_str())
             || crate::night_lights::KEYS.contains(&key.as_str())
             || crate::micro_world::KEYS.contains(&key.as_str())
@@ -1149,7 +1168,6 @@ impl Game {
             use_sim_thread(opts),
         )?;
         player.attach_structural(sim.structural().clone());
-        sim.set_after_tick(player.after_tick())?;
         sim.set_lookahead(true);
         // The voxel water runs before the hydro (see `cw_sim_fluid3d`) and talks to it through a
         // coupling port.
@@ -1336,6 +1354,8 @@ impl Game {
             }
             None => None,
         };
+        let ballistics = start_ballistics(&registry, setup.config.seed)?;
+        sim.set_after_tick(ballistics.after_tick(&player, animals.as_ref()))?;
         let nature = crate::nature::NatureSaver::new(
             &dir,
             plants.as_ref().map(|p| p.handle.clone()),
@@ -1415,6 +1435,10 @@ impl Game {
             machine_visuals: Default::default(),
             industry_demo: crate::industry_demo::IndustryDemo::from_overrides(&opts.overrides),
             hearth_demo: crate::hearth_demo::HearthDemo::from_overrides(&opts.overrides),
+            ballistics,
+            ballistics_demo: crate::ballistics_demo::BallisticsDemo::from_overrides(
+                &opts.overrides,
+            ),
             industry,
             hydro,
             atmos,
@@ -1622,7 +1646,6 @@ impl Game {
         )?;
         player.attach_structural(sim.structural().clone());
         player.attach_weather(crate::weather::on_the_body(None, &opts.overrides));
-        sim.set_after_tick(player.after_tick())?;
         sim.set_lookahead(true);
         // No hydro and no climate here: the plants use the standalone moisture and temperature
         // (the Lab panel overrides them).
@@ -1646,6 +1669,8 @@ impl Game {
             }
             _ => None,
         };
+        let ballistics = start_ballistics(&registry, SCENE_SEED)?;
+        sim.set_after_tick(ballistics.after_tick(&player, animals.as_ref()))?;
         // Industry after the plants; in the lab it stands a working testbench on the pad.
         let industry = match industry_created {
             Some((mut subsystem, mut tool)) => {
@@ -1715,6 +1740,10 @@ impl Game {
             machine_visuals: Default::default(),
             industry_demo: crate::industry_demo::IndustryDemo::from_overrides(&opts.overrides),
             hearth_demo: crate::hearth_demo::HearthDemo::from_overrides(&opts.overrides),
+            ballistics,
+            ballistics_demo: crate::ballistics_demo::BallisticsDemo::from_overrides(
+                &opts.overrides,
+            ),
             industry,
             hydro: None,
             atmos: None,
@@ -1903,6 +1932,7 @@ impl Game {
         cues.append(&mut self.micro.cues);
         cues.append(&mut self.build.cues);
         cues.append(&mut self.understory.cues);
+        cues.append(&mut self.ballistics.cues);
         let outdoors = self.outdoors();
         let ears = (self.camera.position_m, self.camera.forward());
         self.audio
@@ -2383,6 +2413,13 @@ impl App {
             grabbed,
         );
         let display_tick = game.sim.display_tick();
+        let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+        let trigger = grabbed
+            && self.input.keys.contains(&crate::ballistics::FIRE_KEY)
+            && !shift.iter().any(|k| self.input.keys.contains(k))
+            && !game.sculpt.captures_input();
+        game.ballistics
+            .aim(game.camera.position_m, game.camera.forward(), trigger);
         game.player
             .frame(&mut game.camera, display_tick, bench_info.is_some());
         // Streaming: load and unload chunks around the camera, move the render window.
@@ -2865,6 +2902,25 @@ impl App {
                 }
             }
         }
+        if let Some(l) = lease.as_mut()
+            && let Some(demo) = game.ballistics_demo.as_mut()
+            && game.session.as_ref().is_none_or(Session::settled)
+        {
+            let built = demo.frame(
+                l.world(),
+                &game.registry,
+                &mut game.camera,
+                &game.ballistics,
+            );
+            if let Some(event) = built {
+                l.emit(event);
+            }
+        }
+        game.ballistics.frame(display_tick, demo_dt_s as f32);
+        game.ballistics.append_lights(&mut point_lights);
+        if let Some(smooth) = game.renderer.smooth_mut() {
+            game.ballistics.draw(smooth, demo_dt_s as f32);
+        }
         // The sprint widens the view that is drawn, not the setting.
         let settings = RenderSettings {
             fov_y_deg: game.settings.fov_y_deg + game.player.fov_kick_deg(),
@@ -3133,6 +3189,7 @@ impl App {
                 }
             }
             game.understory.hud(&ctx, dt_s);
+            game.ballistics.hud(&ctx, dt_s);
             if let Some(lab) = game.lab.as_mut().filter(|_| !sculpting && debug_open) {
                 lab.ui(
                     &ctx,
@@ -3582,7 +3639,8 @@ impl App {
         let demo_ready = demo_ready
             && (game.industry_demo.as_ref())
                 .is_none_or(crate::industry_demo::IndustryDemo::shot_ready)
-            && (game.hearth_demo.as_ref()).is_none_or(crate::hearth_demo::HearthDemo::shot_ready);
+            && (game.hearth_demo.as_ref()).is_none_or(crate::hearth_demo::HearthDemo::shot_ready)
+            && (game.ballistics_demo.as_ref()).is_none_or(|d| d.shot_ready(&game.ballistics));
         let screenshot_ready = demo_ready
             && match (self.bench.as_ref(), game.session.as_ref()) {
                 // World benchmark: a frame of the flight (counted from the start of the flight).
@@ -4177,6 +4235,17 @@ impl App {
             KeyCode::KeyP => {
                 if let Some(g) = self.game.as_mut() {
                     g.granular.pour_mode = !g.granular.pour_mode;
+                }
+            }
+            crate::ballistics::FIRE_KEY => {
+                let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+                let shift = shift.iter().any(|k| self.input.keys.contains(k));
+                if let Some(g) = self.game.as_mut() {
+                    if shift {
+                        g.ballistics.cycle();
+                    } else {
+                        g.ballistics.pull();
+                    }
                 }
             }
             KeyCode::KeyL => {

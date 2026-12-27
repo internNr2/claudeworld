@@ -218,6 +218,11 @@ impl Animals {
                         self.remove_body(i, DeathCause::Cull, mode == CullMode::Harvest);
                     }
                 }
+                Command::Wound(id, damage_hp) => {
+                    if let Some(i) = self.index_of(id).filter(|&i| self.agents[i].died.is_none()) {
+                        self.wound(i, damage_hp);
+                    }
+                }
             }
         }
     }
@@ -420,6 +425,7 @@ impl Subsystem for Animals {
                 a.hydration_frac,
                 a.yaw_rad,
                 a.repro_cooldown_days,
+                a.wounds_hp,
             ] {
                 h.u64(u64::from(v.to_bits()));
             }
@@ -446,7 +452,7 @@ impl Subsystem for Animals {
     fn summary(&self) -> Option<String> {
         let s = &self.stats;
         Some(format!(
-            "{} animals, {} births, {} kills, {} starved, {} dehydrated, {} old, {} culled, grazed {:.3} kg, C living {:.1} g respired {:.1} g deposited {:.1} g",
+            "{} animals, {} births, {} kills, {} starved, {} dehydrated, {} old, {} culled, {} wounded to death, grazed {:.3} kg, C living {:.1} g respired {:.1} g deposited {:.1} g",
             self.agents.len(),
             s.births,
             s.kills,
@@ -454,6 +460,7 @@ impl Subsystem for Animals {
             s.dehydrated,
             s.aged,
             s.culled,
+            s.wounded,
             s.grazed_mg as f64 * 1.0e-6,
             self.living_ug()[0] as f64 * 1.0e-6,
             self.ledger.respired_out_ug[0] as f64 * 1.0e-6,
