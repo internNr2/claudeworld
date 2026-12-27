@@ -203,3 +203,7 @@ A new machine links itself to the nearest partner its role goes with (boiler to 
 - `--set hearth_demo=1` (`hearth_demo.rs`) builds a hut with a burning furnace around the camera; `hearth_demo=2` builds it of wood.
 
 **R11 Stage 5: the day goes by (`day_sun.rs`).** In a persistent world the sun follows the climate's clock (a day is 40 minutes, a new world starts at 9:00) with the season and the latitude, gliding between the climate's updates. `--sun`, `--set sun_elevation` and `--set sun_azimuth` pin it, and so do the sliders of the debug window until *sun follows the day* is ticked again. Without a climate (the Lab, the test scene, `--set climate_off=1`) the sun stands still.
+
+**R12 Stage 3: data packs and the first night's fire.**
+- **`--pack DIR`** (e.g. `packs/earth_2100`): the data files in DIR replace those of `assets/data`, including `climate.ron` and `worldgen/*.ron` (see `cw_data::pack`). The save does not record its pack: give each pack worlds of its own with `--world`.
+- **Campfire.** The first machine of the picker (`N`): 6 kg of stone and 1 kg of wood. `E` lays on fuel (what is in hand first, up to 1.7 kg of oak: about 40 minutes) and lights it, also while it burns. It warms, dries and roasts as every hot machine does, and has no vent, pipes or shafts. `--set hearth_demo=3` puts one in a wooden hut.

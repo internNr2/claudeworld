@@ -89,6 +89,17 @@
             time_s: 2400.0,
         ),
         // ---- Industrial machines (M9 survival-to-industry loop) ----
+        // Four loose stones and two fallen sticks: the first night's fire. Its fuel comes on top.
+        (
+            name: "campfire",
+            display_name: "Campfire",
+            inputs: [
+                (what: Tag("stone"), mass_kg: 6.0),
+                (what: Tag("wood"), mass_kg: 1.0),
+            ],
+            output: Machine("campfire"),
+            time_s: 600.0,
+        ),
         (
             name: "kiln",
             display_name: "Kiln",

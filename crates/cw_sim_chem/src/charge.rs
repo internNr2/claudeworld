@@ -3,7 +3,7 @@
 //! of what the player carries.
 
 use crate::machine::{ChemTables, Machine};
-use crate::reaction_engine::CompiledProcess;
+use crate::reaction_engine::{CompiledCombustion, CompiledProcess};
 use cw_core::ids::MaterialId;
 use cw_data::MachineRole;
 
@@ -15,6 +15,8 @@ const MILLI: u64 = 1000;
 const CHARGE_LIQUID_MG: u64 = 10_000_000;
 /// Share of the chamber a charge may fill (the rest is for the gas).
 const FILL_SHARE: f64 = 0.8;
+/// An open fire takes more fuel once this share of its bed is free.
+const STOKE_FROM: f64 = 0.1;
 /// Fuel put in over the computed need, for the losses through the walls.
 const FUEL_RESERVE: f64 = 1.25;
 /// Tries at a smaller charge that leaves enough fuel, each half of the one before.
@@ -105,6 +107,13 @@ impl ChemTables {
         if m.ruptured || !Self::has_firebox(role) {
             return Charge::default();
         }
+        if role == MachineRole::Hearth {
+            let hearth = self.open_fire_load(m, have, prefer).into_iter().collect();
+            return Charge {
+                chamber: Vec::new(),
+                hearth,
+            };
+        }
         if role == MachineRole::Boiler {
             let liquid = self.liquids.iter().find(|l| have(l.material) > 0);
             let room = |id| (self.room_m3(m) / self.volume_m3(id, 1)) as u64;
@@ -143,6 +152,38 @@ impl ChemTables {
             milli /= 2;
         }
         charge
+    }
+
+    /// The fuel a player lays on an open fire, as much as its bed has room for: of `prefer` if it
+    /// burns, else of what they hold the most heat of. None while the bed is nearly full.
+    fn open_fire_load(
+        &self,
+        m: &Machine,
+        have: &dyn Fn(MaterialId) -> u64,
+        prefer: Option<MaterialId>,
+    ) -> Option<(MaterialId, u64)> {
+        let bed_m3 = f64::from(self.def(m).chamber_volume_m3) * FILL_SHARE;
+        let laid_m3: f64 = (m.hearth.solids_mg.iter())
+            .filter(|(id, _)| self.is_fuel(**id))
+            .map(|(id, mg)| self.volume_m3(*id, *mg))
+            .sum();
+        let room_m3 = bed_m3 - laid_m3;
+        if room_m3 < STOKE_FROM * bed_m3 {
+            return None;
+        }
+        let heat = |c: &CompiledCombustion| {
+            f64::from(c.reaction.heat_of_reaction_j_kg) * have(c.fuel) as f64
+        };
+        let wanted = |c: &CompiledCombustion| Some(c.fuel) == prefer;
+        let best = (self.combustions.iter())
+            .filter(|c| have(c.fuel) > 0)
+            .max_by(|a, b| {
+                (wanted(a).cmp(&wanted(b)))
+                    .then(heat(a).total_cmp(&heat(b)))
+                    .then(b.fuel.cmp(&a.fuel))
+            })?;
+        let room_mg = (room_m3 / self.volume_m3(best.fuel, 1)) as u64;
+        Some((best.fuel, have(best.fuel).min(room_mg)))
     }
 
     fn process_to_charge(

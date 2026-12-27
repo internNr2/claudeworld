@@ -41,17 +41,13 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// Newest modification time over the material and shader directories, `plants.ron`,
 /// `animals.ron`, `machines.ron` and `reactions.ron`.
 pub fn watched_stamp() -> Option<SystemTime> {
-    newest(&cw_data::materials_dir(), "ron")
+    let materials = cw_data::pack::active().resolve_dir("materials");
+    (materials.iter().flatten().filter_map(|p| modified(p)).max())
         .max(newest(&shader_dir(), "wgsl"))
         .max(modified(&PlantRegistry::bundled_path()))
         .max(modified(&AnimalRegistry::bundled_path()))
-        .max(modified(&data_file("machines.ron")))
-        .max(modified(&data_file("reactions.ron")))
-}
-
-/// A file of `assets/data`.
-fn data_file(name: &str) -> PathBuf {
-    cw_data::assets_dir().join("data").join(name)
+        .max(modified(&cw_data::data_path("machines.ron")))
+        .max(modified(&cw_data::data_path("reactions.ron")))
 }
 
 /// Checks that every material of `old` still has its id and name in `new`: the world stores ids.

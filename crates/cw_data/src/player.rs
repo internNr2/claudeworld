@@ -282,9 +282,9 @@ impl PlayerData {
         Self::parse(&text, path)
     }
 
-    /// Loads `assets/data/player.ron`.
+    /// Loads `assets/data/player.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled() -> Result<Self, PlayerDataError> {
-        Self::load_file(&crate::assets_dir().join("data").join("player.ron"))
+        Self::load_file(&crate::data_path("player.ron"))
     }
 }
 

@@ -222,6 +222,9 @@ impl BuildTool {
             BuildAction::Place => return false,
             BuildAction::Use => machine_ops::use_machine(industry, id, hands),
             BuildAction::Dismantle => machine_ops::dismantle(industry, id, hands),
+            BuildAction::Vent | BuildAction::Link if is_open_fire(industry, id) => {
+                "an open fire has no vent and no ports".into()
+            }
             BuildAction::Vent => {
                 let snap = industry.handle.snapshot();
                 let open = !snap.machine(id).is_some_and(|m| m.vent_open);
@@ -326,6 +329,12 @@ pub fn clearings(industry: &IndustryTool) -> Vec<BendActor> {
     snap.machines.iter().filter_map(clear).collect()
 }
 
+fn is_open_fire(industry: &IndustryTool, id: MachineId) -> bool {
+    let snap = industry.handle.snapshot();
+    let def = (snap.machine(id)).and_then(|m| industry.definitions().get(&m.def_name));
+    def.is_some_and(|d| d.role == MachineRole::Hearth)
+}
+
 /// What machine `m` does and what the keys do to it, in one line.
 fn status_line(
     m: &MachineSnapshot,
@@ -336,6 +345,17 @@ fn status_line(
     let name = &def.display_name;
     if m.ruptured {
         return format!("{name} | BURST | [Shift+N] take apart");
+    }
+    if def.role == MachineRole::Hearth {
+        // An open fire has no vent, pressure or ports.
+        let kg = m.fuel_mg as f64 * 1.0e-6;
+        return if m.lit {
+            format!("{name} | burning, {kg:.1} kg of fuel left   [E] Lay on fuel")
+        } else if m.fuel_mg > 0 {
+            format!("{name} | out, {kg:.1} kg of fuel   [E] Light")
+        } else {
+            format!("{name} | out   [E] Lay on fuel and light")
+        };
     }
     let mut line = format!(
         "{name} | {:.0} K | {:.0} kPa",

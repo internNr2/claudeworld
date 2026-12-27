@@ -135,3 +135,9 @@ Each material file is a RON list of materials. `air` is mandatory and is id 0; t
 - `ScatterKind::HangingVine`: hangs over a lip or from the edge of a ceiling. For it `slope_range_deg` is the steepness of the face it hangs in front of. Bundled: `cliff_hanging_vines`. Rules roll by their index in the file, so append new ones.
 
 **R11 stage 3.** `Material::roasts_to: Option<Roasting { into, mass_yield }>` and `served_k` (a food that is served warm). `MaterialRegistry::load_dir` checks that the product exists, feeds more per kg of raw food and holds no more of any element than the raw food did (`DataError::BadRoasting`). `NeedsData::exposure: ExposureData` (wind, rain, wet clothes, fires, shelter) and `FoodData::roast_kg`. New material `roasted_berries`; it is a `Solid` like `berries`, because the hydro carries at most eight granular materials.
+
+## R12 Stage 3: data packs (`pack.rs`)
+
+- A pack is a directory laid out like `assets/data` that holds only the files it replaces, as a whole (entries are not merged). `DataPack::open(Option<&Path>)` checks the directory and its optional `pack.ron` (`PackManifest`: `name`, `display_name`, `description`); `resolve("climate.ron")` gives the pack's file or the bundled one; `resolve_dir("materials")` gives the bundled files with those of the pack in place of and added to them. Errors: `PackError`. Files that replace nothing are logged as warnings.
+- `DataPack::activate()` chooses the pack of the process, once and before any data is loaded. Every `load_bundled` and `data_path(rel)` read through it, in whichever crate, so the generator, the simulation and the renderer always see the same data. Without it they read `assets/data`. Textures and shaders are not part of a pack.
+- Example: `packs/earth_2100`. `MachineRole::Hearth` (`campfire` in `machines.ron`): an open fire whose chamber volume limits the fuel laid on it.

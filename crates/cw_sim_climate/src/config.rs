@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 /// The bundled climate data.
+/// Largest shift of the mean temperature, K (a unit mistake guard).
+const MAX_OFFSET_K: f64 = 30.0;
 const BUNDLED: &str = include_str!("../../../assets/data/climate.ron");
 
 /// Errors loading or checking the climate data.
@@ -224,6 +226,10 @@ pub struct ClimateConfig {
     pub latitude_south_deg: f64,
     /// Half the annual temperature range in K by absolute latitude (ascending).
     pub annual_amplitude_k: Vec<AmplitudePoint>,
+    /// Added to the annual mean temperature the world plan gives a place, in K: a warmer or colder
+    /// world on the same map.
+    #[serde(default)]
+    pub mean_temperature_offset_k: f64,
     /// Lag of the warmest day behind the solstice, as a fraction of the year.
     pub warmest_lag_fraction: f64,
     /// Half the daily temperature range under a clear sky in K.
@@ -333,6 +339,9 @@ impl ClimateConfig {
         {
             return bad("annual_amplitude_k needs ascending latitudes");
         }
+        if !(-MAX_OFFSET_K..=MAX_OFFSET_K).contains(&self.mean_temperature_offset_k) {
+            return bad("mean_temperature_offset_k must be within -30..=30");
+        }
         if !(self.vapour_scale_height_m > 0.0
             && self.vapour_exchange_time_s > 0.0
             && self.cloud_conversion_time_s > 0.0
@@ -420,6 +429,23 @@ mod tests {
         // The storm of the data file equals the built-in default of the hydro fallback.
         assert_eq!(c.storm, WeatherConfig::default());
         assert_eq!(c.wind, WindConfig::default());
+    }
+
+    #[test]
+    fn the_example_pack_is_a_warmer_and_stormier_world() {
+        let now = ClimateConfig::bundled().expect("bundled");
+        let text = include_str!("../../../packs/earth_2100/climate.ron");
+        let then = ClimateConfig::from_ron(text).expect("pack");
+        assert_eq!(now.mean_temperature_offset_k, 0.0);
+        assert!(then.mean_temperature_offset_k > 2.0);
+        assert!(then.storm.storm_interval_mean_days < now.storm.storm_interval_mean_days);
+        assert!(then.storm.peak_mm_h_median > now.storm.peak_mm_h_median);
+        let speed = |c: &ClimateConfig| c.wind.base_wind_m_s[0].hypot(c.wind.base_wind_m_s[1]);
+        assert!(speed(&then) > speed(&now) && then.wind.max_wind_m_s > now.wind.max_wind_m_s);
+        // The clock is shared with the tools and the needs, which the pack leaves alone.
+        assert_eq!(then.day_length_s, now.day_length_s);
+        let wild = text.replace("offset_k: 4.5", "offset_k: 277.0");
+        assert!(ClimateConfig::from_ron(&wild).is_err());
     }
 
     #[test]

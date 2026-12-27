@@ -107,6 +107,60 @@ fn a_charged_bloomery_fires_itself_up_and_smelts_all_its_ore() {
 }
 
 #[test]
+fn a_campfire_burns_the_sticks_laid_on_it_and_goes_out() {
+    let mut r = Rig::new();
+    let id = r.place("campfire", 0);
+    // Nothing closes an open fire: its hot air never bursts it.
+    r.f.set_vent(id, false);
+    assert!(r.m(id).vent_open);
+    let (wood, coal, ash) = (r.mat("oak_wood"), r.mat("charcoal"), r.mat("ash"));
+    // What is in hand goes first, no more than the bed holds, and into the fire alone.
+    let have = |_| 10_000_000;
+    let c = r.t.plan_charge(r.m(id), &have, Some(wood));
+    assert!(c.chamber.is_empty() && c.hearth.len() == 1);
+    assert_eq!(c.hearth[0].0, wood);
+    assert!((1_000_000..3_000_000).contains(&c.hearth[0].1), "{c:?}");
+    assert_eq!(
+        r.t.plan_charge(r.m(id), &have, Some(coal)).hearth[0].0,
+        coal
+    );
+
+    // One stick of 0.5 kg.
+    let mut purse = BTreeMap::from([(wood, 500_000)]);
+    r.charge(id, &mut purse);
+    assert_eq!(purse[&wood], 0);
+    r.run(20 * 60);
+    let burning = r.m(id);
+    assert!(burning.hearth.lit);
+    // Whole milligrams of fuel each step: a little over the rating.
+    assert!((12_000.0..12_500.0).contains(&burning.hearth.burn_w));
+    let left = r.t.hearth_fuel_mg(burning);
+    assert!(
+        (400_000..480_000).contains(&left),
+        "{left} mg after a minute"
+    );
+    // More can be laid on while it burns, but not onto a full bed.
+    assert!(!r.t.plan_charge(burning, &have, None).is_empty());
+    let mut more = BTreeMap::from([(wood, 9_000_000)]);
+    r.charge(id, &mut more);
+    r.run(20);
+    assert!(r.t.plan_charge(r.m(id), &have, None).is_empty());
+
+    let mut minutes = 1;
+    let mut peak_k = 0.0f64;
+    while r.m(id).hearth.lit {
+        r.run(20 * 60);
+        minutes += 1;
+        peak_k = peak_k.max(r.m(id).temp_k);
+        assert!(minutes < 90, "it burns out");
+    }
+    assert!((25..70).contains(&minutes), "{minutes} minutes");
+    assert!((600.0..1000.0).contains(&peak_k), "{peak_k} K");
+    assert!(r.f.collect(id)[&ash] > 0);
+    assert_eq!(r.f.invariants(), Vec::<String>::new());
+}
+
+#[test]
 fn a_bloomery_smelts_copper_ore_to_copper_and_the_books_close() {
     let mut r = Rig::new();
     let id = r.place("bloomery_furnace", 0);

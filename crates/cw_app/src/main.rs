@@ -60,9 +60,11 @@ mod world_files;
 
 use anyhow::{Context, Result, anyhow, bail};
 use app::{Options, StartCamera};
+use cw_data::DataPack;
 use cw_render::ViewMode;
 use cw_render_smooth::{MesherKind, TreeDetailTier};
 use render_backend::RendererKind;
+use std::path::Path;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -74,6 +76,9 @@ const USAGE: &str = "\
 claudeworld [options]
   --world DIR                persistent world: open DIR if it exists, else create it (default saves/default)
   --seed N                   seed of a new world (ignored if the world exists)
+  --pack DIR                 data pack: files in DIR (climate.ron, machines.ron, materials/resources.ron, ...)
+                             replace those of assets/data, the rest stays; e.g. packs/earth_2100. Give each
+                             pack worlds of its own (--world)
   --survival                 start as a player with a body (gravity, collision, swimming) instead of
                              the free camera; V toggles survival and fly mode (the debug brush works
                              in fly mode only). W A S D walk, Shift sprint (swim down in water),
@@ -131,7 +136,8 @@ claudeworld [options]
                              boiler and a turbine that lights a micro-lamp ahead of the camera
                              shot_ui=1 keeps the HUD in a --screenshot; hud_demo=1 puts a worn sculpted axe and
                              some materials into the player's hands; hearth_demo=1 builds a hut with a burning
-                             furnace around the camera and puts raw food into the pack (2: a hut of wood)
+                             furnace around the camera and puts raw food into the pack (2: a hut of wood,
+                             3: a campfire in it)
                              body: at a fire within 4 m C roasts food; weather_rain=0..1 also wets the player
                              saved in the world directory now and then and on exit: plants_state.ron,
                              animals_state.ron, player.ron; audio_settings.ron when the sound settings change
@@ -214,6 +220,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
             "--survival" => opts.survival = true,
             "--player-script" => opts.player_script = Some(value("--player-script")?.into()),
             "--world" => opts.world_dir = Some(value("--world")?.into()),
+            "--pack" => opts.pack = Some(value("--pack")?.into()),
             "--seed" => {
                 let [seed] = parse_floats::<1>("--seed", &value("--seed")?)?;
                 opts.seed = Some(seed as u64);
@@ -320,9 +327,20 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
     Ok(opts)
 }
 
+/// Chooses the data pack of `--pack`; everything loaded from here on reads through it.
+fn activate_pack(dir: Option<&Path>) -> Result<()> {
+    let pack = DataPack::open(dir).context("--pack")?;
+    if let Some(dir) = dir {
+        let name = (pack.manifest()).map_or("unnamed", |m| m.display_name.as_str());
+        tracing::info!(name, dir = %dir.display(), "data pack");
+    }
+    pack.activate().context("--pack")
+}
+
 fn main() -> Result<()> {
     init_tracing();
     let opts = parse_args(std::env::args().skip(1))?;
+    activate_pack(opts.pack.as_deref())?;
     let _full_speed = power::keep_full_speed();
     app::run(opts)
 }
@@ -360,6 +378,16 @@ mod tests {
     fn parses_mute() {
         assert!(!parse(&[]).expect("valid").mute);
         assert!(parse(&["--mute", "--survival"]).expect("valid").mute);
+    }
+
+    #[test]
+    fn parses_the_pack_and_refuses_one_that_is_not_there() {
+        assert!(parse(&[]).expect("valid").pack.is_none());
+        let o = parse(&["--pack", "packs/earth_2100", "--survival"]).expect("valid");
+        assert_eq!(o.pack.as_deref(), Some(Path::new("packs/earth_2100")));
+        assert!(parse(&["--pack"]).is_err());
+        let e = activate_pack(Some(Path::new("packs/no_such_pack"))).expect_err("missing");
+        assert!(format!("{e:#}").contains("no_such_pack"), "{e:#}");
     }
 
     #[test]

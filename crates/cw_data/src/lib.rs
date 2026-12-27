@@ -1,5 +1,6 @@
 //! Data-driven registries. Game content (materials today; gases, reactions and species later)
-//! lives in RON files under `assets/data/` and is loaded and validated here.
+//! lives in RON files under `assets/data/` and is loaded and validated here. A data pack
+//! ([`pack`]) can replace any of the files.
 
 pub mod animal;
 pub mod clouds;
@@ -8,6 +9,7 @@ pub mod gas;
 pub mod machine;
 pub mod material;
 pub mod needs;
+pub mod pack;
 pub mod plant;
 pub mod player;
 pub mod reaction;
@@ -38,6 +40,7 @@ pub use needs::{
     ActivityFactors, AirData, ExposureData, FoodData, HealthData, HeatData, MetabolismData,
     NeedsData, ReserveData, SmokeData, ToxinData, WaterData,
 };
+pub use pack::{DataPack, PackError, PackManifest, data_path};
 pub use plant::{
     BarkStyle, CELL_AREA_M2, GrowthForm, PlantMorphology, PlantRegistry, PlantSpecies, PlantsError,
     PlantsFile, PollutionData, SoilData, SpeciesId,
@@ -79,7 +82,7 @@ pub fn assets_dir() -> PathBuf {
         .map_or_else(|| manifest.join("assets"), |root| root.join("assets"))
 }
 
-/// Returns the directory holding material definition files.
+/// Returns the directory holding the bundled material definition files.
 pub fn materials_dir() -> PathBuf {
     assets_dir().join("data").join("materials")
 }

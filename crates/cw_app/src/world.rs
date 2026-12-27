@@ -53,6 +53,23 @@ fn config_to_value(config: &WorldConfig) -> Result<ron::Value> {
     ron::from_str::<ron::Value>(&text).context("cannot parse the world config as a RON value")
 }
 
+/// The worldgen data, each file from the active data pack if it has one.
+fn worldgen_data(registry: &MaterialRegistry) -> Result<WorldgenData> {
+    fn read<T: serde::de::DeserializeOwned>(name: &str) -> Result<T> {
+        let path = cw_data::data_path(&format!("worldgen/{name}.ron"));
+        Ok(cw_data::pack::read_ron(&path)?)
+    }
+    let data = WorldgenData {
+        terrain: read("terrain")?,
+        hydrology: read("hydrology")?,
+        biomes: read("biomes")?,
+        geology: read("geology")?,
+        ores: read("ores")?,
+    };
+    data.validate(registry)?;
+    Ok(data)
+}
+
 /// Opens the save in `dir`, or creates it (with `seed`, default 1) if it does not exist yet.
 /// The plan is cached at `<dir>/plan.bin` and regenerated if it is missing, unreadable or was
 /// made for a different configuration.
@@ -62,7 +79,7 @@ pub fn open_or_create(
     registry: &MaterialRegistry,
     base_config: WorldConfig,
 ) -> Result<WorldSetup> {
-    let data = WorldgenData::load_bundled(registry).context("cannot load worldgen data")?;
+    let data = worldgen_data(registry).context("cannot load worldgen data")?;
     let (save, config, created) = if dir.join("meta.ron").exists() {
         let save = WorldSave::open(dir, registry)
             .with_context(|| format!("cannot open the world in {}", dir.display()))?;

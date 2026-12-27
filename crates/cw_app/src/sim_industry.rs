@@ -538,7 +538,10 @@ impl IndustryTool {
                         if let Some(d) = def
                             && matches!(
                                 d.role,
-                                MachineRole::Kiln | MachineRole::Furnace | MachineRole::Boiler
+                                MachineRole::Kiln
+                                    | MachineRole::Furnace
+                                    | MachineRole::Boiler
+                                    | MachineRole::Hearth
                             )
                         {
                             let label = if m.lit {
@@ -727,7 +730,7 @@ impl IndustryTool {
             };
             let size = size_m(def);
             let foot = corner_m(m.pos_voxel) + (0.5 * size).with_y(0.0).as_dvec3();
-            let at = foot + machines::mouth_m(size).as_dvec3();
+            let at = foot + machines::mouth_m(def.role, size).as_dvec3();
             out.extend(machine_glow(
                 at.to_array(),
                 ember_temp_k(m, def.max_power_in_w),

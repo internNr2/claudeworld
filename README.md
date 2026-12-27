@@ -18,6 +18,8 @@ cargo run -p cw_app --release -- --bench-render # scripted flight, prints CPU/GP
 
 Escape or closing the window quits. Set `RUST_LOG` to change log verbosity.
 
+A data pack changes the game without changing the engine: `--pack packs/earth_2100` replaces files of `assets/data` with those of the pack (see `crates/cw_data/README.md`).
+
 ## Check
 
 ```sh

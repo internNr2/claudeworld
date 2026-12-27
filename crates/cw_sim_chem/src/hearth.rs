@@ -5,13 +5,15 @@
 //! (`loaded_gas_umol`, `vented_umol`) and the ledger closes to the micromole; ash stays in the
 //! hearth. The fire is damped by what the chamber needs: a charge is held just above the
 //! temperature its process starts at, a liquid is kept boiling below a safe share of the vessel's
-//! rating, and without either the fire is banked and burns nothing.
+//! rating, and without either the fire is banked and burns nothing. An open fire
+//! ([`MachineRole::Hearth`]) is not damped: it burns at its rating until its fuel is gone.
 
 use crate::charge::milli_batches;
 use crate::ledger::Books;
 use crate::machine::{ChemTables, Machine};
 use crate::reaction_engine::{CompiledProcess, add_heat};
 use cw_core::ids::MaterialId;
+use cw_data::MachineRole;
 use std::collections::BTreeMap;
 
 /// A charge is held this much above the lowest temperature of its process.
@@ -101,6 +103,10 @@ impl ChemTables {
     fn wanted_heat_j(&self, m: &Machine, dt_s: f64) -> f64 {
         let def = self.def(m);
         let rated_j = f64::from(def.max_power_in_w) * f64::from(def.efficiency) * dt_s;
+        // Nothing damps an open fire, and it keeps physical time: it is there for its warmth.
+        if def.role == MachineRole::Hearth {
+            return rated_j;
+        }
         let forced_j = rated_j * self.config.fire_time_factor;
         let hold = (self.active_processes(m).map(|(_, hold)| hold)).min_by(f64::total_cmp);
         if let Some(hold) = hold {
@@ -136,6 +142,7 @@ pub(crate) fn tend(t: &ChemTables, m: &mut Machine, books: &mut Books, dt_s: f64
             break;
         }
         let heat_j_mg = f64::from(c.reaction.heat_of_reaction_j_kg) * 1.0e-6;
+        let held = m.hearth.solids_mg.get(&c.fuel).copied().unwrap_or(0);
         let mg = m.hearth.take(c.fuel, (wanted_j / heat_j_mg).ceil() as u64);
         if mg == 0 {
             continue;
@@ -154,7 +161,10 @@ pub(crate) fn tend(t: &ChemTables, m: &mut Machine, books: &mut Books, dt_s: f64
             t.book_vented(books, cell, *g, n);
         }
         for (id, per_kg) in &c.solids_out {
-            let n = amount(*per_kg);
+            // A step of a small fire makes less than a milligram of ash: counted by the fuel that
+            // is left, the parts add up instead of being rounded away.
+            let of = |fuel_mg: u64| (per_kg * fuel_mg as f64) as u64;
+            let n = of(held) - of(held - mg);
             m.hearth.add(*id, n);
             books.react_solid(*id, i128::from(n));
         }

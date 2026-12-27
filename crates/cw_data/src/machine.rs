@@ -48,6 +48,9 @@ pub enum MachineRole {
     Tank,
     /// A segment of a gas pipe.
     Pipe,
+    /// An open fire on the ground: it burns its fuel at its rating, for warmth and food, and its
+    /// chamber (the fire bed) limits how much is laid on.
+    Hearth,
 }
 
 /// A machine as authored in RON.
@@ -85,7 +88,7 @@ pub struct MachineDef {
     pub color_srgb: [u8; 3],
 }
 
-fn is_snake_case(s: &str) -> bool {
+pub(crate) fn is_snake_case(s: &str) -> bool {
     !s.is_empty()
         && s.starts_with(|c: char| c.is_ascii_lowercase())
         && s.chars()
@@ -173,6 +176,7 @@ impl MachineDef {
                 }
             }
             MachineRole::Kiln
+            | MachineRole::Hearth
             | MachineRole::Furnace
             | MachineRole::Electrolyzer
             | MachineRole::Crusher => {
@@ -247,9 +251,9 @@ impl MachineRegistry {
         Ok(reg)
     }
 
-    /// Loads `assets/data/machines.ron`.
+    /// Loads `assets/data/machines.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled() -> Result<Self, MachineError> {
-        Self::load_file(&crate::assets_dir().join("data").join("machines.ron"))
+        Self::load_file(&crate::data_path("machines.ron"))
     }
 
     /// Number of machines.

@@ -13,8 +13,8 @@
 
 use crate::mesher::MaterialTable;
 use cw_core::consts::{BRICK_SIZE, CHUNK_BRICKS, CHUNK_SIZE, VOXEL_SIZE_M};
-use cw_core::coords::ChunkPos;
-use cw_core::glam::{DVec3, UVec3};
+use cw_core::coords::{ChunkPos, VoxelPos};
+use cw_core::glam::{DVec3, UVec3, Vec2};
 use cw_voxel::{Brick, Chunk, ChunkSlot, VoxelRead};
 use std::collections::BTreeMap;
 
@@ -119,6 +119,30 @@ fn read_tile<W: VoxelRead + ?Sized>(
         }
     }
     tile
+}
+
+/// How far something rises from `from_m` before it meets terrain, m, when at height `h` it is
+/// `drift(h)` (x, z) metres to the side; `None` if nothing is in the way up to `height_m`.
+///
+/// [`RoofMap`] holds the outside of the highest roof and only while it rains; this finds the
+/// underside of the first ceiling, also in a cave or on a lower floor. It reads one voxel per
+/// 10 cm (tens of nanoseconds each).
+pub(crate) fn clearance_m<W: VoxelRead + ?Sized>(
+    world: &W,
+    table: &MaterialTable,
+    from_m: DVec3,
+    height_m: f32,
+    drift: impl Fn(f32) -> Vec2,
+) -> Option<f32> {
+    let voxel_m = f64::from(VOXEL_SIZE_M);
+    let row = |m: f64| (m / voxel_m).floor() as i32;
+    let top = row(from_m.y + f64::from(height_m));
+    (row(from_m.y)..=top).find_map(|y| {
+        let h = ((f64::from(y) * voxel_m - from_m.y) as f32).max(0.0);
+        let side = drift(h).as_dvec2();
+        let at = VoxelPos::new(row(from_m.x + side.x), y, row(from_m.z + side.y));
+        table.is_solid(world.get(at)).then_some(h)
+    })
 }
 
 /// Texel of a world coordinate.
@@ -249,7 +273,6 @@ impl RoofGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cw_core::coords::VoxelPos;
     use cw_core::ids::MaterialId;
     use cw_data::MaterialRegistry;
     use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
@@ -303,6 +326,28 @@ mod tests {
         // In the cave under the ground; the crown and trunk of a tree are no roof.
         assert!(!open(32.0, 1.5, 32.0) && open(32.0, 3.1, 32.0));
         assert!(open(10.2, 3.1, 10.2));
+    }
+
+    #[test]
+    fn what_rises_stops_at_the_first_ceiling() {
+        let s = scene();
+        let up = |x, y, z| {
+            let from = DVec3::new(x, y, z);
+            clearance_m(&s.world, &s.table, from, 4.0, |_| Vec2::ZERO)
+        };
+        // In the hut (rafters at 5.0 m), over its roof, beside it, in the cave (ceiling at
+        // 2.5 m, the ground above it at 3.0 m), and from inside the rock.
+        assert!((up(23.0, 3.4, 23.0).expect("roof") - 1.6).abs() < 1.0e-3);
+        assert_eq!(up(23.0, 5.15, 23.0), None);
+        assert_eq!(up(18.0, 3.4, 23.0), None);
+        assert!((up(32.0, 1.0, 32.0).expect("cave") - 1.5).abs() < 1.0e-3);
+        assert_eq!(up(5.0, 2.0, 5.0), Some(0.0));
+        // The trunk of a natural tree is no roof.
+        assert_eq!(up(10.2, 3.1, 10.2), None);
+        // Beside the hut, but drifting in under its roof.
+        let from = DVec3::new(19.5, 3.4, 23.0);
+        let hit = clearance_m(&s.world, &s.table, from, 4.0, |h| Vec2::X * h);
+        assert!((hit.expect("eaves") - 1.6).abs() < 1.0e-3);
     }
 
     #[test]

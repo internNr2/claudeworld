@@ -462,7 +462,8 @@ impl Climate {
         let mut b = Block {
             centre_m: centre,
             latitude_deg: cl.latitude_deg(centre.0, centre.1),
-            mean_t_k: cl.mean_temperature_k(centre.0, centre.1),
+            mean_t_k: cl.mean_temperature_k(centre.0, centre.1)
+                + self.cfg.mean_temperature_offset_k,
             ground_m,
             terrain: BlockTerrain::sample(
                 |x, z| cl.ground_height_m(x, z),
