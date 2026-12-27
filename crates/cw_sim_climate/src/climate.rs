@@ -10,7 +10,8 @@ use crate::air::{
     saturation_column_mm, snow_fraction,
 };
 use crate::config::ClimateConfig;
-use crate::events::{EventId, EventKind, EventSchedule, Footprint, WeatherEvent};
+use crate::events::{EventId, EventKind, EventSchedule, Footprint, MM_H_TO_M_S, WeatherEvent};
+use crate::extremes::{ExtremeEventState, ExtremeKind, ExtremeSchedule};
 use crate::handle::{ClimateHandle, ClimateSnapshot, Shared};
 use crate::wind::{BlockTerrain, block_wind_m_s, gust_m_s, synoptic_wind_m_s};
 use cw_core::time::TICK_DT_S;
@@ -185,6 +186,9 @@ pub struct Climate {
     climatology: Arc<dyn Climatology>,
     seed: u64,
     events: EventSchedule,
+    extremes: ExtremeSchedule,
+    /// The extreme events at the last update.
+    extreme: ExtremeEventState,
     /// Footprints of events that were placed when they started.
     placed: BTreeMap<EventId, Footprint>,
     pub(crate) port: Option<ClimatePort>,
@@ -219,11 +223,14 @@ impl Climate {
     ) -> (Self, ClimateHandle) {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let events = EventSchedule::new(&cfg, seed);
+        let extremes = ExtremeSchedule::new(&cfg, seed);
         let climate = Self {
             cfg,
             climatology,
             seed,
             events,
+            extremes,
+            extreme: ExtremeEventState::default(),
             placed: BTreeMap::new(),
             port: None,
             window: None,
@@ -369,6 +376,18 @@ impl Climate {
     pub fn trigger_storm_now(&mut self, peak_mm_h: f64, duration_s: f64) {
         let e = WeatherEvent::storm(self.time_s(), duration_s, peak_mm_h, Footprint::Everywhere);
         self.events.add_manual(e);
+    }
+
+    /// Starts an extreme event over the whole window now: the intensity on its plateau (0 to 1)
+    /// and its duration in game days (see [`ClimateHandle::force_event`]).
+    pub fn force_event(&mut self, kind: ExtremeKind, intensity: f32, duration_days: f32) {
+        let now_s = self.time_s();
+        self.extremes.force(now_s, kind, intensity, duration_days);
+    }
+
+    /// What the extreme events did to the weather at the last update.
+    pub fn extreme(&self) -> ExtremeEventState {
+        self.extreme
     }
 
     /// Books water transpired by plants into a block (the caller took it from the soil store);
@@ -554,6 +573,12 @@ impl Climate {
             + self.cfg.daily_amplitude_k * time.day_cos(&self.cfg)
     }
 
+    /// The synoptic wind (x, z) in m/s at `t_s`, with the extreme events of this update.
+    fn synoptic_wind(&self, t_s: f64) -> [f64; 2] {
+        synoptic_wind_m_s(&self.cfg.wind, self.seed, t_s / self.cfg.day_length_s)
+            .map(|v| v * f64::from(self.extreme.wind_multiplier))
+    }
+
     /// Settles what the hydro (or the climate itself) reports as delivered and taken.
     fn apply_flows(&mut self, flows: Vec<BlockFlow>) {
         for f in flows {
@@ -616,18 +641,23 @@ impl Climate {
             .unwrap_or_default();
         flows.append(&mut std::mem::take(&mut self.pending_virtual));
         self.apply_flows(flows);
+        self.extreme = self.extremes.sample(t_s + 0.5 * dt_s);
+        if self.fixed_sea_level_k.is_some() {
+            self.extreme.temp_anomaly_k = 0.0;
+        }
         self.step_blocks(t_s, dt_s);
         self.last_update_s = t_s;
         self.publish(t_s);
     }
 
     fn read_shared(&mut self) {
-        let (focus, events, storms, fixed) = {
+        let (focus, events, storms, extremes, fixed) = {
             let mut s = crate::handle::lock(&self.shared);
             (
                 s.focus.take(),
                 std::mem::take(&mut s.events),
                 std::mem::take(&mut s.storms),
+                std::mem::take(&mut s.extremes),
                 s.fixed.take(),
             )
         };
@@ -641,6 +671,9 @@ impl Climate {
         }
         for e in events {
             self.events.add_manual(e);
+        }
+        for (kind, intensity, duration_days) in extremes {
+            self.extremes.force(now_s, kind, intensity, duration_days);
         }
         if let Some(f) = fixed {
             self.fixed_sea_level_k = f;
@@ -689,11 +722,14 @@ impl Climate {
         let fixed = self.fixed_sea_level_k.is_some();
         let ticks_per_update = f64::from(cfg.update_interval_ticks);
         let relax_k = 1.0 - (-dt_s / cfg.vapour_exchange_time_s).exp();
-        let convert_k = 1.0 - (-dt_s / cfg.cloud_conversion_time_s).exp();
+        let extreme = self.extreme;
+        let precip_scale = f64::from(extreme.precip_multiplier);
+        let extreme_rain_m_s = f64::from(extreme.rain_mm_h) * MM_H_TO_M_S;
+        let convert_k = 1.0 - (-dt_s * precip_scale / cfg.cloud_conversion_time_s).exp();
         let anomaly_k = 1.0 - (-dt_s / cfg.anomaly_relax_time_s).exp();
         let threshold_hu = cfg.cloud_threshold_mm * HU_PER_MM;
         let ddf_hu_per_k_s = cfg.degree_day_mm_per_k_day / cfg.day_length_s * HU_PER_MM;
-        let synoptic = synoptic_wind_m_s(&cfg.wind, self.seed, t_mid / cfg.day_length_s);
+        let synoptic = self.synoptic_wind(t_mid);
         // Drought factors are the same everywhere.
         let (mut rain_scale, mut humidity_scale, mut evap_scale, mut drought) =
             (1.0f64, 1.0f64, 1.0f64, 0.0f64);
@@ -734,7 +770,9 @@ impl Climate {
                     cooling += e.shape(t_mid) * w;
                 }
             }
-            // Temperature.
+            event_m_s = (event_m_s + extreme_rain_m_s * b.wet_factor) * precip_scale;
+            // Temperature. The anomaly of an extreme event has its own ramps and does not go
+            // through the slow relaxation of the others.
             let t_out = self.outside_temperature(b, &time);
             let cloud_mm = b.cloud_hu as f64 / HU_PER_MM;
             let cloud = cloud_fraction(&cfg, cloud_mm);
@@ -750,7 +788,7 @@ impl Climate {
                     -cfg.storm_cooling_k * cooling.min(1.0) + cfg.drought_warming_k * drought;
                 b.anomaly_k += (target - b.anomaly_k) * anomaly_k;
             }
-            b.temp_k = t_out - diurnal_damp + b.anomaly_k;
+            b.temp_k = t_out - diurnal_damp + b.anomaly_k + f64::from(extreme.temp_anomaly_k);
             // Vapour: relaxation to the outside air, then condensation.
             let cap_out = saturation_column_mm(&cfg, t_out) * HU_PER_MM;
             let v_out = b.rh_outside * humidity_scale * cap_out;
@@ -826,6 +864,7 @@ impl Climate {
                     * dryness
                     * sun_factor
                     * evap_scale
+                    * f64::from(extreme.evap_multiplier)
                     * cfg.evaporation_time_scale
             };
             field
@@ -909,7 +948,7 @@ impl Climate {
         let time = SolarTime::at(&self.cfg, t_mid);
         let latitude = self.grid.blocks.first().map_or(45.0, |b| b.latitude_deg);
         let (window, block0, size, readings) = self.readings();
-        let synoptic = synoptic_wind_m_s(&self.cfg.wind, self.seed, t_mid / self.cfg.day_length_s);
+        let synoptic = self.synoptic_wind(t_mid);
         let snapshot = ClimateSnapshot {
             tick: self.ticks,
             time_s: t_s,
@@ -927,7 +966,9 @@ impl Climate {
             stores: self.stores(),
             ambient_sea_level_k: ambient.map(|a| a.0),
         };
-        crate::handle::lock(&self.shared).snapshot = Arc::new(snapshot);
+        let mut shared = crate::handle::lock(&self.shared);
+        shared.snapshot = Arc::new(snapshot);
+        shared.extreme = self.extreme;
     }
 
     /// A hash of the state (clock, stores, temperatures) for determinism tests.
@@ -982,6 +1023,7 @@ impl Climate {
             ledger: self.ledger,
             manual: self.events.manual().to_vec(),
             placed: self.placed.iter().map(|(k, v)| (*k, *v)).collect(),
+            forced: self.extremes.forced().to_vec(),
         })
     }
 
@@ -991,6 +1033,7 @@ impl Climate {
         self.ticks = s.ticks;
         self.ledger = s.ledger;
         self.events.set_manual(s.manual);
+        self.extremes.set_forced(s.forced);
         self.placed = s.placed.into_iter().collect();
         self.window = s.window;
         let t_s = self.time_s();

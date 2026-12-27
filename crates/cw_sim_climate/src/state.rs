@@ -6,15 +6,18 @@
 //!
 //! Version 1: ticks, window, grid description, the state of every block, the ledger, the events
 //! started by hand and the footprints of events that were placed.
+//!
+//! Version 2 appends the extreme events forced by hand (the scheduled ones follow from the seed).
 
 use crate::climate::Ledger;
 use crate::config::ClimateError;
 use crate::events::{EventId, EventKind, Footprint, WeatherEvent};
+use crate::extremes::{ExtremeEvent, ExtremeKind};
 use cw_sim::climate::ClimateWindow;
 
 const MAGIC: &[u8; 4] = b"CLM1";
 /// The newest format version this code writes and reads.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The saved state of one block.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +42,7 @@ pub struct Saved {
     pub ledger: Ledger,
     pub manual: Vec<WeatherEvent>,
     pub placed: Vec<(EventId, Footprint)>,
+    pub forced: Vec<ExtremeEvent>,
 }
 
 struct Writer(Vec<u8>);
@@ -160,6 +164,25 @@ fn kind_of(code: u8) -> Result<EventKind, ClimateError> {
     })
 }
 
+fn extreme_code(k: ExtremeKind) -> u8 {
+    match k {
+        ExtremeKind::None => 0,
+        ExtremeKind::Heatwave => 1,
+        ExtremeKind::Superstorm => 2,
+        ExtremeKind::Drought => 3,
+    }
+}
+
+fn extreme_of(code: u8) -> Result<ExtremeKind, ClimateError> {
+    Ok(match code {
+        0 => ExtremeKind::None,
+        1 => ExtremeKind::Heatwave,
+        2 => ExtremeKind::Superstorm,
+        3 => ExtremeKind::Drought,
+        _ => return Err(ClimateError::State("unknown extreme event kind")),
+    })
+}
+
 const LEDGER_FIELDS: usize = 11;
 
 fn ledger_array(l: &Ledger) -> [u64; LEDGER_FIELDS] {
@@ -224,6 +247,13 @@ pub fn encode(s: &Saved) -> Vec<u8> {
         w.u8(id.0);
         w.u64(id.1);
         w.footprint(f);
+    }
+    w.u32(s.forced.len() as u32);
+    for e in &s.forced {
+        w.u8(extreme_code(e.kind));
+        w.f64(e.start_s);
+        w.f64(e.duration_s);
+        w.f64(e.strength);
     }
     w.0
 }
@@ -299,6 +329,16 @@ pub fn decode(bytes: &[u8]) -> Result<Saved, ClimateError> {
         let id = EventId(r.u8()?, r.u64()?);
         placed.push((id, r.footprint()?));
     }
+    let n = if version >= 2 { r.u32()? as usize } else { 0 };
+    let mut forced = Vec::new();
+    for _ in 0..n.min(1 << 16) {
+        forced.push(ExtremeEvent {
+            kind: extreme_of(r.u8()?)?,
+            start_s: r.f64()?,
+            duration_s: r.f64()?,
+            strength: r.f64()?,
+        });
+    }
     Ok(Saved {
         ticks,
         window,
@@ -308,6 +348,7 @@ pub fn decode(bytes: &[u8]) -> Result<Saved, ClimateError> {
         ledger,
         manual,
         placed,
+        forced,
     })
 }
 
@@ -357,10 +398,24 @@ mod tests {
                     radius_m: 3.0,
                 },
             )],
+            forced: vec![ExtremeEvent {
+                kind: ExtremeKind::Superstorm,
+                start_s: 20.0,
+                duration_s: 4800.0,
+                strength: 0.75,
+            }],
         };
         let bytes = encode(&s);
         assert_eq!(decode(&bytes).expect("decodes"), s);
         assert!(decode(&bytes[..bytes.len() - 3]).is_err());
+        // A version 1 file ends before the forced events (a count and 25 bytes each).
+        let mut old = bytes[..bytes.len() - 4 - 25].to_vec();
+        old[4] = 1;
+        let expected = Saved {
+            forced: Vec::new(),
+            ..s.clone()
+        };
+        assert_eq!(decode(&old).expect("version 1 decodes"), expected);
         let mut bad = bytes.clone();
         bad[0] = b'X';
         assert!(decode(&bad).is_err());
