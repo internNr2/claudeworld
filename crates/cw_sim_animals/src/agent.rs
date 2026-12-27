@@ -57,6 +57,8 @@ pub enum DeathCause {
     Predation,
     /// Removed by the Lab or the player.
     Cull,
+    /// Lost all its health.
+    Destroyed,
 }
 
 /// One animal agent.
@@ -96,6 +98,14 @@ pub struct Animal {
     pub chase_s: f32,
     /// Seconds before it hunts again.
     pub rest_s: f32,
+    /// Health points left; it dies at 0.
+    pub health: f32,
+    /// Seconds it stays disabled by an EMP hit.
+    pub stun_remaining_s: f32,
+    /// Seconds until a hostile unit can strike again.
+    pub attack_cooldown_s: f32,
+    /// The post a machine patrols around (x, z), m: where it was spawned.
+    pub home_m: DVec2,
     /// Whether the feet have been placed on the ground yet.
     pub grounded: bool,
     /// Set when it died this tick; it is removed at the end of the tick.
@@ -137,8 +147,12 @@ impl SpeciesInfo {
         }
     }
 
-    /// Body mass at `age_days`: linear growth from birth to full-grown mass at maturity, kg.
+    /// Body mass at `age_days`: linear growth from birth to full-grown mass at maturity, kg. A
+    /// machine is built full-grown.
     pub fn mass_at_age_kg(&self, age_days: f64) -> f64 {
+        if self.spec.mechanical {
+            return f64::from(self.spec.adult_mass_kg);
+        }
         let t = (age_days / f64::from(self.maturity_days)).clamp(0.0, 1.0);
         let (b, a) = (
             f64::from(self.spec.birth_mass_kg),
@@ -160,8 +174,11 @@ impl SpeciesInfo {
 }
 
 impl Animal {
-    /// Body mass in kg, from the nitrogen the body holds.
+    /// Body mass in kg, from the nitrogen the body holds (a machine holds none and does not grow).
     pub fn mass_kg(&self, info: &SpeciesInfo) -> f64 {
+        if info.spec.mechanical {
+            return f64::from(info.spec.adult_mass_kg);
+        }
         self.elements_ug[N] as f64 / (info.frac[N] * 1.0e9)
     }
 
@@ -180,11 +197,12 @@ pub fn cell_of(x_m: f64, z_m: f64) -> (i32, i32) {
 }
 
 impl Animal {
-    /// A new animal of `age_days` holding `elements_ug`, resting, fed and watered. Its feet are
-    /// placed on the ground at its first tick.
+    /// A new animal of `age_days` holding `elements_ug` with `max_health` health points,
+    /// resting, fed and watered. Its feet are placed on the ground at its first tick.
     pub fn new(
         id: AnimalId,
         species: AnimalSpeciesId,
+        max_health: f32,
         pos_m: DVec3,
         age_days: f64,
         elements_ug: [u64; ELEMENTS],
@@ -207,6 +225,10 @@ impl Animal {
             target: None,
             chase_s: 0.0,
             rest_s: 0.0,
+            health: max_health,
+            stun_remaining_s: 0.0,
+            attack_cooldown_s: 0.0,
+            home_m: DVec2::new(pos_m.x, pos_m.z),
             grounded: false,
             died: None,
         }

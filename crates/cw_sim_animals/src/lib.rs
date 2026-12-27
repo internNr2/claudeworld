@@ -13,6 +13,8 @@
 //! - [`AnimalsSave`] is every animal, the books and what is on its way to the plants as a
 //!   versioned RON file (`animals_state.ron`); [`AnimalsHandle::request_save`] asks for one
 //!   between two ticks and [`Animals::restore`] puts one back.
+//! - [`combat`] gives every agent health and a hit volume, stuns machines with EMP hits, lets
+//!   hostile units attack the player and turns destroyed machines into salvage.
 //! - [`AnimalsHandle`] publishes a snapshot for the renderer and takes commands from the Lab.
 //!
 //! Species are data (`assets/data/animals.ron`); nothing here names a species or a material.
@@ -22,6 +24,7 @@
 
 pub mod agent;
 pub mod ai;
+pub mod combat;
 pub mod config;
 pub mod handle;
 pub mod ledger;
@@ -32,6 +35,7 @@ mod subsystem;
 pub mod understory;
 
 pub use agent::{Animal, AnimalId, AnimalSpeciesId, BehaviorState, DeathCause, SpeciesInfo};
+pub use combat::{CombatView, Hitbox, HostileAttack, SalvageEvent};
 pub use config::{AnimalsConfig, DAY_LENGTH_FACTOR, FORAGE_CELL_M, GAME_DAY_S};
 pub use handle::{
     AnimalView, AnimalsHandle, AnimalsSnapshot, CullMode, HarvestedAnimal, SpeciesCount,

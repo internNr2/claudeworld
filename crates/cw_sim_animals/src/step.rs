@@ -3,6 +3,7 @@
 
 use crate::agent::{Animal, AnimalId, BehaviorState, DeathCause};
 use crate::ai::{Grid, Senses, decide};
+use crate::combat::count_down;
 use crate::ledger::{C, ELEMENTS, split_intake};
 use crate::locomotion::Terrain;
 use crate::subsystem::Animals;
@@ -19,17 +20,19 @@ pub(crate) struct Env<'a> {
     pub hunters: &'a Grid,
     pub everyone: &'a Grid,
     pub understory: &'a UnderstoryIndex,
+    /// Where the player is, if anybody told.
+    pub player_m: Option<DVec3>,
     pub rng: &'a dyn Fn(&[u64]) -> Pcg32,
     pub tick: u64,
     pub dt_s: f64,
     pub dt_days: f64,
 }
 
-fn xz(p: DVec3) -> DVec2 {
+pub(crate) fn xz(p: DVec3) -> DVec2 {
     DVec2::new(p.x, p.z)
 }
 
-fn wrap_pi(a: f64) -> f64 {
+pub(crate) fn wrap_pi(a: f64) -> f64 {
     (a + std::f64::consts::PI).rem_euclid(TAU) - std::f64::consts::PI
 }
 
@@ -50,6 +53,20 @@ impl Animals {
         }
         if let Some(cause) = self.live(i, env) {
             self.remove_body(i, cause, false);
+            return;
+        }
+        let a = &mut self.agents[i];
+        a.attack_cooldown_s = count_down(a.attack_cooldown_s, env.dt_s);
+        if a.stun_remaining_s > 0.0 {
+            // Disabled: it stands where it is and forgets what it was doing.
+            a.stun_remaining_s = count_down(a.stun_remaining_s, env.dt_s);
+            a.state = BehaviorState::Idle;
+            a.goal_m = None;
+            a.target = None;
+            return;
+        }
+        if let Some(player_m) = self.quarry(i, env) {
+            self.pursue(i, env, player_m);
             return;
         }
         let id = self.agents[i].id;
@@ -104,6 +121,9 @@ impl Animals {
         a.age_days += d;
         a.repro_cooldown_days = (a.repro_cooldown_days - d as f32).max(0.0);
         a.rest_s = (a.rest_s - env.dt_s as f32).max(0.0);
+        if info.spec.mechanical {
+            return None;
+        }
         a.energy_frac -= (d / f64::from(cfg.energy_reserve_days)) as f32;
         a.hydration_frac = if cfg.needs_water {
             a.hydration_frac - (d / f64::from(cfg.hydration_reserve_days)) as f32
@@ -150,6 +170,7 @@ impl Animals {
             DeathCause::OldAge => self.stats.aged += 1,
             DeathCause::Predation => self.stats.kills += 1,
             DeathCause::Cull => self.stats.culled += 1,
+            DeathCause::Destroyed => self.stats.destroyed += 1,
         }
     }
 
@@ -187,7 +208,8 @@ impl Animals {
         let a = &self.agents[i];
         let info = &self.species[a.species.index()];
         let litter = usize::from(info.spec.litter_size);
-        if a.age_days < f64::from(info.maturity_days)
+        if info.spec.mechanical
+            || a.age_days < f64::from(info.maturity_days)
             || a.repro_cooldown_days > 0.0
             || a.energy_frac < info.spec.repro_min_energy_frac
             || (cfg.needs_water && a.hydration_frac < cfg.repro_min_hydration_frac)
@@ -205,6 +227,7 @@ impl Animals {
             / (f64::from(info.spec.food_need_kg_per_day) * f64::from(cfg.energy_reserve_days)))
         .min(0.5) as f32;
         let (species, pos_m, cooldown) = (a.species, a.pos_m, info.spec.repro_cooldown_days);
+        let health = info.spec.max_health;
         let a = &mut self.agents[i];
         for e in 0..ELEMENTS {
             a.elements_ug[e] -= total[e];
@@ -214,7 +237,7 @@ impl Animals {
         for _ in 0..litter {
             let id = AnimalId(self.next_id);
             self.next_id += 1;
-            let mut young = Animal::new(id, species, pos_m, 0.0, birth);
+            let mut young = Animal::new(id, species, health, pos_m, 0.0, birth);
             young.yaw_rad = (f64::from(rng.next_f32()) * TAU) as f32;
             young.repro_cooldown_days = cooldown;
             young.grounded = true;
@@ -246,7 +269,7 @@ impl Animals {
     }
 
     /// Turns towards `goal` and walks at `speed` m/s; drops the goal on arrival or when blocked.
-    fn walk(&mut self, i: usize, env: &Env<'_>, goal: Option<DVec2>, speed_m_s: f64) {
+    pub(crate) fn walk(&mut self, i: usize, env: &Env<'_>, goal: Option<DVec2>, speed_m_s: f64) {
         let Some(goal) = goal else { return };
         let info = &self.species[self.agents[i].species.index()];
         let (clearance, stride) = (

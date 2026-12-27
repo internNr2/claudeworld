@@ -7,7 +7,7 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
   grid), mesh the plan height field out to the horizon, and draw both with 3 shadow cascades, a
   main pass without MSAA, a physical atmosphere, auto exposure and AgX.
 - **Public API:** `SmoothRenderer` (`new`, `init_species`, `set_tree_tier`, `set_mesher`, `sync_world[_budgeted]`, `pump_meshing`, `set_far_terrain`,
-  `set_dynamic_boxes`, `set_fauna`, `set_water_grid`, `set_water_state`, `set_cloud_weather`, `cloud_data`,
+  `set_dynamic_boxes`, `set_fauna`, `set_fauna_stunned`, `set_water_grid`, `set_water_state`, `set_cloud_weather`, `cloud_data`,
   `set_cloud_data`, `set_point_lights`, `render`,
   `end_frame`, `read_lit_image_srgb8`, `reset_history`, `read_atmosphere`, `stats`), `CloudWeather`, `WEATHER_SIZE`,
   `coverage_byte`, `celestial::{key_light, cloud_light, night_sky, moon_direction, KeyLight, NightSky}`,
@@ -131,6 +131,13 @@ buffer, and draws one instanced draw per species mesh into the G-buffer (`smooth
 fur streaks and grain, individual blotches, velvet rim sheen) and into cascades 0 and 1
 (`smooth_fauna_shadow.wgsl`). Cascade 1 shares the dynamic-caster overlay with the boxes.
 `examples/fauna_preview.rs` renders a CPU contact sheet of every species and pose.
+
+Species with `mechanical: true` get an armoured machine on the same rig and poses instead
+(`fauna/chassis.rs`): closed lofts of chamfered sections, flat shaded, each bound rigidly to one
+bone (only the waist bends), about 1.3k triangles near. Bits 5 and 6 of the skin word mark metal
+(tinted highlight and mirrored sky, as for the micro devices) and the visor, which emits
+`emissive_eye_srgb`. `SmoothRenderer::set_fauna_stunned(ids)` marks units disabled by an EMP hit:
+the head hangs, the idle motion stops and the visor goes dark but for a flicker.
 
 ## Goal Stage 1 (performance)
 

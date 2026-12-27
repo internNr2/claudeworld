@@ -2,6 +2,7 @@
 
 use crate::agent::{Animal, AnimalId, AnimalSpeciesId, DeathCause, SpeciesInfo};
 use crate::ai::Grid;
+use crate::combat::combat_view;
 use crate::config::AnimalsConfig;
 use crate::handle::{
     AnimalView, AnimalsHandle, AnimalsSnapshot, Command, CullMode, Shared, SpeciesCount, lock,
@@ -10,12 +11,12 @@ use crate::ledger::{AnimalLedger, AnimalStats, ELEMENTS};
 use crate::locomotion::Terrain;
 use crate::step::Env;
 use crate::understory::{UnderstoryIndex, UnderstorySpot};
-use cw_data::AnimalRegistry;
+use cw_data::{AnimalRegistry, MaterialRegistry};
 use cw_sim::{
     ForageCell, ForagePort, InvariantReport, SimContext, SoilMoisture, Subsystem, WakePolicy,
 };
 use glam::DVec3;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 pub(crate) type Requests = BTreeMap<ForageCell, Vec<(AnimalId, u64)>>;
@@ -37,7 +38,9 @@ pub struct Animals {
     /// Graze requests posted during this tick and during the one before.
     pub(crate) pending_now: Requests,
     pub(crate) pending_prev: Requests,
-    shared: Arc<Mutex<Shared>>,
+    pub(crate) shared: Arc<Mutex<Shared>>,
+    /// Salvage materials the material registry does not have (reported by `invariants`).
+    pub(crate) unknown_salvage: BTreeSet<String>,
     pub(crate) game_days: f64,
     understory: UnderstoryIndex,
 }
@@ -59,7 +62,10 @@ impl Animals {
         cfg: AnimalsConfig,
         forage: ForagePort,
     ) -> (Self, AnimalsHandle) {
-        let shared = Arc::new(Mutex::new(Shared::default()));
+        let shared = Arc::new(Mutex::new(Shared {
+            species_names: registry.species().iter().map(|s| s.name.clone()).collect(),
+            ..Shared::default()
+        }));
         let handle = AnimalsHandle::new(Arc::clone(&shared));
         let species = registry
             .species()
@@ -80,6 +86,7 @@ impl Animals {
                 pending_now: Requests::new(),
                 pending_prev: Requests::new(),
                 shared,
+                unknown_salvage: BTreeSet::new(),
                 game_days: 0.0,
                 understory: UnderstoryIndex::default(),
             },
@@ -132,7 +139,7 @@ impl Animals {
         let stock = info.stock_at_age(age_days);
         let id = AnimalId(self.next_id);
         self.next_id += 1;
-        let mut a = Animal::new(id, species, pos_m, age_days, stock);
+        let mut a = Animal::new(id, species, info.spec.max_health, pos_m, age_days, stock);
         // A deterministic spread of the first litters over the cooldown.
         let mut h = cw_core::rng::SplitMix64::new(id.0);
         a.repro_cooldown_days =
@@ -191,7 +198,7 @@ impl Animals {
         lock(&self.shared).reload_result = Some(result);
     }
 
-    fn apply_commands(&mut self) {
+    fn apply_commands(&mut self, materials: &MaterialRegistry) {
         let spots = lock(&self.shared).new_understory.take();
         if let Some(spots) = spots {
             self.set_understory(spots);
@@ -205,6 +212,15 @@ impl Animals {
                     age_days,
                 } => {
                     self.spawn(species, pos_m, age_days);
+                }
+                Command::SpawnAdult(species, pos_m) => {
+                    let adult = self.species.get(species.index());
+                    if let Some(age_days) = adult.map(|i| f64::from(i.maturity_days)) {
+                        self.spawn(species, pos_m, age_days);
+                    }
+                }
+                Command::Damage { id, damage, is_emp } => {
+                    self.damage(id, damage, is_emp, materials);
                 }
                 Command::CullSpecies(species, mode) => {
                     for i in 0..self.agents.len() {
@@ -305,11 +321,17 @@ impl Animals {
                 }
             })
             .collect();
+        let combat = self
+            .agents
+            .iter()
+            .map(|a| combat_view(a, &self.species[a.species.index()]))
+            .collect();
         let living_ug = self.living_ug();
         lock(&self.shared).snapshot = Arc::new(AnimalsSnapshot {
             tick,
             game_days: self.game_days,
             animals,
+            combat,
             species,
             ledger: self.ledger,
             living_ug,
@@ -333,7 +355,7 @@ impl Subsystem for Animals {
         let ctx = &*ctx;
         self.ledger.deposit_in_transit_ug = [0; ELEMENTS];
         self.apply_reload();
-        self.apply_commands();
+        self.apply_commands(ctx.registry);
         self.take_results();
         let dt_days = self.cfg.days(ctx.dt_s);
         self.game_days += dt_days;
@@ -350,7 +372,9 @@ impl Subsystem for Animals {
         // Lent to the steps (they borrow the animals mutably) and put back after them.
         let understory = std::mem::take(&mut self.understory);
         let rng = |parts: &[u64]| ctx.rng(parts);
+        let player_m = lock(&self.shared).player_m;
         let env = Env {
+            player_m,
             terrain: Terrain {
                 world: &*ctx.world,
                 registry: ctx.registry,
@@ -397,10 +421,15 @@ impl Subsystem for Animals {
         for a in &self.agents {
             let ok = a.pos_m.is_finite()
                 && (0.0..=1.0).contains(&a.energy_frac)
-                && (0.0..=1.0).contains(&a.hydration_frac);
+                && (0.0..=1.0).contains(&a.hydration_frac)
+                && a.health > 0.0
+                && a.stun_remaining_s >= 0.0;
             if !ok {
                 violations.push(format!("animal {} has an invalid state", a.id.0));
             }
+        }
+        for name in &self.unknown_salvage {
+            violations.push(format!("salvage of the unknown material `{name}` was lost"));
         }
         InvariantReport { violations }
     }
@@ -420,6 +449,9 @@ impl Subsystem for Animals {
                 a.hydration_frac,
                 a.yaw_rad,
                 a.repro_cooldown_days,
+                a.health,
+                a.stun_remaining_s,
+                a.attack_cooldown_s,
             ] {
                 h.u64(u64::from(v.to_bits()));
             }
@@ -446,7 +478,7 @@ impl Subsystem for Animals {
     fn summary(&self) -> Option<String> {
         let s = &self.stats;
         Some(format!(
-            "{} animals, {} births, {} kills, {} starved, {} dehydrated, {} old, {} culled, grazed {:.3} kg, C living {:.1} g respired {:.1} g deposited {:.1} g",
+            "{} animals, {} births, {} kills, {} starved, {} dehydrated, {} old, {} culled, {} destroyed, grazed {:.3} kg, C living {:.1} g respired {:.1} g deposited {:.1} g",
             self.agents.len(),
             s.births,
             s.kills,
@@ -454,6 +486,7 @@ impl Subsystem for Animals {
             s.dehydrated,
             s.aged,
             s.culled,
+            s.destroyed,
             s.grazed_mg as f64 * 1.0e-6,
             self.living_ug()[0] as f64 * 1.0e-6,
             self.ledger.respired_out_ug[0] as f64 * 1.0e-6,
