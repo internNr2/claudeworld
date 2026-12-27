@@ -42,28 +42,15 @@ impl MaterialRegistry {
     ///
     /// Each file contains a RON list of [`Material`] definitions, for one material or a family.
     pub fn load_dir(dir: &Path) -> Result<Self, DataError> {
-        let io = |path: &Path| {
-            let path = path.to_path_buf();
-            move |source| DataError::Io { path, source }
-        };
+        Self::load_files(&crate::pack::ron_files(dir)?, dir)
+    }
 
-        let mut files: Vec<PathBuf> = Vec::new();
-        for entry in std::fs::read_dir(dir).map_err(io(dir))? {
-            let path = entry.map_err(io(dir))?.path();
-            if path.extension().is_some_and(|e| e == "ron") {
-                files.push(path);
-            }
-        }
-        files.sort();
-
+    /// Loads the materials of `files`, in that order (`dir` only names the place in errors).
+    pub(crate) fn load_files(files: &[PathBuf], dir: &Path) -> Result<Self, DataError> {
         let mut defined: Vec<(PathBuf, Material)> = Vec::new();
         let mut first_file: HashMap<String, String> = HashMap::new();
         for path in files {
-            let text = std::fs::read_to_string(&path).map_err(io(&path))?;
-            let list: Vec<Material> = ron::from_str(&text).map_err(|source| DataError::Parse {
-                path: path.clone(),
-                source: Box::new(source),
-            })?;
+            let list: Vec<Material> = crate::pack::read_ron(path)?;
             let file_name = path
                 .file_name()
                 .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -188,9 +175,11 @@ impl MaterialRegistry {
         Ok(())
     }
 
-    /// Loads the bundled materials from the workspace `assets/` directory.
+    /// Loads the bundled materials from the workspace `assets/` directory, with the files of the
+    /// active [data pack](crate::pack) in place of and added to them.
     pub fn load_bundled() -> Result<Self, DataError> {
-        Self::load_dir(&crate::materials_dir())
+        let files = crate::pack::active().resolve_dir("materials")?;
+        Self::load_files(&files, &crate::materials_dir())
     }
 
     /// Looks up a material by id.

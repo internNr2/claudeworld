@@ -21,6 +21,9 @@
     latitude_north_deg: 58.0,
     latitude_south_deg: 32.0,
 
+    // Added to the annual mean temperature of the world plan everywhere, K (for data packs with a
+    // warmer or colder world).
+    mean_temperature_offset_k: 0.0,
     // Half the annual range of the monthly mean temperature by absolute latitude, linear in
     // between. Rough values of the continental northern hemisphere (check).
     annual_amplitude_k: [(0.0, 1.0), (15.0, 3.0), (30.0, 7.0), (45.0, 11.0), (60.0, 14.0), (90.0, 15.0)],

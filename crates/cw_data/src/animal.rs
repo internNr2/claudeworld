@@ -613,12 +613,12 @@ impl AnimalRegistry {
         Self::parse(&text, path)
     }
 
-    /// Path of the bundled `assets/data/animals.ron`.
+    /// Path of `assets/data/animals.ron`, or of the file the active data pack has in its place.
     pub fn bundled_path() -> PathBuf {
-        crate::assets_dir().join("data").join("animals.ron")
+        crate::data_path("animals.ron")
     }
 
-    /// Loads `assets/data/animals.ron`.
+    /// Loads `assets/data/animals.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled() -> Result<Self, AnimalsError> {
         Self::load_file(&Self::bundled_path())
     }

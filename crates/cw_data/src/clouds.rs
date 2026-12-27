@@ -85,9 +85,9 @@ impl CloudsData {
         Self::parse(&text, path)
     }
 
-    /// Loads `assets/data/clouds.ron`.
+    /// Loads `assets/data/clouds.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled() -> Result<Self, DataError> {
-        Self::load_file(&crate::assets_dir().join("data").join("clouds.ron"))
+        Self::load_file(&crate::data_path("clouds.ron"))
     }
 
     /// Checks every value against its physical range.

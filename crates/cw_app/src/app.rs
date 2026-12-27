@@ -148,6 +148,8 @@ pub struct Options {
     pub screenshot: Option<std::path::PathBuf>,
     /// Save directory of the persistent world (default `saves/default`).
     pub world_dir: Option<PathBuf>,
+    /// Data pack directory whose files replace those of `assets/data` (see [`cw_data::pack`]).
+    pub pack: Option<PathBuf>,
     /// Seed of a new world (ignored when the world already exists).
     pub seed: Option<u64>,
     /// Run the M1 test scene instead of a persistent world.

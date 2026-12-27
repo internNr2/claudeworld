@@ -5,7 +5,10 @@ use cw_core::consts::CHUNK_SIZE;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::IVec3;
 use cw_data::{MaterialRegistry, Phase};
-use cw_voxel::{ChunkSlot, Voxel, VoxelBounds, VoxelWorld};
+use cw_voxel::{ChunkSlot, PLACED_STATE_BIT, Voxel, VoxelBounds, VoxelWorld};
+
+/// Tag of the materials that are wood.
+const WOOD_TAG: &str = "wood";
 
 /// How a voxel takes part in structural analysis. Derived from the material phase only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,6 +26,7 @@ pub(crate) struct Props {
     class: Vec<Class>,
     load_bearing: Vec<bool>,
     liquid: Vec<bool>,
+    wood: Vec<bool>,
     tensile_pa: Vec<f32>,
     compressive_pa: Vec<f32>,
     density_kg_m3: Vec<f32>,
@@ -39,6 +43,7 @@ impl Props {
             class: vec![Class::Empty; n],
             load_bearing: vec![false; n],
             liquid: vec![false; n],
+            wood: vec![false; n],
             tensile_pa: vec![0.0; n],
             compressive_pa: vec![0.0; n],
             density_kg_m3: vec![0.0; n],
@@ -52,6 +57,7 @@ impl Props {
             };
             p.load_bearing[i] = m.phase == Phase::Solid && !m.canopy_permeable;
             p.liquid[i] = m.phase == Phase::Liquid;
+            p.wood[i] = m.phase == Phase::Solid && m.tags.iter().any(|t| t == WOOD_TAG);
             p.tensile_pa[i] = m.strength.map_or(0.0, |s| s.tensile_pa);
             p.compressive_pa[i] = m.strength.map_or(0.0, |s| s.compressive_pa);
             p.density_kg_m3[i] = m.density_kg_m3;
@@ -85,6 +91,16 @@ impl Props {
             .get(v.material().index())
             .copied()
             .unwrap_or(false)
+    }
+
+    /// The voxel as a body leaves it where it came to rest: wood is marked as laid
+    /// ([`PLACED_STATE_BIT`]), as it no longer belongs to a standing tree that is drawn by itself.
+    pub(crate) fn at_rest(&self, v: Voxel) -> Voxel {
+        if (self.wood.get(v.material().index())).is_some_and(|w| *w) {
+            v.with_state(v.state() | PLACED_STATE_BIT)
+        } else {
+            v
+        }
     }
 
     /// Tensile strength of the voxel's material in pascals (0 for non-solids).

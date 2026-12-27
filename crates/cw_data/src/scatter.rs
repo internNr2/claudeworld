@@ -263,9 +263,9 @@ impl ScatterRegistry {
         Self::parse(&text, path)
     }
 
-    /// Loads `assets/data/scatter.ron`.
+    /// Loads `assets/data/scatter.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled() -> Result<Self, DataError> {
-        Self::load_file(&crate::assets_dir().join("data").join("scatter.ron"))
+        Self::load_file(&crate::data_path("scatter.ron"))
     }
 
     /// Number of rules.

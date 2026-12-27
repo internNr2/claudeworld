@@ -274,12 +274,9 @@ impl ToolsData {
         Self::parse(&text, path, materials)
     }
 
-    /// Loads `assets/data/tools.ron`.
+    /// Loads `assets/data/tools.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled(materials: &MaterialRegistry) -> Result<Self, ToolsError> {
-        Self::load_file(
-            &crate::assets_dir().join("data").join("tools.ron"),
-            materials,
-        )
+        Self::load_file(&crate::data_path("tools.ron"), materials)
     }
 
     /// The tool called `name`.

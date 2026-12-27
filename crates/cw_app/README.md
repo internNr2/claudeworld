@@ -209,3 +209,7 @@ A new machine links itself to the nearest partner its role goes with (boiler to 
 - Every tick notes its flights, shots and hits with their moment; the frame plays them when the drawn moment gets there. The sound of a hit comes from the material (`Surface::impact`).
 - Falling debris (rigid bodies) is not hit yet.
 - `--set ballistics_demo=1` (`ballistics_demo.rs`) builds a wall of stone and wood ahead of the camera, shoots craters into it and goes on with volleys that break nothing; a `--screenshot` waits for craters, sparks and a tracer together.
+
+**R12 Stage 3: data packs and the first night's fire.**
+- **`--pack DIR`** (e.g. `packs/earth_2100`): the data files in DIR replace those of `assets/data`, including `climate.ron` and `worldgen/*.ron` (see `cw_data::pack`). The save does not record its pack: give each pack worlds of its own with `--world`.
+- **Campfire.** The first machine of the picker (`N`): 6 kg of stone and 1 kg of wood. `E` lays on fuel (what is in hand first, up to 1.7 kg of oak: about 40 minutes) and lights it, also while it burns. It warms, dries and roasts as every hot machine does, and has no vent, pipes or shafts. `--set hearth_demo=3` puts one in a wooden hut.

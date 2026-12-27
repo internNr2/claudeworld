@@ -266,7 +266,7 @@ impl ChemTables {
     pub(crate) fn has_firebox(role: MachineRole) -> bool {
         matches!(
             role,
-            MachineRole::Kiln | MachineRole::Furnace | MachineRole::Boiler
+            MachineRole::Kiln | MachineRole::Furnace | MachineRole::Boiler | MachineRole::Hearth
         )
     }
 
@@ -462,7 +462,7 @@ impl Factory {
             ruptured: false,
             power_in_w: 0.0,
             power_out_w: 0.0,
-            vent_open: false,
+            vent_open: self.tables.defs[usize::from(def_id.0)].role == MachineRole::Hearth,
             built_of: Vec::new(),
             hearth: Hearth::default(),
             vent_mol_s: 0.0,
@@ -684,11 +684,14 @@ impl Factory {
         take
     }
 
-    /// Opens or closes the vent of a machine.
+    /// Opens or closes the vent of a machine; an open fire has nothing to close.
     pub fn set_vent(&mut self, id: MachineId, open: bool) -> bool {
-        self.index_of(id)
-            .map(|i| self.machines[i].vent_open = open)
-            .is_some()
+        let Some(i) = self.index_of(id) else {
+            return false;
+        };
+        let m = &mut self.machines[i];
+        m.vent_open = open || self.tables.def(m).role == MachineRole::Hearth;
+        true
     }
 
     /// Sets the heat a firebox is fed, in W (clamped to the rating at every step).

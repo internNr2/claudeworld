@@ -4150,10 +4150,15 @@ impl SmoothRenderer {
             main_frustum.intersects_aabb(lo, hi)
         });
         let wind = self.wind.wind_m_s();
-        self.smoke_active |=
-            (self.smoke.plumes).prepare(queue, cam, wind, settings.smoke, |lo, hi| {
-                main_frustum.intersects_aabb(lo, hi)
-            });
+        self.smoke_active |= (self.smoke.plumes).prepare(
+            queue,
+            &self.mirror,
+            &self.table,
+            cam,
+            wind,
+            settings.smoke,
+            |lo, hi| main_frustum.intersects_aabb(lo, hi),
+        );
         self.water_active = !self.draw.water.is_empty()
             || !self.draw.far_water.is_empty()
             || (self.water.has_grid() && self.water.patches() > 0);

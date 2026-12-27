@@ -425,3 +425,7 @@ Voxels stay the truth; meshes here are proxies of them.
 - Cost of `collect_scatter` (test world, 9 interleaved runs, median of the differences): vines add 60 to 74 us per chunk, reading the surface from the chunk itself saves more than that; net -68 us (flat ground) and -24 us (cliffs) of about 0.4 ms.
 
 **R12 stage 1: tracers, sparks and flashes (`ballistic_fx.rs`).** `BallisticFx` turns shots and hits into `Bolt`s (glowing capsules, at most `MAX_BOLTS`) and short-lived `PointLight`s: `muzzle`, `impact(&ImpactLook)`, `advance(dt_s)`, `bolts(&[Tracer], dt_s)`, `append_lights`. `SmoothRenderer::set_bolts` draws them in the pass of the ambient particles (role 3 in `smooth_ambient_particles.wgsl`). Only a picture: it changes nothing in the world.
+
+**R12 Stage 3.**
+- Plumes meet ceilings: `roof::clearance_m` reads the voxels along the axis of each drawn plume (at most 16 plumes, two times about 50 voxels a frame). Under a roof a plume rises straight and thins out over the last 0.35 m (`look.w` in `smooth_smoke.wgsl`); one that the wind drives into something ends there. `RoofMap` is not used for it: it holds the outside of the highest roof and only while it rains.
+- `machine_mesh` draws `MachineRole::Hearth` as a low ring of stones with embers and crossed logs; `mouth_m(role, size)` puts its flame between them.

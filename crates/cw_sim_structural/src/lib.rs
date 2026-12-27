@@ -722,7 +722,7 @@ impl Structural {
         let writes: Vec<(VoxelPos, Voxel)> = water
             .iter()
             .copied()
-            .chain(plan.cells.iter().copied())
+            .chain(plan.cells.iter().map(|(c, v)| (*c, props.at_rest(*v))))
             .collect();
         for (i, (c, v)) in writes.iter().enumerate() {
             previous.push(ctx.world.get(*c));

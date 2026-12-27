@@ -60,6 +60,7 @@ pub fn top_m(role: MachineRole, size_m: Vec3) -> f32 {
             MachineRole::Crusher => 1.3,
             MachineRole::Electrolyzer => 1.5,
             MachineRole::Pipe => 1.0,
+            MachineRole::Hearth => 0.9,
         }
 }
 
@@ -74,8 +75,12 @@ pub fn outlet_m(role: MachineRole, size_m: Vec3) -> Vec3 {
 }
 
 /// Where its fire is, m from the centre of its base: just behind the embers in the mouth, which
-/// hide the flame the renderer draws at every light.
-pub fn mouth_m(size_m: Vec3) -> Vec3 {
+/// hide the flame the renderer draws at every light. In an open fire the flame is seen, between
+/// the logs.
+pub fn mouth_m(role: MachineRole, size_m: Vec3) -> Vec3 {
+    if role == MachineRole::Hearth {
+        return Vec3::Y * 0.55 * size_m.y;
+    }
     Vec3::new(0.0, 0.3 * size_m.y, 0.5 * size_m.z - 0.1 * fittings(size_m))
 }
 
@@ -189,7 +194,10 @@ impl Skins {
     fn of(look: &MachineLook) -> Self {
         let color = Vec3::from_array(look.color_srgb.map(srgb_to_linear));
         // What holds pressure or moves is metal, a furnace is clay.
-        let metal = !matches!(look.role, MachineRole::Kiln | MachineRole::Furnace);
+        let metal = !matches!(
+            look.role,
+            MachineRole::Kiln | MachineRole::Furnace | MachineRole::Hearth
+        );
         let skin = |color: Vec3, rough: f32, metal: bool| Skin {
             color,
             rough,
@@ -220,12 +228,13 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
     let top = top_m(look.role, size);
     let at = |x: f32, y: f32, z: f32| Vec3::new(x, y, z) * size;
     let r = 0.5 * size.x.min(size.z);
-    if look.role != MachineRole::Pipe {
+    if !matches!(look.role, MachineRole::Pipe | MachineRole::Hearth) {
         let deep = 0.5 * (FOOTING_M + 0.06 * size.y);
         let half = Vec3::new(0.5 * size.x, deep, 0.5 * size.z);
         b.block(Vec3::Y * (deep - FOOTING_M), half, s.trim);
     }
     match look.role {
+        MachineRole::Hearth => campfire(&mut b, &s, size, top),
         MachineRole::Kiln => {
             // A beehive of clay with a collar around the smoke hole.
             let dome: Vec<(f32, f32)> = (0..=7)
@@ -467,6 +476,60 @@ pub fn machine_mesh(look: &MachineLook) -> MicroDeviceMesh {
     b.mesh(1 + look.role as u64)
 }
 
+/// A ring of stones around a bed of embers, with charred logs leaning together over it.
+fn campfire(b: &mut Builder, s: &Skins, size: Vec3, top: f32) {
+    const STONES: usize = 9;
+    const LOGS: usize = 5;
+    let r = 0.5 * size.x.min(size.z);
+    let bed = 0.12 * size.y;
+    // Ash and earth down into uneven ground, the embers heaped in the middle.
+    let ash = Skin {
+        color: Vec3::splat(0.07),
+        ..s.soot
+    };
+    let ground = [(0.8 * r, -FOOTING_M), (0.8 * r, bed), (0.0, bed)];
+    b.turned(Vec3::ZERO, Vec3::Y, &ground, ash);
+    let heap = [(0.56 * r, bed), (0.34 * r, 1.9 * bed), (0.0, 2.3 * bed)];
+    b.turned(Vec3::ZERO, Vec3::Y, &heap, s.embers);
+    for i in 0..STONES {
+        // No two stones are alike.
+        let odd = |k: usize| ((i * k) % STONES) as f32 / (STONES - 1) as f32;
+        let (sin, cos) = (TAU * (i as f32 + 0.25 * odd(2)) / STONES as f32).sin_cos();
+        let wide = r * (0.23 + 0.05 * odd(4));
+        let high = size.y * (0.28 + 0.12 * odd(5));
+        let foot = Vec3::new(cos, 0.0, sin) * (0.98 * r - wide);
+        let boulder = [
+            (0.75 * wide, -0.25 * high),
+            (wide, 0.25 * high),
+            (0.85 * wide, 0.7 * high),
+            (0.45 * wide, 0.95 * high),
+            (0.0, high),
+        ];
+        let shade = Skin {
+            color: s.body.color * (0.7 + 0.5 * odd(7)),
+            ..s.body
+        };
+        b.turned(foot, Vec3::Y, &boulder, shade);
+    }
+    let log = 0.026 * s.k;
+    let charred = Skin {
+        color: Vec3::new(0.075, 0.042, 0.024),
+        ..s.soot
+    };
+    for i in 0..LOGS {
+        let (sin, cos) = (TAU * (i as f32 + 0.3) / LOGS as f32).sin_cos();
+        let out = Vec3::new(cos, 0.0, sin);
+        // Past the middle, so that they cross; each end a little lower than the one before.
+        let end = top - 0.7 * log - 0.03 * size.y * i as f32;
+        b.rod(
+            out * 0.6 * r + Vec3::Y * bed,
+            (Vec3::Y * end) - out * 0.14 * r,
+            log,
+            charred,
+        );
+    }
+}
+
 /// The open top of a shaft around the middle of a machine.
 fn throat(b: &mut Builder, s: &Skins, radius: f32, low: f32, top: f32, glows: bool) {
     throat_at(b, s, Vec3::ZERO, radius, low, top, glows);
@@ -562,7 +625,8 @@ pub fn pipe_mesh(from: PipeEnd, to: PipeEnd) -> MicroDeviceMesh {
 mod tests {
     use super::*;
 
-    const ROLES: [MachineRole; 8] = [
+    const ROLES: [MachineRole; 9] = [
+        MachineRole::Hearth,
         MachineRole::Kiln,
         MachineRole::Furnace,
         MachineRole::Boiler,
@@ -627,10 +691,36 @@ mod tests {
             let glows = m.vertices.iter().any(|v| v.metal_slot[1] == 0.0);
             let fire = matches!(
                 role,
-                MachineRole::Kiln | MachineRole::Furnace | MachineRole::Boiler
+                MachineRole::Kiln
+                    | MachineRole::Furnace
+                    | MachineRole::Boiler
+                    | MachineRole::Hearth
             );
             assert_eq!(glows, fire, "{role:?}");
         }
+    }
+
+    #[test]
+    fn a_campfire_is_a_low_ring_with_its_flame_between_the_logs() {
+        let size_m = Vec3::new(0.7, 0.4, 0.7);
+        let l = MachineLook {
+            size_m,
+            ..look(MachineRole::Hearth)
+        };
+        let m = machine_mesh(&l);
+        let top = m.vertices.iter().map(|v| v.pos[1]).fold(0.0, f32::max);
+        assert!((top - 0.36).abs() < 0.02, "{top}");
+        for v in &m.vertices {
+            assert!(Vec3::from_array(v.pos).with_y(0.0).length() < 0.36, "{v:?}");
+            assert!(v.metal_slot[0] == 0.0, "no metal");
+        }
+        // The flame stands over the embers, under the tips of the logs.
+        let flame = mouth_m(MachineRole::Hearth, size_m);
+        let embers = (m.vertices.iter().filter(|v| v.metal_slot[1] == 0.0))
+            .map(|v| v.pos[1])
+            .fold(0.0, f32::max);
+        assert!(flame.y > embers && flame.y < top);
+        assert_eq!((flame.x, flame.z), (0.0, 0.0));
     }
 
     #[test]
@@ -656,7 +746,7 @@ mod tests {
         assert_eq!(fittings(0.5 * small), 1.0);
         assert!((fittings(2.0 * small) - 2.0).abs() < 1.0e-5);
         for size in [small, Vec3::new(0.8, 0.8, 0.8), Vec3::new(1.0, 1.0, 1.2)] {
-            let at = mouth_m(size);
+            let at = mouth_m(MachineRole::Furnace, size);
             // Behind the embers, before the middle, over the sill and under the lintel.
             assert!(at.z > 0.0 && at.z < 0.5 * size.z - 0.04 * fittings(size));
             assert!(at.y > 0.07 * size.y && at.y < (0.07 + 0.34) * size.y);

@@ -5,7 +5,7 @@ use cw_core::coords::VoxelPos;
 use cw_data::MaterialRegistry;
 use cw_sim::{Sim, SimEvent, VoxelBox};
 use cw_sim_structural::{Structural, StructuralConfig, StructuralView};
-use cw_voxel::{Voxel, VoxelBounds, VoxelWorld};
+use cw_voxel::{BURNING_STATE_BIT, Voxel, VoxelBounds, VoxelWorld};
 use std::collections::BTreeMap;
 
 const GROUND_TOP: i32 = 50;
@@ -309,6 +309,42 @@ fn voxel_count_per_material_is_conserved_through_detach_fall_and_revoxelise() {
         st.detached_voxels_total >= 45 * 20 * 2 + 12 * 10 * 10 + 6 * 6 * 6,
         "{st:?}"
     );
+}
+
+#[test]
+fn a_log_that_comes_to_rest_is_marked_as_laid_wood_and_stone_is_not() {
+    let mut s = Scene::new(StructuralConfig::default());
+    // A birch log that is alight at one end, and a block of stone.
+    let burning = s.mat("birch_wood").with_state(BURNING_STATE_BIT);
+    s.add(p(0, 60, 0), p(30, 64, 4), "birch_wood");
+    s.world.set(p(0, 60, 0), burning);
+    s.add(p(0, 60, 40), p(8, 68, 48), "granite");
+    for _ in 0..600 {
+        s.tick(1);
+        let st = s.view.stats();
+        if st.detached_voxels_total > 0 && st.bodies == 0 {
+            break;
+        }
+    }
+    assert_eq!(s.view.stats().bodies, 0, "both rest");
+    let (wood, stone) = (s.mat("birch_wood"), s.mat("granite"));
+    let (mut logs, mut alight) = (0, 0);
+    for z in -40..90 {
+        for y in GROUND_TOP..80 {
+            for x in -40..80 {
+                let v = s.world.get(p(x, y, z));
+                if v.material() == wood.material() {
+                    assert!(v.is_placed(), "{x} {y} {z}");
+                    logs += 1;
+                    alight += u32::from(v.state() & BURNING_STATE_BIT != 0);
+                } else if v.material() == stone.material() {
+                    assert!(!v.is_placed(), "{x} {y} {z}");
+                }
+            }
+        }
+    }
+    assert_eq!(logs, 30 * 4 * 4);
+    assert_eq!(alight, 1, "the rest of the state is kept");
 }
 
 #[test]

@@ -643,12 +643,12 @@ impl PlantRegistry {
         Self::parse(&text, path, materials)
     }
 
-    /// Path of the bundled `assets/data/plants.ron`.
+    /// Path of `assets/data/plants.ron`, or of the file the active data pack has in its place.
     pub fn bundled_path() -> PathBuf {
-        crate::assets_dir().join("data").join("plants.ron")
+        crate::data_path("plants.ron")
     }
 
-    /// Loads `assets/data/plants.ron`.
+    /// Loads `assets/data/plants.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled(materials: &MaterialRegistry) -> Result<Self, PlantsError> {
         Self::load_file(&Self::bundled_path(), materials)
     }

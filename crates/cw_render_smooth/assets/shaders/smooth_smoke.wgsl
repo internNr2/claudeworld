@@ -185,7 +185,8 @@ struct Plume {
     base: vec4<f32>,
     // Lean at the top (x, z) (m), height (m), extinction in the middle at the foot (1/m).
     shape: vec4<f32>,
-    // Albedo, rise speed (m/s), seed, 0.
+    // Albedo, rise speed (m/s), seed, height of the ceiling over the foot (m; the height of the
+    // plume or more: none).
     look: vec4<f32>,
 }
 
@@ -195,6 +196,8 @@ const PL_STEPS: i32 = 28;
 // The radius grows by this share of the height; the box also holds the soft edge and the sway.
 const PL_SPREAD: f32 = 0.17;
 const PL_BOX: f32 = 0.3;
+// Smoke thins out over this distance below a ceiling, m.
+const PL_CEILING_M: f32 = 0.35;
 
 struct PlumeVs {
     @builtin(position) pos: vec4<f32>,
@@ -211,7 +214,7 @@ fn pl_lo(p: Plume) -> vec3<f32> {
 fn pl_hi(p: Plume) -> vec3<f32> {
     let wide = 1.3 * p.base.w + PL_BOX * p.shape.z;
     let lean = max(vec2<f32>(0.0), p.shape.xy);
-    return p.base.xyz + vec3<f32>(lean.x + wide, p.shape.z, lean.y + wide);
+    return p.base.xyz + vec3<f32>(lean.x + wide, min(p.shape.z, p.look.w), lean.y + wide);
 }
 
 @vertex
@@ -263,7 +266,11 @@ fn pl_density(p: Plume, rel: vec3<f32>) -> f32 {
     let puff = coarse * 0.58 + vnoise3(at * 8.7) * 0.28 + vnoise3(at * 19.0) * 0.14;
     let body = smoothstep(0.42, 0.78, puff + 0.42 * (1.0 - q * q) - 0.1 - 0.12 * h);
     let thin = p.base.w / r;
-    return p.shape.w * body * exp(-1.1 * q * q) * pow(thin, 0.8) * (1.0 - h) * smoothstep(0.0, 0.03, h);
+    var under = 1.0;
+    if (p.look.w < p.shape.z) {
+        under = 1.0 - smoothstep(p.look.w - PL_CEILING_M, p.look.w, rel.y - p.base.y);
+    }
+    return under * p.shape.w * body * exp(-1.1 * q * q) * pow(thin, 0.8) * (1.0 - h) * smoothstep(0.0, 0.03, h);
 }
 
 @fragment

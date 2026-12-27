@@ -21,3 +21,5 @@ Climate (PLAN section 5, subsystem 8; ADR 0007; M7a task A): seasons and a daily
 **Depends on:** `cw_core`, `cw_sim`, `cw_voxel`, `serde`, `ron`, `thiserror`, `tracing` (dev: `cw_data`).
 
 **Tests:** `tests/wind.rs` (ridges against valleys, storm bound, determinism, state round trip). `tests/climate.rs` (a scripted stand-in for the hydro, no GPU): the closed water cycle over a year including the border flux and a scroll of the window, the climate alone, seasonal and daily cycle against the data, southern hemisphere, determinism, a storm over half the window, a local cloudburst, drought, the ambient air at night, snow that accumulates and melts into the hydro, transpiration booking, state round trip, background drizzle bound; ignored benchmark `bench_update_cost`. Unit tests in each module (Magnus values and the constants of the water material, sun geometry, event schedule, state file).
+
+**R12 Stage 3.** `ClimateConfig::mean_temperature_offset_k` (default 0, within 30 K) shifts the annual mean of every place: a warmer or colder world on the same map, for data packs such as `packs/earth_2100`. The app reads `climate.ron` through the active pack.

@@ -800,16 +800,12 @@ impl ReactionRegistry {
         Ok(reg)
     }
 
-    /// Loads `assets/data/reactions.ron`.
+    /// Loads `assets/data/reactions.ron`, or the file the active [data pack](crate::pack) has in its place.
     pub fn load_bundled(
         materials: &MaterialRegistry,
         gases: &GasRegistry,
     ) -> Result<Self, ReactionError> {
-        Self::load_file(
-            &crate::assets_dir().join("data").join("reactions.ron"),
-            materials,
-            gases,
-        )
+        Self::load_file(&crate::data_path("reactions.ron"), materials, gases)
     }
 
     /// Multiplies the reference burn rate of every reaction by `factor` (a demo option, never a

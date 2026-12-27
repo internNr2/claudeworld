@@ -30,3 +30,5 @@ Industry (PLAN section 5.7; M8 task B): machines as condition containers, the ge
 **Tests and benchmark.** `cargo test -p cw_sim_chem` (pyrolysis, smelting, calcination, boiler-turbine-electrolyser, power taps, rupture, pollution against real plants, determinism and chunk sleep). `cargo test -p cw_sim_chem --release --test industry bench_industry_tick -- --ignored --nocapture`: 100 machines and 500 pipe links, about 0.04 ms/tick against a napkin floor of about 0.02 ms and a budget of 0.5 ms.
 
 `IndustryHandle::machines()` gives the definitions in use, the new ones after a `reload`.
+
+**R12 Stage 3: open fires.** A machine of the role `Hearth` burns its fuel at `max_power_in_w` in physical time until it is gone; nothing damps it and its vent is always open. `plan_charge` lays on one kind of fuel (the preferred one, else the one with the most heat in it), as much as its chamber has room for. The ash of every tended fire is counted by the fuel that is left, so that the small steps of a small fire do not round it away.

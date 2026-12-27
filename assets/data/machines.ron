@@ -8,7 +8,7 @@
 // or rubble (about 0.1-0.2 W/(m K), 0.2 m thick) that stays near ambient, so `thermal_mass_j_k`
 // counts the hot inner wall alone, and the larger outer area does not add to `heat_loss_w_k`.
 //
-// `max_power_in_w`: heat of a firebox or steam (Kiln, Furnace, Boiler, Turbine), electrical power
+// `max_power_in_w`: heat of a firebox or steam (Hearth, Kiln, Furnace, Boiler, Turbine), electrical power
 // (Electrolyzer), shaft power (Crusher). `max_power_out_w`: steam of a boiler, shaft of a turbine.
 // `efficiency`: share of the input passed on as output; 1 where the losses are already in the
 // `power_w` of the reactions. `thermal_mass_j_k`: heat capacity of the walls (mass x specific
@@ -18,6 +18,26 @@
 // The numbers are sizes for a small workshop, in the range of hobby kilns and bloomeries
 // (Rostoker and Bronson 1990, Pre-Industrial Iron), not fits to a particular device.
 [
+    (
+        // A campfire: a ring of loose stones of 0.7 m around crossed sticks. It burns 12 kW of
+        // wood (0.7 g/s), a small cooking fire (5-20 kW; engineering estimate, CHECK), and its
+        // fire bed takes 1.7 kg of oak (80 % of 3 dm3): about 40 minutes, a game day. A quarter of the heat
+        // goes into the ring: 6 kg of stone x 800 J/(kg K), which settles near 800 K and is
+        // still warm a while after the fire is out.
+        name: "campfire",
+        display_name: "Campfire",
+        role: Hearth,
+        chamber_volume_m3: 0.003,
+        max_pressure_pa: 1.5e5,
+        max_temp_k: 1300.0,
+        thermal_mass_j_k: 4.8e3,
+        heat_loss_w_k: 6.0,
+        max_power_in_w: 12000.0,
+        max_power_out_w: 0.0,
+        efficiency: 0.25,
+        size_voxels: (7, 4, 7),
+        color_srgb: (128, 124, 118),
+    ),
     (
         // A closed clay kiln of 0.8 m around a chamber of 0.34 m: wood goes in, charcoal and
         // lime come out. An inner wall of 24 dm3 of fired clay (43 kg): 39 kJ/K. A firebox of 25 kW (a charcoal fire of 0.9 g/s)
