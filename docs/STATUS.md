@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–13 complete, Round 14 (60 fps and simulation sprint): Stages 1 to 3 merged, Stage 4 on `feat/r14-s4-earth2100-playable-vertical` · **1,501 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–14 complete, Round 15 (far terrain) on `feat/r15-far-terrain-realism` · **1,508 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -142,9 +142,27 @@ GPU frame, p50 in ms (AC power, 3200x1800 output, `--bench-gpu-headless`, 3 inte
 - **Salvage** names what went into the pack: `Salvaged 1.5 kg iron ingot, 0.6 kg copper`.
 - `--pack packs/earth_2100 --set earth2100_demo=1`: a ruin, a machine, a proximity sensor that sets off a beacon strobe, and a heatwave (`=2`: a superstorm).
 
+### Far Terrain (Round 15)
+- **Mountains with relief:** erosion gullies and ribs down every steep slope, ledges of tilted rock beds on the faces, and moss, moist hollows, scree and pale crests in place of one flat tone. All of it fades in from 170 to 420 m, so the seam at 144 m stays invisible.
+- **Forests as a carpet of crowns** beyond the instanced trees, each crown with its own shade and autumn colour; needles stay green.
+- **Valleys are darker than ridges:** the openness of the land is baked per ring into a texture channel nothing read, the gullies of the nearest ring into an unused byte. No extra GPU memory; the bake takes about 7 ms more (20 -> 27 ms, on the far terrain's own thread).
+- **The old comb pattern on far cliffs is gone:** the repeating material tiles end 320 m out.
+- **Paid for by leaner pipelines:** the first version cost +2.1 ms. Rings 1 to 3 now draw without the near shading and without `discard`, so hidden hills are never shaded.
+
+GPU frame, p50 in ms (3200x1800 output, `--bench-gpu-headless`, interleaved pairs; medians, "change" is the median of the paired differences). **Measured on battery:** the power cable came off during the session. The main pass of the old build took the same 6.1 ms as on AC power shortly before.
+
+| Scene | Before | After | Change | Main pass |
+|---|---|---|---|---|
+| Valley, forest and mountains (4 pairs) | 11.62 | 11.73 | **+0.11** | +0.11 |
+| Bare rock slopes 150 to 400 m away filling the view (3 pairs) | 12.60 | 13.28 | **+0.73** | +0.80 |
+
+- A fifth pair of the first scene is left out: another program had the GPU while the old build ran (27 ms).
+- **The second scene misses the budget of 0.25 ms.** Beds and tones are about a third of it; the rest stays even when only the tilt of the normal is left.
+
 ---
 
 ## Known Open Loops & Future Candidates
+- **Rock slopes in the nearest far ring cost +0.73 ms** when they fill the view (Round 15). Tuning the arithmetic did not help; the next design to try is baking the tilted normal and the tones of ring 0 into its textures. The Round 15 numbers should also be repeated on AC power.
 - **The cloud pass takes 1.85 ms p50** in fair weather at 3200x1800, far over the 0.25 ms once aimed for. Shaving samples will not get there; it needs a cheaper design (a lower march resolution, or a march spread over more frames).
 - **The thunder has only been checked by numbers** (length, level, spectrum, delay), not by ear.
 - The lightning strikes the terrain of the world plan, not trees or buildings, sets nothing on fire and harms nobody.

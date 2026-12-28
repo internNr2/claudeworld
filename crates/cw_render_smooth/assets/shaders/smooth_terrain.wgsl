@@ -90,13 +90,18 @@ struct Mat {
     scan_top_layer: u32,
     // Porosity (wet soil darkens by up to 45 % of it).
     porosity: f32,
+    // 1 for leaves and fronds, which turn with the seasons (0 for needles).
+    deciduous: f32,
+    // 1 for what tree crowns are made of (leaves, fronds and needles).
+    foliage: f32,
 }
 @group(0) @binding(10) var<storage, read> materials: array<Mat>;
 @group(0) @binding(11) var terrain_pbr: texture_2d_array<f32>;
 @group(0) @binding(12) var terrain_norm: texture_2d_array<f32>;
 @group(0) @binding(13) var terrain_sampler: sampler;
 // Far clipmap surface baked per ring on the CPU (far_surface.rs): r,g = world normal x and z,
-// b = forest canopy density, a = share of the second material; the material texture holds the two strongest
+// b = forest canopy density, a = openness of the land (0 ravine, 0.5 plane, 1 ridge); the material
+// texture holds the two strongest
 // material ids and the weight of the second. `far_rings[r]`: xy = world position of the lower
 // corner of ring r's texture, z = 1 / size (m), w = texel size (m); all zero until baked. Two sets
 // (double buffered, see far_surface.rs): set s holds layers and windows 4 s .. 4 s + 3.
@@ -198,15 +203,32 @@ const SHADOW_TEXELS: f32 = 2048.0;
 const MIN_SLOT_W: f32 = 0.08;
 // Edge of the far ring textures, texels (keep in sync with far_surface.rs).
 const FAR_TEXELS: f32 = 256.0;
-// Forest canopy shading fades in between these distances (m): the tree impostors fade out at 900.
-const CANOPY_FADE_M: vec2<f32> = vec2<f32>(450.0, 900.0);
+// Forest canopy shading fades in between these (Chebyshev) distances from the clipmap centre (m),
+// from the border of ring 0 on, which has the instanced trees; their impostors fade out at 900.
+const CANOPY_FADE_M: vec2<f32> = vec2<f32>(384.0, 620.0);
 // The far terrain's own hill-scale shading (re-tiled pattern, macro cavity and roughness) fades in
 // between these distances (m): nothing of it at the edge of the loaded voxels (up to about 200 m
 // out), so far and voxel ground meet with the same tone.
 const FAR_MACRO_M: vec2<f32> = vec2<f32>(200.0, 450.0);
 // The far terrain uses the photoscan sets of the voxel terrain out to the first distance (m) and
-// the procedural pattern layers from the second on (cross-faded in between).
-const FAR_SCAN_M: vec2<f32> = vec2<f32>(200.0, 340.0);
+// the hill-scale tones from the second on (cross-faded in between; the tiles of the procedural
+// layers end there too). Keep in sync with far_mesh.rs `RING0_ONLY_M`.
+const FAR_SCAN_M: vec2<f32> = vec2<f32>(200.0, 320.0);
+// The analytic relief and the geological tones of the far terrain (`far_relief`, `far_geology`) fade
+// in between these distances (m): nothing of them at the edge of the loaded voxels (144 m) and 4 % at
+// 200 m, so nothing changes at the seam.
+const FAR_RELIEF_M: vec2<f32> = vec2<f32>(170.0, 420.0);
+// Distance (m) between neighbouring erosion gullies: the large ones, their side gullies and the
+// clefts of the rock between those.
+const GULLY_M: vec3<f32> = vec3<f32>(60.0, 21.0, 8.0);
+// Gullies across one lattice cell of their noise.
+const GULLY_CYCLES: f32 = 1.4;
+// Largest slope of the gullies baked for ring 0 (far_surface.rs).
+const GULLY_RANGE: f32 = 1.2;
+// Mean thickness (m) of a rock bed.
+const STRATA_M: f32 = 7.5;
+// Spacing (m) of the tree crowns of the canopy carpet.
+const CROWN_M: f32 = 5.2;
 
 // Pixel position of the fragment being shaded (set by every fragment entry point), for the
 // screen-space shadow filter rotation.
@@ -226,6 +248,9 @@ override SNOW_FX: bool = true;
 override SEASON_FX: bool = true;
 // The waterline shading (`shore_at`): kept for the terrain regions and boulders near water.
 override SHORE_FX: bool = true;
+// Compiles the parts of the far terrain shading that end within ring 0 (photoscans, tiled patterns,
+// micro normals) out of the pipeline of the outer rings.
+override FAR_NEAR: bool = true;
 // Pipeline constant that compiles the night shading out of the water pass (renderer.rs picks the
 // variant per frame): the point lights and the stars and moon in `sky`. Every other pipeline
 // keeps it.
@@ -681,10 +706,18 @@ fn vnoise2(x: vec2<f32>) -> f32 {
 // Distance-stable low-frequency colour breakup (60 m and 250 m wavelengths): two cheap lookups
 // that keep far hills and cliffs from reading as flat pastel bands.
 fn macro_variation(wp: vec3<f32>) -> vec3<f32> {
-    let n1 = vnoise2(wp.xz / 60.0 + vec2<f32>(wp.y * 0.004, 0.0));
-    let n2 = vnoise2(wp.xz / 250.0 + vec2<f32>(17.3, 5.1));
-    let m = (n1 * 0.6 + n2 * 0.4 - 0.5) * 2.0;
-    let h = (n2 - 0.5) * 2.0;
+    return macro_tint(macro_noise(wp));
+}
+
+// The two noises (0..1) of `macro_variation`: 60 m and 250 m wavelength.
+fn macro_noise(wp: vec3<f32>) -> vec2<f32> {
+    return vec2<f32>(vnoise2(wp.xz / 60.0 + vec2<f32>(wp.y * 0.004, 0.0)),
+        vnoise2(wp.xz / 250.0 + vec2<f32>(17.3, 5.1)));
+}
+
+fn macro_tint(mn: vec2<f32>) -> vec3<f32> {
+    let m = (mn.x * 0.6 + mn.y * 0.4 - 0.5) * 2.0;
+    let h = (mn.y - 0.5) * 2.0;
     return (1.0 + 0.12 * clamp(m * 1.5, -1.0, 1.0)) * vec3<f32>(1.0 + 0.05 * h, 1.0, 1.0 - 0.05 * h);
 }
 
@@ -1330,7 +1363,14 @@ fn fs_far(in: VsOut) -> Opaque {
         discard;
     }
     let s = far_surface(in, abs_xz);
-    return shade_ground(in, s.n, s.mat_ids, s.mat_w, s.canopy);
+    return shade_ground(in, s);
+}
+
+// Far tiles without loaded voxels over them: no `discard`, so hidden hills behind hills are never
+// shaded. Rings 1 to 3 draw it with FAR_NEAR off (far_mesh.rs `outer_ring_is_clear`).
+@fragment
+fn fs_far_open(in: VsOut) -> Opaque {
+    return shade_ground(in, far_surface(in, (frame.cam_pos.xyz + in.rel).xz));
 }
 
 // What the baked far ring textures say about a point of the far terrain.
@@ -1338,6 +1378,10 @@ struct FarSurf {
     n: vec3<f32>,
     // Forest canopy density 0..1.
     canopy: f32,
+    // Openness of the land: 0 ravine, 0.5 plane, 1 ridge.
+    open: f32,
+    // Baked erosion gullies: slope across the hillside, depth 0..1 (ring 0 only).
+    gully: vec2<f32>,
     mat_ids: u32,
     mat_w: vec4<f32>,
 }
@@ -1353,7 +1397,7 @@ fn far_layer(ring: u32) -> u32 {
     return frame.lights_info.y * 4u + ring;
 }
 
-// Normal x/z, canopy and material share of ring `ring` at texture coordinate `uv`.
+// Normal x/z, canopy and openness of ring `ring` at texture coordinate `uv`.
 fn far_ring_sample(ring: u32, uv: vec2<f32>) -> vec4<f32> {
     let h = 0.5 / FAR_TEXELS;
     return textureSampleLevel(far_normal_tex, atmos_sampler, clamp(uv, vec2<f32>(h), vec2<f32>(1.0 - h)), far_layer(ring), 0.0);
@@ -1404,6 +1448,8 @@ fn far_surface(in: VsOut, xz: vec2<f32>) -> FarSurf {
     var s: FarSurf;
     s.n = normalize(in.normal);
     s.canopy = 0.0;
+    s.open = 0.5;
+    s.gully = vec2<f32>(0.0);
     s.mat_ids = in.mat_ids;
     s.mat_w = in.mat_w;
     if (far_rings[far_layer(3u)].z <= 0.0) {
@@ -1428,6 +1474,7 @@ fn far_surface(in: VsOut, xz: vec2<f32>) -> FarSurf {
     let nxz = t.xy * 2.0 - 1.0;
     s.n = normalize(vec3<f32>(nxz.x, sqrt(max(1.0 - dot(nxz, nxz), 1.0e-3)), nxz.y));
     s.canopy = t.z;
+    s.open = t.w;
     // Material ids are not filterable, so gather the 2x2 texels around the point and accumulate their
     // bilinear weights per id (each texel holds a pair with the share of the second): material borders
     // follow the sub-texel position instead of stair-stepping with the 2 to 16 m texels. Four scalar
@@ -1440,6 +1487,13 @@ fn far_surface(in: VsOut, xz: vec2<f32>) -> FarSurf {
     let m10 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(1, 0), vec2<i32>(0), hi), far_layer(ring), 0);
     let m01 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(0, 1), vec2<i32>(0), hi), far_layer(ring), 0);
     let m11 = textureLoad(far_material_tex, clamp(i0 + vec2<i32>(1, 1), vec2<i32>(0), hi), far_layer(ring), 0);
+    if (FAR_NEAR) {
+        // Slope in the upper 5 bits, depth in the lower 3 (far_surface.rs `pack_gully`).
+        let g = vec4<u32>(m00.w, m10.w, m01.w, m11.w);
+        let gw = vec4<f32>((1.0 - fr.x) * (1.0 - fr.y), fr.x * (1.0 - fr.y), (1.0 - fr.x) * fr.y, fr.x * fr.y);
+        s.gully = vec2<f32>((dot(vec4<f32>(g >> vec4<u32>(3u)), gw) / 15.0 - 1.0) * GULLY_RANGE,
+            dot(vec4<f32>(g & vec4<u32>(7u)), gw) / 7.0);
+    }
     var ids = vec4<u32>(255u);
     var ws = vec4<f32>(0.0);
     far_acc(&ids, &ws, m00, (1.0 - fr.x) * (1.0 - fr.y));
@@ -1479,24 +1533,174 @@ fn far_retile(layer: u32, scale_m: f32, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f
     return p;
 }
 
-// Forest canopy on the far terrain, where the tree impostors fade out: darker, rougher, with a
-// soft lumpy bump of the crowns. `canopy` is the baked density, `fade` the distance fade-in.
-fn far_canopy(canopy: f32, fade: f32, wp: vec3<f32>, albedo: ptr<function, vec3<f32>>,
-    rough: ptr<function, f32>, n: ptr<function, vec3<f32>>) {
-    let k = canopy * fade;
-    let q = wp.xz;
-    let crowns = vnoise2(q / 14.0) * 0.6 + vnoise2(q / 5.5) * 0.4;
-    let bump = vec2<f32>(vnoise2((q + vec2<f32>(3.1, 0.0)) / 14.0) - vnoise2((q - vec2<f32>(3.1, 0.0)) / 14.0),
-        vnoise2((q + vec2<f32>(0.0, 3.1)) / 14.0) - vnoise2((q - vec2<f32>(0.0, 3.1)) / 14.0));
-    *albedo = *albedo * mix(1.0, 0.62 + 0.7 * crowns, 0.8 * k);
-    *rough = mix(*rough, 0.92, 0.7 * k);
-    let tilt = vec3<f32>(bump.x, 0.0, bump.y) * (0.5 * k);
-    *n = normalize(*n + tilt);
+// Hash of the four corners (x first) of lattice cell `i`.
+fn corner_hash(i: vec2<i32>, salt: u32) -> vec4<u32> {
+    let x = bitcast<vec4<u32>>(vec4<i32>(i.x) + vec4<i32>(0, 1, 0, 1)) * 0x8da6b343u;
+    let z = bitcast<vec4<u32>>(vec4<i32>(i.y) + vec4<i32>(0, 0, 1, 1)) * 0xd8163841u;
+    var h = x ^ z ^ vec4<u32>(salt);
+    h = (h ^ (h >> vec4<u32>(16u))) * 0x7feb352du;
+    return h ^ (h >> vec4<u32>(15u));
 }
 
-// Shared terrain shading body of `fs_chunk` and `fs_far`: `n_in` is the smooth surface normal,
-// `mat_ids` / `mat_w` the (up to four) materials and their weights, `canopy` the baked forest
-// density (far terrain only).
+// Erosion gullies `wave_m` apart that run down the slope, `side` being the horizontal unit vector
+// across it: stripes with a random phase at every lattice corner, blended between the corners, so
+// they fork and join. x = slope of the relief along `side` (its ribs are sharp, its floors
+// round), y = its height (-1 floor .. 1 rib).
+fn gully_octave(xz: vec2<f32>, side: vec2<f32>, wave_m: f32, salt: u32) -> vec2<f32> {
+    let p = xz / (wave_m * GULLY_CYCLES);
+    let i = floor(p);
+    let f = p - i;
+    let u = f * f * (3.0 - 2.0 * f);
+    let along = (vec4<f32>(f.x) - vec4<f32>(0.0, 1.0, 0.0, 1.0)) * side.x
+        + (vec4<f32>(f.y) - vec4<f32>(0.0, 0.0, 1.0, 1.0)) * side.y;
+    let start = vec4<f32>(corner_hash(vec2<i32>(i), salt) & vec4<u32>(0xffffu)) * (1.0 / 65536.0);
+    let phase = 6.2831853 * (start + GULLY_CYCLES * along);
+    let w = vec4<f32>((1.0 - u.x) * (1.0 - u.y), u.x * (1.0 - u.y), (1.0 - u.x) * u.y, u.x * u.y);
+    let raw = vec2<f32>(dot(w, cos(phase)), dot(w, sin(phase)));
+    let cs = raw / sqrt(dot(raw, raw) + 0.06);
+    return vec2<f32>(-cs.y / (0.35 + 2.0 * sqrt(max(0.5 - 0.5 * cs.x, 0.0))), cs.x);
+}
+
+// What `far_relief` adds to the smooth far surface.
+struct FarRelief {
+    // Added to the unit normal (which is normalised again).
+    tilt: vec3<f32>,
+    // How deep in a gully the point lies (0..1).
+    floor_k: f32,
+    // Tone of the rock bed (-1..1).
+    bed: f32,
+    // Share of the bare, steep ground on which the beds show (0..1).
+    face: f32,
+}
+
+// Analytic relief of the hills beyond the voxels, `k` its share: three octaves of erosion gullies down
+// the slope of the mesh normal `ng` and, on steep ground, the ledges of gently tilted rock beds.
+// Turf and forest (`grass`, `canopy`) soften it. Every part fades out before it gets thinner than
+// two pixels (`dx`, `dy`: the world position's step from pixel to pixel). `mn` is `macro_noise`.
+// Ring 0 has its gullies baked (`gully`).
+fn far_relief(wp: vec3<f32>, ng: vec3<f32>, rock: f32, grass: f32, canopy: f32, gully: vec2<f32>,
+    mn: vec2<f32>, dx: vec3<f32>, dy: vec3<f32>, k: f32) -> FarRelief {
+    var r = FarRelief(vec3<f32>(0.0), 0.0, 0.0, 0.0);
+    let run = length(ng.xz);
+    let grade = run / max(ng.y, 0.05);
+    let cut = smoothstep(0.10, 0.55, grade) * k;
+    // (The baked gullies carry their own share of the slope.)
+    if (cut <= 0.0) {
+        return r;
+    }
+    let cover = max(0.45 * grass, 0.55 * canopy);
+    let down = ng.xz / run;
+    let side = vec2<f32>(-down.y, down.x);
+    if (FAR_NEAR) {
+        r.tilt = -vec3<f32>(side.x, 0.0, side.y) * (gully.x * k * (1.0 - cover));
+        r.floor_k = gully.y * k * (1.0 - cover);
+    } else {
+        let step_m = max(abs(dot(dx.xz, side)), abs(dot(dy.xz, side)));
+        let seen = 1.0 - smoothstep(vec3<f32>(0.22), vec3<f32>(0.5), vec3<f32>(step_m) / GULLY_M);
+        let a = gully_octave(wp.xz, side, GULLY_M.x, 0x51u) * seen.x;
+        var b = vec2<f32>(0.0);
+        // The side gullies run into the large ones: their direction leans down the large relief too.
+        let side2 = normalize(side - down * (0.7 * a.x));
+        if (seen.y > 0.0) {
+            b = gully_octave(wp.xz, side2, GULLY_M.y, 0xa7u) * seen.y;
+        }
+        var c = vec2<f32>(0.0);
+        let side3 = normalize(side2 - down * (0.6 * b.x));
+        if (seen.z * rock > 0.02) {
+            c = gully_octave(wp.xz, side3, GULLY_M.z, 0x1fu) * (seen.z * rock);
+        }
+        let g = side * (0.85 * a.x) + side2 * (0.65 * b.x) + side3 * (0.45 * c.x);
+        let strength = cut * (1.0 - cover);
+        r.tilt = -vec3<f32>(g.x, 0.0, g.y) * strength;
+        r.floor_k = clamp(-0.55 * a.y - 0.35 * b.y - 0.25 * c.y, 0.0, 1.0) * strength;
+    }
+
+    // Beds of random hardness: the hard ones stand out, with a lit ledge above and a shaded foot.
+    // They crop out in places and lie under debris in others.
+    r.face = smoothstep(0.42, 0.85, grade) * mix(0.35, 1.0, rock) * (1.0 - cover) * k
+        * mix(0.30, 1.0, smoothstep(0.30, 0.65, mn.x));
+    let bed_step = max(abs(dx.y), abs(dy.y)) / STRATA_M;
+    let bed_seen = 1.0 - smoothstep(0.25, 0.6, bed_step);
+    if (r.face * bed_seen > 0.0) {
+        let y = (wp.y + dot(wp.xz, vec2<f32>(0.055, -0.035)) + 26.0 * mn.y + 9.0 * mn.x) / STRATA_M;
+        let i = i32(floor(y));
+        let f = y - floor(y);
+        let lo = hash3(vec3<i32>(i, 13, 5));
+        let hi = hash3(vec3<i32>(i + 1, 13, 5));
+        let e = clamp((f - 0.3) * 2.5, 0.0, 1.0);
+        r.bed = (mix(lo, hi, e * e * (3.0 - 2.0 * e)) * 2.0 - 1.0) * bed_seen;
+        r.tilt.y -= (hi - lo) * 4.0 * e * (1.0 - e) * 1.3 * r.face * bed_seen;
+    }
+    return r;
+}
+
+// Geological tones of the hills beyond the voxels, `k` their share: warm and cool rock beds, dark
+// fissures, moss and lichen on ledges; moist dark hollows and pale dry scree under the steep
+// faces; a frosty bloom on the open heights below the snow line. `ny` is the up part of the
+// surface normal, `plants` the share of turf and leaves, `open` the baked openness.
+fn far_geology(col: vec3<f32>, r: FarRelief, y: f32, ny: f32, rock: f32, plants: f32, open: f32,
+    mn: vec2<f32>, k: f32) -> vec3<f32> {
+    var c = col;
+    let warm = clamp(0.6 * r.bed + 1.6 * (mn.y - 0.5), -1.0, 1.0);
+    let bed_tint = mix(vec3<f32>(0.80, 0.86, 0.93), vec3<f32>(1.20, 1.05, 0.86), warm * 0.5 + 0.5);
+    c *= mix(vec3<f32>(1.0), bed_tint * (1.0 + 0.17 * r.bed), max(r.face, 0.6 * rock * k));
+    let bare = 1.0 - plants;
+    c *= 1.0 - (0.22 + 0.28 * bare) * r.floor_k;
+    // Moss and lichen where rock is flat enough to hold water.
+    let moss = rock * smoothstep(0.52, 0.72, mn.x + 0.25 * (0.5 - open)) * smoothstep(0.60, 0.85, ny) * k;
+    c = mix(c, luma(c) * vec3<f32>(0.80, 0.98, 0.50), 0.55 * moss);
+    // Moist hollows: deeper greens and browns.
+    let moist = smoothstep(0.50, 0.18, open) * k;
+    c *= mix(vec3<f32>(1.0), vec3<f32>(0.66, 0.78, 0.62), 0.8 * moist);
+    // Scree gathers below the faces, on slopes of 25 to 40 degrees that flatten out.
+    let apron = smoothstep(0.94, 0.88, ny) * smoothstep(0.72, 0.80, ny) * smoothstep(0.56, 0.40, open);
+    let scree = apron * smoothstep(0.35, 0.65, mn.x) * (0.25 + 0.75 * bare) * k;
+    c = mix(c, (luma(c) * 1.15 + 0.015) * vec3<f32>(1.14, 1.0, 0.82), 0.6 * scree);
+    // Dry, wind-swept crests are paler, and frost and lichen bleach the last 150 m under the snow.
+    let crest = smoothstep(0.55, 0.85, open) * k;
+    c *= mix(vec3<f32>(1.0), vec3<f32>(1.16, 1.10, 0.98), crest);
+    let alpine = smoothstep(env.season.x - 150.0, env.season.x - 10.0, y) * smoothstep(0.40, 0.70, open);
+    return mix(c, (luma(c) * 0.9 + 0.05) * vec3<f32>(0.98, 1.02, 1.03), 0.45 * alpine * k);
+}
+
+// Forest canopy on the far terrain, where the tree impostors fade out: a carpet of domed crowns with
+// dark gaps between them, every crown of a slightly different green and, as far as the forest is
+// leafy (`leaf`), in its own colour of the season. `k` is the density times the distance
+// fade-in, `stand` a slow noise (0..1) that colours whole stands where crowns get too small to see.
+fn far_canopy(k: f32, leaf: f32, stand: f32, wp: vec3<f32>, dx: vec3<f32>, dy: vec3<f32>,
+    albedo: ptr<function, vec3<f32>>, rough: ptr<function, f32>, n: ptr<function, vec3<f32>>,
+    ao: ptr<function, f32>) {
+    // Nearest of the four jittered crown centres around the point.
+    let p = wp.xz / CROWN_M;
+    let i = floor(p);
+    let f = p - i;
+    let h = corner_hash(vec2<i32>(i), 0x3du);
+    let jx = vec4<f32>(h & vec4<u32>(1023u)) * (0.8 / 1023.0) - 0.40;
+    let jz = vec4<f32>((h >> vec4<u32>(10u)) & vec4<u32>(1023u)) * (0.8 / 1023.0) - 0.40;
+    let ox = vec4<f32>(f.x) - vec4<f32>(0.0, 1.0, 0.0, 1.0) - jx;
+    let oz = vec4<f32>(f.y) - vec4<f32>(0.0, 0.0, 1.0, 1.0) - jz;
+    // Unequal trees: the distance counts more from a small crown.
+    let id4 = vec4<f32>(h >> vec4<u32>(20u)) * (1.0 / 4095.0);
+    let d2 = (ox * ox + oz * oz) * (0.75 + 1.1 * id4);
+    let m = min(min(d2.x, d2.y), min(d2.z, d2.w));
+    let own = select(vec4<f32>(0.0), vec4<f32>(1.0), d2 == vec4<f32>(m));
+    let out_xz = vec2<f32>(dot(own, ox), dot(own, oz));
+    let id = fract(dot(own, id4) * 17.0);
+
+    let pixel = sqrt(length(dx.xz) * length(dy.xz)) / CROWN_M;
+    let seen = 1.0 - smoothstep(0.25, 0.80, pixel);
+    let hue = mix(stand, id, seen);
+    // The four corners cover the plane within about 0.7 of a cell: domes, then gaps.
+    let gap = smoothstep(0.08, 0.42, m) * seen;
+    let tone = mix(vec3<f32>(0.56, 0.68, 0.68), vec3<f32>(1.02, 0.95, 0.72), hue);
+    var c = season_foliage(*albedo, SEASON_LEAF, hue);
+    c = mix(*albedo, c, min(leaf, 1.0));
+    *albedo = mix(*albedo, c * tone * mix(1.05, 0.42, gap), k);
+    *ao *= mix(1.0, 0.35, gap * k);
+    *rough = mix(*rough, 0.92, 0.7 * k);
+    *n = normalize(*n + vec3<f32>(out_xz.x, 0.0, out_xz.y) * ((1.2 + 2.4 * m) * k * seen));
+}
+
 // Wet banks: soil the hydro holds saturated (`sat`) darkens (water fills the pores and less light
 // leaves them: up to 45 % of the porosity) and turns glossy (roughness towards 0.25). The
 // capillary band at the waterline (`shore`) darkens and wets rock of little porosity too.
@@ -1811,7 +2015,11 @@ fn season_foliage(c: vec3<f32>, kind: u32, h: f32) -> vec3<f32> {
     return c * summer + fresh * spring + mix(c, turned, turn_k) * autumn + dormant * winter;
 }
 
-fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, canopy: f32) -> Opaque {
+// Terrain shading body of `fs_far`: `s` holds the baked normal, the (up to four) materials and
+// their weights, the forest density and the openness of the land.
+fn shade_ground(in: VsOut, s: FarSurf) -> Opaque {
+    let mat_ids = s.mat_ids;
+    let mat_w = s.mat_w;
     g_frag_xy = in.pos.xy;
     if (in.horizon > -1.0) {
         g_far_vis = smoothstep(in.horizon - 0.04, in.horizon + 0.04, frame.sun.y);
@@ -1819,7 +2027,7 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     let wp = frame.cam_pos.xyz + in.rel;
     let dist = length(in.rel);
     let d = in.rel / max(dist, 1.0e-4);
-    let n_geom = n_in;
+    let n_geom = s.n;
     var n = n_geom;
     // Projections and weathering follow the smooth mesh normal: the baked erosion detail of the far
     // normal would push gentle ground into the (three times dearer) triplanar blend.
@@ -1829,10 +2037,12 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     // The micro normals and streaks fade with distance (the mips do the same smoothly). The
     // pattern's albedo and height do not: they stay, and past 40 m the hill-scale octaves of
     // `far_retile` take over from the tile scale.
-    let df = 1.0 - smoothstep(60.0, 220.0, dist);
+    let df = select(0.0, 1.0 - smoothstep(60.0, 220.0, dist), FAR_NEAR);
     let far_mix = smoothstep(FAR_MACRO_M.x, FAR_MACRO_M.y, dist);
     // Share of the photoscan look for materials that have a scan set (1 on the voxel terrain).
-    let scan_w = select(1.0, 1.0 - smoothstep(FAR_SCAN_M.x, FAR_SCAN_M.y, dist), in.far_flag > 0.5);
+    let scan_w = select(0.0, 1.0 - smoothstep(FAR_SCAN_M.x, FAR_SCAN_M.y, dist), FAR_NEAR);
+    // The tile repeats in plain rows and columns on hills far off: only its mean is left there.
+    let tile_out = select(1.0, smoothstep(FAR_SCAN_M.x, FAR_SCAN_M.y, dist), FAR_NEAR);
     let dwx = dpdx(in.rel);
     let dwy = dpdy(in.rel);
     let tw = tier_projection(projection_weights(n_mesh), dist);
@@ -1860,20 +2070,25 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     var sws = vec4<f32>(0.0);
     var hs = vec4<f32>(0.0);
     var max_h = 0.0;
+    // Share of the deciduous foliage, colour of all foliage (rgb, times its share w).
+    var leaf_w = 0.0;
+    var crown = vec4<f32>(0.0);
     for (var i = 0u; i < 4u; i++) {
         if (w4[i] < MIN_SLOT_W) {
             continue;
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
+        leaf_w += w4[i] * m.deciduous;
+        crown += vec4<f32>(m.albedo, 1.0) * (w4[i] * m.foliage);
         let sw = select(0.0, scan_w, SCAN_ENABLED && m.scan_layer != NO_SCAN);
         sws[i] = sw;
         var h_val = 0.5;
-        if (sw > 0.0) {
+        if (FAR_NEAR && sw > 0.0) {
             let ah = tri_scan_ah(m, wp, dwx, dwy, tw);
             scan[i] = ah;
             h_val = ah.a;
         }
-        if (sw < 1.0) {
+        if (FAR_NEAR && sw < 1.0 && tile_out < 1.0) {
             let p = tri_pbr(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
             pat[i] = p;
             h_val = mix(p.x, h_val, sw);
@@ -1900,19 +2115,22 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     var hsum = 0.0;
     var grass_w = 0.0;
     var porosity = 0.0;
+    var rock = 0.0;
     for (var i = 0u; i < 4u; i++) {
         if (hw[i] < 0.02) {
             continue;
         }
         let m = materials[(mat_ids >> (8u * i)) & 255u];
         porosity += hw[i] * m.porosity;
+        // Solid rock is what holds hardly any pore water.
+        rock += hw[i] * (1.0 - smoothstep(0.16, 0.30, m.porosity));
         let sw = sws[i];
         let macro_cavity = mix(1.0, mix(0.7, 1.0, macro_p.z), far_mix);
-        if (sw > 0.0) {
+        if (FAR_NEAR && sw > 0.0) {
             // The voxel terrain's photoscan shading (`shade_chunk`), as far as it reaches.
             var scan_ao = 1.0;
             var scan_r = m.roughness;
-            if (df > 0.01) {
+            if (FAR_NEAR && df > 0.01) {
                 let nr = tri_scan_nr(m, wp, dwx, dwy, tw);
                 scan_ao = mix(1.0, nr.ao, df);
                 scan_r = mix(m.roughness, nr.rough, df);
@@ -1923,14 +2141,17 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
             rough += (hw[i] * sw) * clamp(scan_r, 0.05, 1.0);
         }
         if (sw < 1.0) {
-            let p = pat[i];
+            var p = vec4<f32>(0.5, 0.5, 0.85, 0.5);
+            if (FAR_NEAR) {
+                p = mix(pat[i], p, tile_out);
+            }
             let pw = hw[i] * (1.0 - sw);
             let cavity = mix(0.45, 1.0, p.z) * macro_cavity;
             let contrast = 0.9 + 2.5 * m.contrast;
             let shade = (1.0 + (p.y - 0.5) * contrast) * (1.0 + (macro_p.y - 0.5) * contrast * 0.9 * far_mix);
             albedo += pw * m.albedo * (shade * cavity);
             rough += pw * clamp(m.roughness + (p.w - 0.5) * 0.5 + (macro_p.w - 0.5) * 0.3 * far_mix, 0.05, 1.0);
-            if (df > 0.01) {
+            if (FAR_NEAR && df > 0.01) {
                 tilt += (pw * df * clamp(0.6 + 2.5 * m.contrast, 0.6, 1.4))
                     * tri_normal_delta(m.pattern_layer, 1.0 / m.scale_m, wp, dwx, dwy, tw);
             }
@@ -1942,6 +2163,7 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     albedo = albedo / max(hsum, 1.0e-4);
     rough = rough / max(hsum, 1.0e-4);
     tilt = tilt / max(hsum, 1.0e-4);
+    rock = rock / max(hsum, 1.0e-4);
     n = normalize(n + (tilt - n * dot(tilt, n)));
     // The waterline details end far inside the voxel terrain; the far one only darkens where wet.
     albedo = wet_ground(albedo, &rough, hydro_at(wp.xz).x, shore_none(), porosity / max(hsum, 1.0e-4));
@@ -1949,7 +2171,7 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     // Weathering: darker crevices, water-staining streaks down steep faces, and the distance
     // stable macro breakup.
     albedo *= mix(0.80, 1.0, smoothstep(0.35, 1.0, in.ao));
-    if (steep > 0.0 && df > 0.0) {
+    if (FAR_NEAR && steep > 0.0 && df > 0.0) {
         // The stain coordinate is warped and the stain gated sparsely (about 30 % of the face, in
         // irregular patches), so no regular comb of streaks runs down a wall.
         let su = vec2<f32>((wp.x + wp.z) * 0.35 + 1.7 * vnoise2(wp.xz / 5.0), wp.y * 0.045);
@@ -1960,7 +2182,19 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
         albedo *= 1.0 - 0.30 * steep * df * stain_gate * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
         rough = clamp(rough - 0.06 * steep * df * stain_gate * streak.y, 0.05, 1.0);
     }
-    albedo *= macro_variation(wp);
+    let mn = macro_noise(wp);
+    albedo *= macro_tint(mn);
+    // Gullies, rock beds and geological tones of the hills beyond the voxels.
+    let relief_k = smoothstep(FAR_RELIEF_M.x, FAR_RELIEF_M.y, dist);
+    var ao = in.ao;
+    var n_snow = n_geom;
+    if (relief_k > 0.0) {
+        let r = far_relief(wp, n_mesh, rock, grass_w, s.canopy, s.gully, mn, dwx, dwy, relief_k);
+        n = normalize(n + r.tilt);
+        n_snow = normalize(n_geom + r.tilt);
+        albedo = far_geology(albedo, r, wp.y, n_geom.y, rock, max(grass_w, leaf_w), s.open, mn, relief_k);
+        ao *= mix(1.0, mix(0.50, 1.0, smoothstep(0.05, 0.5, s.open)) * (1.0 - 0.38 * r.floor_k), relief_k);
+    }
     // Grass carpet: past the instanced tufts (cross-fading over 30 to 60 m) the turf itself gets a
     // blade/root colour blend, directional streaks, density darkening and a grazing sheen.
     let carpet = grass_w * smoothstep(30.0, 60.0, dist) * (1.0 - steep);
@@ -1976,16 +2210,20 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
         rough = mix(rough, max(rough, 0.82), 0.6 * carpet);
     }
     // Far terrain: the forest canopy where the impostors have faded.
-    let canopy_fade = smoothstep(CANOPY_FADE_M.x, CANOPY_FADE_M.y, dist);
-    if (canopy > 0.02 && canopy_fade > 0.0) {
-        far_canopy(canopy, canopy_fade, wp, &albedo, &rough, &n);
+    let off = abs(wp.xz - far_rings[far_layer(0u)].xy - vec2<f32>(CANOPY_FADE_M.x));
+    let canopy_fade = smoothstep(CANOPY_FADE_M.x, CANOPY_FADE_M.y, max(off.x, off.y));
+    if (!FAR_NEAR && s.canopy > 0.02 && canopy_fade > 0.0) {
+        // The baked materials mix the leaves with the soil between them: the carpet shows leaves.
+        let leaves = crown.rgb / max(crown.w, 1.0e-4) * macro_tint(mn);
+        albedo = mix(albedo, leaves, smoothstep(0.0, 0.2, crown.w) * s.canopy * canopy_fade);
+        far_canopy(s.canopy * canopy_fade, leaf_w / max(crown.w, 0.05), mn.x, wp, dwx, dwy, &albedo, &rough, &n, &ao);
     }
     // The turf follows the season like the grass tufts on it.
     if (grass_w > 0.0) {
         albedo = mix(albedo, season_foliage(albedo, SEASON_GRASS, 0.5), grass_w);
     }
     // The far terrain has no caves: it is all under the open sky.
-    let wx = weather_ground(albedo, rough, n, n_geom, wp, grass_w, 1.0);
+    let wx = weather_ground(albedo, rough, n, n_snow, wp, grass_w, 1.0);
     albedo = wx.albedo;
     rough = wx.rough;
     n = wx.n;
@@ -1999,10 +2237,10 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     }
 
     // The smooth geometric normal feeds the GTAO: the grain and crag micro-normals would only add noise.
-    var lit = shade_surface(in.rel, n, n_geom, albedo, rough, in.ao);
+    var lit = shade_surface(in.rel, n, n_geom, albedo, rough, ao);
     // Ashikhmin/Charlie-style grazing sheen of the grass carpet, lit by the sky.
-    lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao);
-    lit.ambient = lit.ambient * snow_shade_tint(wx.snow) + weather_film(wx.film, n_geom, in.rel) * in.ao;
+    lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * ao);
+    lit.ambient = lit.ambient * snow_shade_tint(wx.snow) + weather_film(wx.film, n_geom, in.rel) * ao;
     lit.direct *= 1.0 + snow_glint(wx.snow, n_geom, in.rel);
     return make_opaque(lit, n_geom, vel);
 }
