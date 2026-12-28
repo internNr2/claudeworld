@@ -136,7 +136,7 @@ fn scan_costs_on_generated_terrain() {
         let scan = |scratch: &mut Scratch, c: ChunkPos| {
             let mut rng = Pcg32::from_seed(1);
             let r = scan_chunk(world, &props, c, scratch, &mut rng, 0.5, None, None);
-            (r.skipped, r.busy)
+            (r.scanned_columns == 0, r.busy)
         };
         let out: Vec<(bool, bool)> = if parallel {
             with.par_iter()

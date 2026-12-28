@@ -6,7 +6,7 @@ use cw_core::coords::ChunkPos;
 use cw_core::rng::{Pcg32, derive_seed};
 use cw_core::time::SimTick;
 use cw_data::MaterialRegistry;
-use cw_voxel::VoxelWorld;
+use cw_voxel::{ChunkEdit, VoxelWorld};
 
 /// Index of a registered subsystem (registration order, at most 64).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,6 +72,16 @@ pub trait Subsystem: Send {
     fn wake_policy(&self) -> WakePolicy {
         WakePolicy::ALL
     }
+
+    /// Told about every entry of the world's edit log (edits of the application, of the other
+    /// subsystems and its own) as the scheduler drains it, before the wakes it causes take
+    /// effect: for subsystems that keep a finer record of what changed than the awake chunks.
+    /// Default: ignored.
+    fn note_edit(&mut self, _chunk: ChunkPos, _edit: &ChunkEdit) {}
+
+    /// Told about every chunk that was inserted or removed as a whole (streaming), which is not
+    /// an edit and wakes nothing. Default: ignored.
+    fn note_replaced(&mut self, _chunk: ChunkPos) {}
 
     /// Checks conservation and consistency (mass per material, no lost particles, ...).
     /// Called by tests and the debug UI, never on the hot path.

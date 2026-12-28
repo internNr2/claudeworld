@@ -26,12 +26,16 @@ use cw_voxel::{ChunkSlot, Voxel, VoxelBounds, VoxelRead};
 const N: i32 = CHUNK_SIZE;
 /// Halo of the sampled window on each side of the chunk, in cells.
 pub(crate) const HALO: i32 = 3;
-/// Finest levels that blur the density (coarser levels keep the box average, which is smooth
-/// enough and does not erode thin ridges).
+/// Finest levels that blur the density. Coarser levels keep the box average: it is as smooth
+/// already, and blurring 40 cm cells on top flattens the crests (it doubles the height difference
+/// between levels 2 and 1).
 const BLUR_MAX_LOD: u8 = 1;
-/// Density level of the surface. Slightly below zero so the blur does not erode convex corners
-/// (a lone corner voxel blurs to -0.156) and a sharp box keeps its corner cell.
-const ISO: f32 = -0.17;
+/// Density level of the surface per level of detail. At level 0 below zero, so the blur does not
+/// erode convex corners (a lone corner voxel blurs to -0.156) and a sharp box keeps its corner
+/// cell; this lifts the ground by a quarter of a voxel. The same value in the larger cells of the
+/// other levels would lift it by more (and zero not at all), and the ground would jump when a
+/// chunk changes its level: these put all levels at the same mean height.
+const ISO: [f32; 4] = [-0.17, -0.08, -0.07, -0.04];
 /// Regularisation of the Dual Contouring solve towards the mass point (cell units).
 const QEF_LAMBDA: f32 = 0.05;
 /// Least density of a cell that holds a sheet of placed voxels: the blur and the box average
@@ -1136,7 +1140,7 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8, sky: &mut SkyProbe<'_>) ->
         return mesh;
     }
     let (n, g) = (w.n, w.g);
-    let iso = if w.blur { ISO } else { 0.0 };
+    let iso = ISO[usize::from(lod).min(ISO.len() - 1)];
     let mut den = if w.blur {
         blurred_density(&w.density, g)
     } else {
@@ -1519,6 +1523,95 @@ mod tests {
             }
         }
         w
+    }
+
+    /// Hills, sharp ridges, terraces and a cliff over 6 x 6 chunks: the shapes a level of detail
+    /// must keep. Height of the ground at a voxel column.
+    fn landscape_height(x: i32, z: i32) -> i32 {
+        let (fx, fz) = (x as f32, z as f32);
+        let hills = 14.0 * (fx * 0.045).sin() * (fz * 0.037).cos();
+        let ridge = 9.0 - ((fx + 0.6 * fz).rem_euclid(56.0) - 28.0).abs() * 0.6;
+        let knoll = 2.0 * (fx * 0.31).sin() * (fz * 0.27).sin();
+        let cliff = if fx - 0.4 * fz > 60.0 { 22.0 } else { 0.0 };
+        (40.0 + hills + ridge.max(0.0) + knoll + cliff) as i32
+    }
+
+    fn landscape() -> VoxelWorld {
+        let mut w = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(-32, 0, -32),
+            VoxelPos::new(160, 128, 160),
+        ));
+        for x in -32..160 {
+            for z in -32..160 {
+                fill(&mut w, [x, 0, z], [x + 1, landscape_height(x, z), z + 1]);
+            }
+        }
+        w
+    }
+
+    /// Height in voxels of the highest surface over a 2-voxel grid of columns, meshed at `lod`.
+    fn surface_heights(w: &VoxelWorld, table: &MaterialTable, lod: u8) -> Vec<f32> {
+        const SIDE: usize = 64;
+        let mut out = vec![f32::NEG_INFINITY; SIDE * SIDE];
+        for cz in 0..4 {
+            for cy in 0..4 {
+                for cx in 0..4 {
+                    let pos = ChunkPos::new(cx, cy, cz);
+                    let m = mesh_chunk_lod_no_skirts(w, table, pos, MesherKind::SurfaceNets, lod);
+                    let o = pos.origin().0.as_vec3();
+                    let at = |i: u32| Vec3::from(m.vertices[i as usize].pos) / VOXEL_SIZE_M + o;
+                    for t in m.indices.chunks(3) {
+                        let (a, b, c) = (at(t[0]), at(t[1]), at(t[2]));
+                        let area = (b - a).cross(c - a).y;
+                        if area <= 1.0e-4 {
+                            continue;
+                        }
+                        let (lo, hi) = (a.min(b).min(c), a.max(b).max(c));
+                        for gz in (lo.z / 2.0).ceil().max(0.0) as usize..=(hi.z / 2.0) as usize {
+                            for gx in (lo.x / 2.0).ceil().max(0.0) as usize..=(hi.x / 2.0) as usize
+                            {
+                                if gx >= SIDE || gz >= SIDE {
+                                    continue;
+                                }
+                                let p = Vec3::new(gx as f32 * 2.0, 0.0, gz as f32 * 2.0);
+                                let w = |u: Vec3, v: Vec3| (v - u).cross(p - u).y / area;
+                                let (wa, wb, wc) = (w(b, c), w(c, a), w(a, b));
+                                if wa >= -1.0e-4 && wb >= -1.0e-4 && wc >= -1.0e-4 {
+                                    let y = wa * a.y + wb * b.y + wc * c.y;
+                                    let h = &mut out[gz * SIDE + gx];
+                                    *h = h.max(y);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_ground_keeps_its_height_when_a_chunk_changes_its_level() {
+        let (w, table) = (landscape(), table());
+        let h: Vec<Vec<f32>> = (0..4).map(|l| surface_heights(&w, &table, l)).collect();
+        // Mean and RMS of the height a swap moves the ground by, in voxels.
+        let jump = |coarse: usize, fine: usize| {
+            let d: Vec<f32> = h[coarse]
+                .iter()
+                .zip(&h[fine])
+                .map(|(a, b)| a - b)
+                .filter(|d| d.is_finite())
+                .collect();
+            assert!(d.len() > 3900, "{} columns", d.len());
+            let n = d.len() as f32;
+            let mean = d.iter().sum::<f32>() / n;
+            (mean, (d.iter().map(|v| v * v).sum::<f32>() / n).sqrt())
+        };
+        for (coarse, fine, max_rms) in [(1, 0, 0.45), (2, 1, 0.45), (3, 2, 1.6)] {
+            let (mean, rms) = jump(coarse, fine);
+            assert!(mean.abs() < 0.05, "{coarse} to {fine}: mean {mean}");
+            assert!(rms < max_rms, "{coarse} to {fine}: rms {rms}");
+        }
     }
 
     #[test]

@@ -35,8 +35,9 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
 
 Both meshers share everything but the vertex placement: a blurred `[1, 2, 1]^3` density, one vertex
 per sign-change cell, one quad per sign-change edge, the chunk mesh depends only on a 36^3 voxel
-window so neighbouring chunks agree on their seams. The surface is the `-0.17` iso level of the
-density, so the blur does not erode convex corners.
+window so neighbouring chunks agree on their seams. The surface is an iso level of
+the density just below zero (`-0.17` at level 0, so the blur does not erode convex corners), chosen
+per level of detail so that all levels put the ground at the same mean height (see below).
 
 **Level of detail (Stage 2A):** `mesh_chunk_lod(.., lod)` meshes the same dual grid with cells of
 `2^lod` voxels (10/20/40/80 cm, box-averaged density, blurred only for lod 0 and 1; a coarse cell's
@@ -74,6 +75,29 @@ microseconds. While more than 16 chunks are queued or in flight, a chunk without
 wants level 0 or 1 is first meshed at level 2 (40 cm, no cover or scatter) and its full level is
 queued behind it. Region buffers are rebuilt in priority order in the rest of the budget (at least
 one per sync); the others wait for the next sync.
+
+**Edits of drawn chunks are paced (R14 Stage 2, `edit_pacing.rs`).** Flowing water and moving soil
+change hundreds of chunks in every tick, for good: meshing each of them every time kept all eight
+meshing threads busy forever and took the cores from the simulation. Beyond 20 m from the camera a
+chunk that already has a mesh waits for the next beat of its region: 125 / 250 / 500 / 1000 ms at
+level 0 / 1 / 2 / 3. The chunks of a region share their beats (no cracks between neighbours, one
+rebuild of the buffers). New and streamed chunks, level changes and unbudgeted syncs never wait.
+
+**Level changes cross-fade (R14 Stage 2, `lod_fade.rs`).** A chunk that changes its level, arrives at
+the edge of the loaded area or is unloaded fades over 0.35 s. `LodFades` keeps which chunks fade and
+the outgoing mesh: a share of the region's *old* GPU buffers, so nothing is meshed, merged or
+uploaded for it, and it is dropped when the fade ends. Fading chunks draw from their index ranges
+with `vs_fade` / `fs_fade`, which discards by interleaved gradient noise: a pixel shows the incoming
+mesh where the noise is below the progress and the outgoing one elsewhere, never both or none. The
+rest of the region draws with the usual pipelines, which stay free of `discard`; a region without
+fades is one draw as before. A new level in the first half of a fade only replaces the incoming mesh.
+Edits do not fade, water surfaces and shadows change at once, and unbudgeted syncs swap directly.
+
+**The ground keeps its height between levels.** One iso level for all blurred levels and zero for the
+others lifted the ground by 0.24 / 0.49 / 0.03 / 0.00 voxels at level 0 / 1 / 2 / 3, so it dropped by
+5 cm from level 1 to 2. With `ISO = [-0.17, -0.08, -0.07, -0.04]` the means agree within 0.02 voxels,
+and the RMS height change from level 2 to 1 falls from 0.64 to 0.38 voxels (test landscape of hills,
+ridges and a cliff). Blurring level 2 as well was tried and is worse (1.2 voxels): it flattens crests.
 
 **Instanced trees (Stage 2B):** `SmoothRenderer::set_trees(&[SmoothTreeInstance])` draws trees from
 0 to 900 m. Two archetypes (broadleaf, conifer) times three levels (under 90 m, 90 to 300 m, 300
@@ -164,11 +188,14 @@ the head hangs, the idle motion stops and the visor goes dark but for a flicker.
   192 x 192 column chamfer distance to the unloaded columns around the streaming centre and the
   far height grid of the drawn clipmap in one storage buffer (binding 24). Regions within 23 m of
   the unloaded edge get offset flag `w = -1`: their vertices morph toward the far height over the
-  outer 20 m (`seam_morph`: weight `1 - smoothstep(0, 20, d)`, damped where the far surface is
+  outer 20 m, and their normals toward its normal (`seam_morph`: weight `1 - smoothstep(0, 20, d)`, damped where the far surface is
   more than 9 to 16 m away so cliffs and overhangs never fold), zero inside. The far surface dips
   0.45 m under the loaded columns and its dither keep fades over 3 to 12 m. `shade_ground` uses the
   photoscan sets on the far terrain out to 200 m (fading by 340 m) and adds its hill-scale terms
-  only past 200 m, so both sides of the seam share the voxel look.
+  only past 200 m, so both sides of the seam share the voxel look. In live play the drawn distance
+  field follows the loaded columns over about half a second (`SeamField::towards`): the far terrain
+  dissolves and the arriving ground takes its own shape gradually. It shrinks at once when columns
+  unload, or there would be a gap.
 - The shadow cascades are cached (`cascade_cache`): re-rendered when the sun, their slice, trees or
   terrain inside change, at most one of 1 and 2 per frame (a sun that glides with the day redraws
   them only every `SUN_DRIFT`, 1.2e-3 rad; a jump beyond `SUN_JUMP` at once). Cascade 0's map

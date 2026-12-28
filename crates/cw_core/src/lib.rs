@@ -6,6 +6,7 @@
 pub mod consts;
 pub mod coords;
 pub mod ids;
+pub mod priority;
 pub mod rng;
 pub mod time;
 

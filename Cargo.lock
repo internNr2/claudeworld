@@ -711,6 +711,7 @@ dependencies = [
  "libc",
  "objc2-foundation 0.3.2",
  "pollster",
+ "rayon",
  "ron",
  "serde",
  "tracing",
@@ -734,6 +735,7 @@ name = "cw_core"
 version = "0.1.0"
 dependencies = [
  "glam 0.34.1",
+ "libc",
  "proptest",
  "serde",
  "thiserror 2.0.21",
@@ -989,6 +991,7 @@ dependencies = [
  "cw_sim",
  "cw_voxel",
  "rayon",
+ "rustc-hash 2.1.3",
 ]
 
 [[package]]

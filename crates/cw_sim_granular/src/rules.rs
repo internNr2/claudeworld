@@ -63,12 +63,15 @@ pub fn unstable_dirs(class_at: &impl Fn(IVec3) -> Class, p: IVec3, g: &GranularP
         let diag = usize::from(i >= 4);
         for k in 1..=REACH_CELLS as i32 {
             let q = p + IVec3::new(dx * k, 0, dz * k);
-            if class_at(q) != Class::Gas {
-                break;
-            }
+            // Deepest cell first: on most ground it already is not gas, whatever is above it.
             let allowed = g.rule.allowed[diag][k as usize];
-            if (1..=allowed).all(|j| class_at(q - UP * j) == Class::Gas) {
-                mask |= 1 << i;
+            if (0..=allowed)
+                .rev()
+                .all(|j| class_at(q - UP * j) == Class::Gas)
+            {
+                // A blocked column in between also blocks every longer run.
+                let free = |j: i32| class_at(p + IVec3::new(dx * j, 0, dz * j)) == Class::Gas;
+                mask |= u8::from((2..k).all(free)) << i;
                 break;
             }
         }
@@ -445,6 +448,53 @@ mod tests {
             density_kg_m3: density,
             rule: SlopeRule::new(friction),
         }
+    }
+
+    #[test]
+    fn unstable_directions_are_those_of_the_rule_taken_literally() {
+        // Run by run: stop at the first blocked column, unstable if the column is low enough.
+        let literal = |class_at: &dyn Fn(IVec3) -> Class, p: IVec3, g: &GranularProps| {
+            let mut mask = 0u8;
+            for (i, &(dx, dz)) in DIRS.iter().enumerate() {
+                for k in 1..=REACH_CELLS as i32 {
+                    let q = p + IVec3::new(dx * k, 0, dz * k);
+                    if class_at(q) != Class::Gas {
+                        break;
+                    }
+                    let allowed = g.rule.allowed[usize::from(i >= 4)][k as usize];
+                    if (1..=allowed).all(|j| class_at(q - UP * j) == Class::Gas) {
+                        mask |= 1 << i;
+                        break;
+                    }
+                }
+            }
+            mask
+        };
+        let mut rng = cw_core::rng::Pcg32::new(5, 7);
+        let mut unstable = 0;
+        for round in 0..3000 {
+            let g = props(20.0 + (round % 40) as f32, 0.0, 1600.0);
+            // Columns of random height around p, some with a hanging block on their way.
+            let steps = 1 + round % 9;
+            let columns: Vec<(i32, i32)> = (0..21 * 21)
+                .map(|_| {
+                    let h = -((rng.next_u32() % (2 * steps + 1)) as i32);
+                    (h, (rng.next_u32() % 12) as i32 - 9)
+                })
+                .collect();
+            let class_at = |q: IVec3| {
+                let (h, block) = columns[((q.z + 10) * 21 + q.x + 10) as usize];
+                if q.y < h || q.y == block && round % 3 == 0 {
+                    Class::Granular
+                } else {
+                    Class::Gas
+                }
+            };
+            let mask = unstable_dirs(&class_at, IVec3::ZERO, &g);
+            assert_eq!(mask, literal(&class_at, IVec3::ZERO, &g), "round {round}");
+            unstable += mask.count_ones();
+        }
+        assert!((4000..22_000).contains(&unstable), "{unstable} of 24000");
     }
 
     fn strength(

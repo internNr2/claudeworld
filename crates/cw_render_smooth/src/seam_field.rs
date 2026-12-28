@@ -26,6 +26,12 @@ pub const FAR_GRID_WORDS: usize = 4 + FAR_GRID_N * FAR_GRID_N;
 pub const FIELD_COLS: usize = 192;
 /// Distances beyond this many metres from the edge are stored as this value.
 pub const FIELD_CLAMP_M: f32 = 32.0;
+/// Slowest rate at which the drawn field follows newly loaded columns, m/s: the ring a chunk adds
+/// (3.2 m) takes about as long as its cross-fade ([`crate::lod_fade::FADE_S`]).
+const FOLLOW_M_S: f32 = 10.0;
+/// Time constant of following from further away, s (faster than any walk: the drawn edge
+/// never falls far behind the loaded one).
+const FOLLOW_S: f32 = 0.5;
 /// Chunk edge in metres.
 const COLUMN_M: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
 
@@ -112,6 +118,39 @@ impl SeamField {
             }
         }
         best
+    }
+
+    /// This field `dt_s` later on its way to `target` (which may lie around another centre), and
+    /// whether it has got there. Where columns were loaded the distance grows gradually, so the
+    /// far terrain dissolves and the voxel ground takes its own shape over a moment; where they
+    /// were unloaded it shrinks at once, or there would be neither.
+    pub fn towards(&self, target: &SeamField, dt_s: f32) -> (Self, bool) {
+        let n = FIELD_COLS as i32;
+        let mut arrived = true;
+        let dist_m = target
+            .dist_m
+            .iter()
+            .enumerate()
+            .map(|(k, &to)| {
+                let (i, j) = (k as i32 % n, k as i32 / n);
+                let from = self
+                    .at(target.origin.0 + i, target.origin.1 + j)
+                    .unwrap_or(to);
+                let left = to - from;
+                let step = dt_s * FOLLOW_M_S.max(left / FOLLOW_S);
+                if left <= step {
+                    to
+                } else {
+                    arrived = false;
+                    from + step
+                }
+            })
+            .collect();
+        let field = Self {
+            origin: target.origin,
+            dist_m,
+        };
+        (field, arrived)
     }
 
     /// The GPU words: header then distances.
@@ -204,6 +243,33 @@ mod tests {
         let row: Vec<f32> = (520..=545).filter_map(|x| f.at(x, 500)).collect();
         assert!(row.windows(2).all(|w| w[1] <= w[0]), "{row:?}");
         assert!(f.at(500 + 96, 500).is_none() && f.at(500 - 96, 500).is_some());
+    }
+
+    #[test]
+    fn the_drawn_field_grows_gradually_and_shrinks_at_once() {
+        let (small, large) = (
+            SeamField::build((500, 500), disc(40)),
+            // One ring more, seen from another centre.
+            SeamField::build((507, 498), disc(41)),
+        );
+        let (mut f, mut time_s) = (small.clone(), 0.0);
+        loop {
+            let (next, arrived) = f.towards(&large, 1.0 / 60.0);
+            for (x, z) in [(541, 500), (535, 500), (470, 510)] {
+                let (a, b) = (f.at(x, z).unwrap_or(0.0), next.at(x, z).unwrap_or(0.0));
+                assert!((0.0..0.3).contains(&(b - a)), "{a} to {b}");
+            }
+            (f, time_s) = (next, time_s + 1.0 / 60.0);
+            if arrived {
+                break;
+            }
+        }
+        assert_eq!(f, large);
+        assert!((0.25..0.7).contains(&time_s), "{time_s} s");
+        // Unloaded columns: the far terrain must be there in the same frame.
+        let (back, arrived) = large.towards(&small, 0.0);
+        assert_eq!(back.at(541, 500), small.at(541, 500));
+        assert!(arrived);
     }
 
     #[test]

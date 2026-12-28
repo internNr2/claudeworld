@@ -5,7 +5,8 @@
 
 /// Relative saturation of the soil store, `0.0` (dry) to `1.0` (all pores full), per voxel
 /// column. Implementations must be deterministic: the value for a column may only change
-/// between simulation ticks, never during one.
+/// between simulation ticks, never during one. The field is constant over the cells of
+/// [`crate::units::CELL_VOXELS`] voxels: readers may sample one column per cell.
 pub trait SoilMoisture: Send + Sync {
     /// Saturation of the soil under the voxel column `(voxel_x, voxel_z)` (absolute voxel
     /// coordinates), `None` where the field has no data (outside the hydro window, over

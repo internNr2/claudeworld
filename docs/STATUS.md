@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–13 complete, Round 14 (60 fps and simulation sprint) on `feat/r14-60fps-perf-sprint` · **1,456 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–13 complete, Round 14 (60 fps and simulation sprint): Stage 1 merged, Stage 2 on `feat/r14-s2-smooth-lod-transitions` · **1,479 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -98,12 +98,33 @@ GPU frame, p50 in ms (M1 Pro on AC power, 3200x1800 output, `--bench-gpu-headles
 - **60 fps is not reached at `high`.** Bound: at render scale 0.25 the woodland's main pass still takes 4 to 5 ms, the vertex work of about 3.3 M triangles, which no change to the pixel shading can lower.
 - Simulation: `granular` p50 **23.5 -> 22.6 ms** (3 live pairs, median difference -0.4 ms: no real gain). In the one pair with a visible window the whole tick was 58.4 -> 59.6 ms, about 0.75x speed. The other pairs ran behind a locked screen, where the hydro waits for the GPU (79.2 -> 65.2 ms), so their whole-tick numbers do not stand for play.
 
+**Stage 2: smooth LOD transitions and a simulation in real time**
+- **Chunks cross-fade between levels of detail** over 0.35 s with complementary dither patterns, so every pixel belongs to exactly one of the two meshes; chunks new at the horizon fade in the same way. Only fading chunks use the pipeline with the dither (`lod_fade.rs`).
+- **All levels keep the same ground height:** the surface level of the mesher is set per level. The step from level 2 to 1 moved the ground by 0.46 voxels on average, now by 0.00 (RMS 0.64 -> 0.38); from 1 to 0 by 0.25, now 0.00.
+- **The 144 m seam** eases in as chunks arrive instead of jumping, and the light on the outer ring blends to that of the far terrain.
+- **Distant edits are meshed at a slower beat** (`edit_pacing.rs`; at once within 20 m). Landslides and rivers far away kept all mesh threads busy without end.
+- **`granular` scans only the columns whose inputs changed** and wakes a neighbour only where an opened cell can reach it. The result is bit for bit that of a scan of everything (tested with 1, 5 and 8 threads, with and without weather).
+- **The simulation computes on its own threads,** scheduled ahead of background work (`sim_pool.rs`).
+- **Why the slope of seed 1 never rests:** the river undercuts its banks. In 500 ticks 53,545 grains slid and only 78 slid back; without hydro nothing moves, without erosion it dies out. So nothing was damped.
+
+Live survival world, seed 1, ticks 900 to 1200 (AC power, 3 interleaved pairs; the screen was locked, so all frames were drawn offscreen):
+
+| | Before | After | Median change |
+|---|---|---|---|
+| `granular` p50 (ms) | 26.2 / 21.3 / 22.8 | **3.0 / 3.4 / 4.5** | -18.3 |
+| Whole tick p50 (ms) | 59.0 / 56.9 / 56.4 | **38.1 / 45.9 / 40.7** | -15.7 |
+| Speed | 0.74 / 0.80 / 0.79 | **1.00 / 0.96 / 0.99** | +0.21 |
+
+- Bound for `granular`: some 14,000 to 18,000 columns a tick at 0.8 us are 11 to 15 ms of CPU time, about 2 ms on 8 cores; 3.4 ms (median) is reached.
+- GPU with a standing camera, so without fades (3 interleaved pairs, median change): woodland 17.0 -> 16.7 ms (-0.35), lake 22.7 -> 22.6 ms (0.0).
+
 ---
 
 ## Known Open Loops & Future Candidates
-- **The simulation still runs at about 0.75x in the seed 1 survival world.** `granular` was thought to scan chunks that only others keep awake; those are 5 %. The rest is real: a landslide edits some 35 chunks in every tick, each edit wakes about 8 neighbours, and the memo of the scan is keyed on 3 x 3 x 13 chunks, so it rarely holds. The floor is about 2 ms a tick (14 M voxels on 8 cores) against 23 ms. Next design: scan only the columns whose inputs changed. Also worth asking why that slope never comes to rest.
+- **The simulation has little headroom at 1.0x in the seed 1 survival world.** Tick p50 is 38 to 46 ms against a deadline of 50 ms and p95 about 60 ms, so a busy stretch still falls behind for a while (0.96x in one of three runs). `fluid3d` (16 to 18 ms) and `hydro` (10 to 18 ms) are now the largest parts.
+- **The river of seed 1 keeps eating its banks.** The landslides that never end there are erosion undercutting steep soil, not a fault of `granular`. If it should come to rest, that is a question of erosion rates and bank strength in the data.
 - **60 fps at `high` needs less geometry, not cheaper pixels:** culling hidden regions, or clusters with their own level of detail, for the 2.3 M terrain triangles in view.
-- **Harsh chunk LOD swaps, and cliffs that do not match between the voxel terrain and `far_mesh`:** a chunk changes its level (rings at 32 / 64 / 112 m) in one frame, and steep faces jump in outline where the far clipmap takes over. A later pass should dither or morph between the levels.
+- **Water surfaces and shadows still change their level of detail in one frame;** only the terrain cross-fades. Steep cliffs can still differ in outline between the voxel terrain and `far_mesh`, whose grid is too coarse for an overhang: the seam now eases between the two, it does not add the missing shape.
 - The waterline shading misses its 0.1 ms budget where a lake bed fills the view (+0.53 ms, see the `cw_render_smooth` README). Half of that is the larger terrain shader: a separate pass over the bed, or shading it in the water pass, would be the next design to try.
 - Waterline effects need the hydro grid: the Lab has none, so it shows no wet band, algae or caustics. Logs and plants in the water do not get them either.
 - Plants pushed aside by an actor use its current position for their previous one, so their motion vectors miss the actor's own movement.

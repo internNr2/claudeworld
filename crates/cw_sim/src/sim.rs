@@ -45,21 +45,18 @@ fn wake_edit(
     let mut touched: Vec<ChunkPos> = Vec::new();
     for entry in entries {
         let p = &entry.policy;
-        let region = if p.on_value_changes {
-            Some(edit.changed)
-        } else {
-            edit.material_changed
-        };
-        let Some(region) = region else {
-            continue;
-        };
         let own = usize::from(entry.id.0) + 1 == source;
         let reach = if own {
             p.own_reach_voxels
         } else {
             p.reach_voxels
         };
-        for o in region.neighbour_offsets(reach) {
+        let offsets = if p.on_value_changes {
+            edit.changed.neighbour_offsets(reach)
+        } else {
+            edit.material_neighbour_offsets(reach)
+        };
+        for o in offsets {
             let c = ChunkPos::new(chunk.0.x + o.x, chunk.0.y + o.y, chunk.0.z + o.z);
             *pending.entry(c).or_insert(0) |= 1 << entry.id.0;
             touched.push(c);
@@ -314,12 +311,20 @@ impl Sim {
     /// Moves the world's edit log into the pending wakes, attributed to `source` (0 = the
     /// application, then subsystems in registration order).
     fn drain_edit_log(&mut self, world: &mut VoxelWorld, source: usize) {
+        for chunk in world.take_replaced_chunks() {
+            for entry in &mut self.entries {
+                entry.subsystem.note_replaced(chunk);
+            }
+        }
         let log = world.take_edit_log();
         if log.is_empty() {
             return;
         }
         let mut stats = self.stats.wake_sources.get_mut(source);
         for (chunk, edit) in log {
+            for entry in &mut self.entries {
+                entry.subsystem.note_edit(chunk, &edit);
+            }
             let targets = wake_edit(&mut self.pending_wakes, &self.entries, source, chunk, &edit);
             if let Some(st) = stats.as_deref_mut() {
                 st.chunks += 1;

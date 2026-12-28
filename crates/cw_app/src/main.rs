@@ -50,6 +50,7 @@ mod sim_host;
 mod sim_hydro;
 mod sim_industry;
 mod sim_plants;
+mod sim_pool;
 mod sim_structural;
 mod smooth_trees;
 mod stats;
