@@ -35,6 +35,9 @@
 //!   resistances, tissue with clothing and the air (which wind lowers), so what a fire puts on
 //!   the surface and what drying takes from it reach the core in the share `R_air / R_total`.
 //!   A fire warms only a body below its set point: one turns away before it gets too hot.
+//!   The sun of a heatwave (see [`Exposure::new`]) warms the surface like a fire, but one cannot
+//!   turn away from it: a body at its set point sweats at once what of it the dry heat loss does
+//!   not carry off, up to the most it can sweat; the rest heats the core.
 //! - **Water.** The reserve drains through breath, sweat and insensible loss and the basal
 //!   urine, all at physical rates times the day length factor, which a test sets to 1. Only the
 //!   physical evaporation goes to the air as vapour (air and heat are physical, decision 1);
@@ -715,6 +718,9 @@ pub struct NeedsTotals {
     /// Heat fires gave the body, in J.
     #[serde(default)]
     pub fire_heat_j: f64,
+    /// Warmth of the sun of heatwaves that reached the core, in J.
+    #[serde(default)]
+    pub sun_heat_j: f64,
     /// Heat warm meals gave the body, in J.
     #[serde(default)]
     pub meal_heat_j: f64,
@@ -741,6 +747,8 @@ struct Skin {
     conductance_w_k: f64,
     /// Warmth of the fires that reaches the core, W.
     fire_w: f64,
+    /// Warmth of the sun that reaches the core, W.
+    sun_w: f64,
     /// What the drying of the clothes takes from the core, W.
     drying_w: f64,
 }
@@ -960,7 +968,15 @@ impl Needs {
         // ---- water the body loses to the air ---------------------------------------------
         let heat = &d.heat;
         let excess_k = self.core_k - f64::from(heat.set_point_k);
-        let sweat_kg_s = (excess_k * f64::from(heat.sweat_gain_kg_s_k))
+        let skin = self.weather_the_clothes(p, &input.exposure, dt);
+        let q_dry_w = skin.conductance_w_k * (self.core_k - air.temperature_k);
+        let sun_sweat_kg_s = if excess_k >= 0.0 {
+            let surplus_w = metabolic_w + skin.sun_w - q_dry_w;
+            surplus_w.clamp(0.0, skin.sun_w) / f64::from(heat.latent_heat_j_kg)
+        } else {
+            0.0
+        };
+        let sweat_kg_s = (excess_k * f64::from(heat.sweat_gain_kg_s_k) + sun_sweat_kg_s)
             .clamp(0.0, f64::from(heat.sweat_max_kg_s));
         let insensible_kg_s = f64::from(heat.insensible_water_kg_day) / DAY_S;
         let breath_kg_s = f64::from(d.air.exhaled_vapour_mol_per_mol_o2)
@@ -1001,8 +1017,6 @@ impl Needs {
         }
 
         // ---- heat ------------------------------------------------------------------------
-        let skin = self.weather_the_clothes(p, &input.exposure, dt);
-        let q_dry_w = skin.conductance_w_k * (self.core_k - air.temperature_k);
         let latent_w = f64::from(heat.latent_heat_j_kg) * evaporated_kg_s;
         // Sensible energy of what is exhaled: the CO2 and the vapour (only the physical
         // evaporation goes to the air) leave at the exhaled temperature, debited from the body.
@@ -1015,10 +1029,11 @@ impl Needs {
         let cell_gas_j = body_gas_j;
         self.core_k +=
             (metabolic_w * dt - q_dry_w * dt - latent_w * dt - body_gas_j) / p.heat_capacity_j_k;
-        self.core_k += (skin.fire_w - skin.drying_w) * dt / p.heat_capacity_j_k;
+        self.core_k += (skin.fire_w + skin.sun_w - skin.drying_w) * dt / p.heat_capacity_j_k;
         self.core_k = self.core_k.clamp(CORE_BOUNDS_K.0, CORE_BOUNDS_K.1);
         self.totals.latent_j += (latent_w + skin.drying_w) * dt;
         self.totals.fire_heat_j += skin.fire_w * dt;
+        self.totals.sun_heat_j += skin.sun_w * dt;
         self.carry_heat_mj += (q_dry_w * dt + cell_gas_j) * 1.0e3;
         let whole = self.carry_heat_mj.floor();
         self.carry_heat_mj -= whole;
@@ -1123,6 +1138,10 @@ impl Needs {
             * f64::from(x.vapour_deficit_kpa)
             * wet
             * (1.0 - on.immersion);
+        let sun_w = on.sun_w_m2
+            * f64::from(x.sun_area_m2)
+            * f64::from(x.sun_absorptivity)
+            * (1.0 - on.immersion);
         let short_k = f64::from(h.set_point_k) - self.core_k;
         let wants_warmth = (short_k / f64::from(x.fire_comfort_k)).clamp(0.0, 1.0);
 
@@ -1147,6 +1166,7 @@ impl Needs {
         Skin {
             conductance_w_k: area_m2 / (r_in + r_air),
             fire_w: to_core * (glow_w - glow_drying_w) * wants_warmth,
+            sun_w: to_core * sun_w,
             drying_w: to_core * air_drying_w,
         }
     }

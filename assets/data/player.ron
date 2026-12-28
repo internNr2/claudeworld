@@ -290,6 +290,12 @@
             burning_voxel_area_m2: 0.02,
             // A quarter of the solar constant is clearly felt on the skin.
             fire_felt_w_m2: 300.0,
+            // The sun of a heatwave (in ordinary weather it is left out). A standing person shows
+            // a high sun 0.2-0.3 of the 1.9 m2 (Fanger's projected area factor); 0.4 m2 adds some
+            // of the light of the sky and the ground. Clothes and skin absorb about 0.7 of it
+            // (ASHRAE Fundamentals). CHECK both.
+            sun_area_m2: 0.4,
+            sun_absorptivity: 0.7,
             // The vault of a cave shelters from far higher than a roof, a wall only from near by.
             roof_reach_m: 30.0,
             wall_reach_m: 6.0,

@@ -5,6 +5,7 @@
 //! panel.
 
 use anyhow::{Context, Result};
+use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::{DVec3, Quat, Vec3};
 use cw_core::ids::MaterialId;
 use cw_core::time::TICK_DT_S;
@@ -23,7 +24,7 @@ use cw_sim_animals::{
 };
 use cw_ui::{AnimalsPanelData, AnimalsSpeciesRow};
 use cw_voxel::VoxelWorld;
-use cw_worldgen::{LabTerrain, WorldPlan};
+use cw_worldgen::{LabTerrain, PlanChunkSource, StructureSite, WorldPlan};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -328,6 +329,83 @@ pub fn populate_world(
     }
     animals.publish_initial();
     tracing::info!(animals = added, "biome wildlife placed around spawn");
+    added
+}
+
+/// Ruins within this distance of the start of a new world are guarded, m.
+const RUIN_PATROL_RADIUS_M: f64 = 400.0;
+/// How far before the doorway the first machine of a ruin stands, m (on the levelled approach).
+const POST_AHEAD_M: f64 = 0.6;
+/// Distance between the machines of a ruin, m.
+const POST_SPACING_M: f64 = 1.6;
+
+/// Where machine number `k` of the ruin `site` stands: before the middle of its doorway, the
+/// others beside it on alternating sides. A ruin without a doorway is guarded at the middle of a
+/// side.
+fn ruin_post(site: &StructureSite, k: u32) -> DVec3 {
+    let voxel_m = f64::from(VOXEL_SIZE_M);
+    let ((x0, z0), (size_x, size_z)) = (site.min_xz, site.size_xz);
+    let (x, z) = site.entrance_xz.unwrap_or((x0 + size_x / 2, z0));
+    // The way out is over the nearest edge of the footprint.
+    let edges = [
+        (z - z0, DVec3::NEG_Z),
+        (z0 + size_z - 1 - z, DVec3::Z),
+        (x - x0, DVec3::NEG_X),
+        (x0 + size_x - 1 - x, DVec3::X),
+    ];
+    let (depth, out) = (edges.into_iter())
+        .min_by_key(|e| e.0)
+        .unwrap_or((0, DVec3::NEG_Z));
+    let door = DVec3::new(
+        f64::from(x) + 0.5,
+        f64::from(site.floor_j + 1),
+        f64::from(z) + 0.5,
+    ) * voxel_m;
+    let ahead_m = (f64::from(depth) + 0.5) * voxel_m + POST_AHEAD_M;
+    let steps = f64::from(k.div_ceil(2));
+    let beside_m = POST_SPACING_M * if k % 2 == 1 { steps } else { -steps };
+    door + out * ahead_m + DVec3::new(out.z, 0.0, -out.x) * beside_m
+}
+
+/// Puts the machines that guard ruins (`ruin_patrol_count` in the data) before the ruins around
+/// the start `spawn_m` of a new world; they appear with the first tick. A post from which a
+/// machine could notice a player who has not left the start yet stays empty. Returns the number
+/// of machines, 0 at no cost where the data has no such species.
+pub fn populate_ruins(
+    handle: &AnimalsHandle,
+    registry: &AnimalRegistry,
+    source: &PlanChunkSource,
+    spawn_m: DVec3,
+) -> usize {
+    let guards: Vec<_> = (registry.species().iter())
+        .filter(|s| s.ruin_patrol_count > 0)
+        .collect();
+    if guards.is_empty() {
+        return 0;
+    }
+    let corner = |sign: f64| {
+        let r = sign * RUIN_PATROL_RADIUS_M;
+        ((spawn_m.x + r) as f32, (spawn_m.z + r) as f32)
+    };
+    let sites = source.structures_in_area(corner(-1.0), corner(1.0));
+    let mut added = 0;
+    for site in &sites {
+        let mut k = 0;
+        for spec in &guards {
+            for _ in 0..spec.ruin_patrol_count {
+                let post_m = ruin_post(site, k);
+                k += 1;
+                let distance_m = (post_m - spawn_m).with_y(0.0).length();
+                let near_m = f64::from(spec.detect_range_m + spec.patrol_radius_m);
+                if (near_m..=RUIN_PATROL_RADIUS_M).contains(&distance_m)
+                    && handle.spawn_species(&spec.name, post_m).is_some()
+                {
+                    added += 1;
+                }
+            }
+        }
+    }
+    tracing::info!(machines = added, ruins = sites.len(), "ruins guarded");
     added
 }
 
@@ -971,6 +1049,102 @@ impl AnimalsTool {
 mod tests {
     use super::*;
     use cw_sim_animals::AnimalId;
+
+    /// Edge of the test world, m.
+    const RUINED_M: f32 = 1536.0;
+
+    /// A world with the ruins of the `earth_2100` pack, only denser, and the middle of it.
+    fn ruined_world(materials: &MaterialRegistry) -> (PlanChunkSource, DVec3) {
+        let data = cw_worldgen::WorldgenData::load_bundled(materials).expect("worldgen data");
+        let cfg = cw_worldgen::WorldConfig {
+            seed: 7,
+            size_m: (RUINED_M, RUINED_M),
+            ..Default::default()
+        };
+        let plan = WorldPlan::generate(&cfg, materials, &data).expect("plan");
+        let ruins = pack_file("structures.ron");
+        let mut ruins = cw_data::StructureRegistry::load_file(&ruins, materials).expect("ruins");
+        // This small world is mostly slopes, where nothing is built.
+        for rule in &mut ruins.rules {
+            rule.density_per_km2 *= 4.0;
+        }
+        let source = PlanChunkSource::new(Arc::new(plan), materials, &data)
+            .and_then(|s| s.with_structures(&ruins, materials))
+            .expect("source");
+        let middle_m = f64::from(RUINED_M) / 2.0;
+        (source, DVec3::new(middle_m, 0.0, middle_m))
+    }
+
+    fn pack_file(name: &str) -> std::path::PathBuf {
+        cw_data::assets_dir().join("../packs/earth_2100").join(name)
+    }
+
+    #[test]
+    fn machines_guard_the_ruins_only_where_the_data_says_so() {
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let (source, spawn_m) = ruined_world(&materials);
+        let guarded = |registry: &AnimalRegistry| {
+            let port = ForagePort::new();
+            let (animals, handle) = Animals::new(registry, AnimalsConfig::default(), port);
+            let added = populate_ruins(&handle, registry, &source, spawn_m);
+            let bounds = cw_voxel::VoxelBounds::new(
+                cw_core::coords::VoxelPos::new(0, 0, 0),
+                cw_core::coords::VoxelPos::new(32, 32, 32),
+            );
+            let mut world = VoxelWorld::new(bounds);
+            let mut sim = cw_sim::Sim::new(7);
+            sim.add_subsystem(Box::new(animals), 1);
+            sim.tick(&mut world, &materials);
+            (added, handle.snapshot())
+        };
+        // The bundled wilderness has none.
+        let bundled = AnimalRegistry::load_bundled().expect("animals");
+        let (added, snap) = guarded(&bundled);
+        assert_eq!((added, snap.animals.len()), (0, 0));
+
+        let pack = AnimalRegistry::load_file(&pack_file("animals.ron")).expect("animals");
+        let (added, snap) = guarded(&pack);
+        assert!(added >= 5, "{added} machines");
+        assert_eq!(snap.animals.len(), added);
+        let sites = source.structures_in_area((0.0, 0.0), (RUINED_M, RUINED_M));
+        let mut guarded_sites = std::collections::BTreeSet::new();
+        for a in &snap.animals {
+            let spec = pack.get(cw_data::AnimalId(a.species.0)).expect("species");
+            assert!(spec.mechanical && spec.ruin_patrol_count > 0);
+            let from_start_m = (a.pos_m - spawn_m).with_y(0.0).length();
+            assert!((56.0..=401.0).contains(&from_start_m), "{from_start_m} m");
+            // Before the wall of a ruin, not in it, level with its floor.
+            let voxel = (a.pos_m / f64::from(VOXEL_SIZE_M)).floor().as_ivec3();
+            let near = sites.iter().position(|s| {
+                let (x, z) = s
+                    .entrance_xz
+                    .unwrap_or((s.min_xz.0 + s.size_xz.0 / 2, s.min_xz.1));
+                let d = (voxel.x - x).abs().max((voxel.z - z).abs());
+                d <= 12 && (voxel.y - s.floor_j - 1).abs() <= 1 && !s.contains_xz(voxel.x, voxel.z)
+            });
+            guarded_sites.insert(near.expect("a ruin near by"));
+        }
+        assert_eq!(guarded_sites.len(), added, "one at each");
+        // The same world has the same guards.
+        let (again, twin) = guarded(&pack);
+        assert_eq!((again, &twin.animals), (added, &snap.animals));
+    }
+
+    #[test]
+    fn several_guards_of_a_ruin_stand_side_by_side() {
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let (source, _) = ruined_world(&materials);
+        for site in source.structures_in_area((0.0, 0.0), (RUINED_M, RUINED_M)) {
+            let posts: Vec<_> = (0..4).map(|k| ruin_post(&site, k)).collect();
+            for (i, a) in posts.iter().enumerate() {
+                let v = (*a / f64::from(VOXEL_SIZE_M)).floor().as_ivec3();
+                assert!(!site.contains_xz(v.x, v.z), "{a} is in the ruin");
+                for b in &posts[..i] {
+                    assert!(a.distance(*b) > 1.5, "{a} and {b}");
+                }
+            }
+        }
+    }
 
     fn view(state: BehaviorState, phase: f32) -> AnimalView {
         AnimalView {

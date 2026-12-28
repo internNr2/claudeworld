@@ -21,6 +21,52 @@ const SOFT: Color32 = Color32::from_gray(205);
 const RED: Color32 = Color32::from_rgb(225, 70, 60);
 const AMBER: Color32 = Color32::from_rgb(240, 180, 70);
 
+/// Below this intensity an extreme weather event has no badge.
+const ALERT_SHOWN_ABOVE: f32 = 0.1;
+
+/// The extreme weather events the HUD warns of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WeatherEvent {
+    /// Days of heat.
+    Heatwave,
+    /// Days of gales and rain.
+    Superstorm,
+    /// Days without rain.
+    Drought,
+}
+
+/// An extreme weather event that is going on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeatherAlert {
+    /// What it is.
+    pub event: WeatherEvent,
+    /// How intense it is now, 0 to 1.
+    pub intensity: f32,
+}
+
+impl WeatherAlert {
+    /// The text of the badge; `None` while the event is too weak to matter.
+    pub fn label(&self) -> Option<&'static str> {
+        (self.intensity > ALERT_SHOWN_ABOVE).then_some(match self.event {
+            WeatherEvent::Heatwave => "Heatwave",
+            WeatherEvent::Superstorm => "Superstorm",
+            WeatherEvent::Drought => "Drought",
+        })
+    }
+
+    fn color(&self) -> Color32 {
+        match self.event {
+            WeatherEvent::Heatwave => Color32::from_rgb(255, 165, 60),
+            WeatherEvent::Superstorm => Color32::from_rgb(165, 155, 255),
+            WeatherEvent::Drought => Color32::from_rgb(215, 170, 90),
+        }
+    }
+
+    fn pill(&self) -> Option<(&'static str, Color32)> {
+        self.label().map(|label| (label, self.color()))
+    }
+}
+
 /// How the body does; shares are 0 to 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlayerVitals<'a> {
@@ -42,6 +88,8 @@ pub struct PlayerVitals<'a> {
     pub sheltered: bool,
     /// A fire near by warms.
     pub warmed: bool,
+    /// The extreme weather that is going on.
+    pub weather: Option<WeatherAlert>,
     /// Warnings: what hurts, a load that slows the walk.
     pub warnings: &'a [String],
 }
@@ -63,8 +111,9 @@ impl PlayerVitals<'_> {
         }
     }
 
-    /// The pills of what does the body good, with their colours; none out in the open.
-    fn comforts(&self) -> impl Iterator<Item = (&'static str, Color32)> {
+    /// The pills with their colours: what does the body good, and extreme weather. None out in the
+    /// open on an ordinary day.
+    fn pills(&self) -> impl Iterator<Item = (&'static str, Color32)> {
         [
             (
                 self.sheltered,
@@ -75,6 +124,7 @@ impl PlayerVitals<'_> {
         ]
         .into_iter()
         .filter_map(|(on, label, color)| on.then_some((label, color)))
+        .chain(self.weather.and_then(|w| w.pill()))
     }
 }
 
@@ -221,6 +271,16 @@ pub fn player_hud(ctx: &Context, data: &PlayerHudData<'_>) {
     if let Some(text) = data.notice {
         line(ctx, "player_notice", -90.0, |ui| {
             ui.add(egui::Label::new(RichText::new(text).color(AMBER).strong()).extend());
+        });
+    }
+}
+
+/// The badge of extreme weather alone, for a free camera, which has no vitals.
+pub fn weather_badge(ctx: &Context, alert: WeatherAlert) {
+    if let Some((label, color)) = alert.pill() {
+        let offset = Vec2::new(MARGIN_PT, -MARGIN_PT);
+        panel(ctx, "weather_badge", Align2::LEFT_BOTTOM, offset, |ui| {
+            pill(ui, label, color);
         });
     }
 }
@@ -378,9 +438,9 @@ fn vitals(ui: &mut Ui, v: &PlayerVitals<'_>) {
         let text = format!("{label}  {:.1} °C", v.core_c);
         ui.label(RichText::new(text).small().color(color));
     }
-    if v.comforts().next().is_some() {
+    if v.pills().next().is_some() {
         ui.horizontal(|ui| {
-            for (label, color) in v.comforts() {
+            for (label, color) in v.pills() {
                 pill(ui, label, color);
             }
         });
@@ -501,6 +561,7 @@ mod tests {
         comfort_c: (36.0, 38.5),
         sheltered: false,
         warmed: false,
+        weather: None,
         warnings: &[],
     };
 
@@ -567,6 +628,40 @@ mod tests {
         assert!(!fine.contains("Air") && !fine.contains("°C"), "{fine}");
         let bad = shown(bad);
         assert!(bad.contains("Air") && bad.contains("Cold  35.2"), "{bad}");
+    }
+
+    #[test]
+    fn extreme_weather_has_a_badge_only_while_it_matters() {
+        let shown = |weather| {
+            let v = PlayerVitals {
+                sheltered: true,
+                weather,
+                ..FINE
+            };
+            let data = PlayerHudData {
+                vitals: Some(v),
+                ..PlayerHudData::default()
+            };
+            texts(|ctx| player_hud(ctx, &data))
+        };
+        let names = ["Heatwave", "Superstorm", "Drought"];
+        let calm = shown(None);
+        assert!(!names.iter().any(|n| calm.contains(n)), "{calm}");
+        let events = [
+            WeatherEvent::Heatwave,
+            WeatherEvent::Superstorm,
+            WeatherEvent::Drought,
+        ];
+        for (event, name) in events.into_iter().zip(names) {
+            let at = |intensity| WeatherAlert { event, intensity };
+            assert_eq!(at(0.1).label(), None);
+            assert_eq!(at(0.11).label(), Some(name));
+            assert_eq!(shown(Some(at(0.05))), calm);
+            let text = shown(Some(at(0.8)));
+            assert!(text.contains(name) && text.contains("Sheltered"), "{text}");
+            assert!(texts(|ctx| weather_badge(ctx, at(0.8))).contains(name));
+            assert_eq!(texts(|ctx| weather_badge(ctx, at(0.05))), "");
+        }
     }
 
     #[test]

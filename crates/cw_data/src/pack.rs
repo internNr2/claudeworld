@@ -231,6 +231,7 @@ pub(crate) fn ron_files(dir: &Path) -> Result<Vec<PathBuf>, DataError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::animal::AnimalRegistry;
     use crate::{MachineRegistry, MaterialRegistry, StructureRegistry};
 
     const MANIFEST: &str = r#"(name: "test_pack", display_name: "Test", description: "A test.")"#;
@@ -338,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn the_example_pack_overrides_the_climate_and_the_ruins_only() {
+    fn the_example_pack_overrides_the_climate_the_ruins_and_the_machines() {
         let root = crate::assets_dir().join("../packs/earth_2100");
         let pack = DataPack::open(Some(&root)).expect("pack");
         assert_eq!(pack.manifest().expect("manifest").name, "earth_2100");
@@ -358,6 +359,24 @@ mod tests {
             pack.resolve("machines.ron"),
             bundled_dir().join("machines.ron")
         );
+    }
+
+    #[test]
+    fn only_the_example_pack_sends_machines_to_the_ruins() {
+        let root = crate::assets_dir().join("../packs/earth_2100");
+        let pack = DataPack::open(Some(&root)).expect("pack");
+        let load = |path: &Path| AnimalRegistry::load_file(path).expect("animals");
+        let here = load(&pack.resolve("animals.ron"));
+        let bundled = load(&bundled_dir().join("animals.ron"));
+        assert!(bundled.species().iter().all(|s| s.ruin_patrol_count == 0));
+        let hound = here.get(here.id_of("stalker_hound").expect("hound"));
+        assert!(hound.expect("species").ruin_patrol_count > 0);
+        // Otherwise the pack's copy has not drifted from the bundled species.
+        let mut disarmed = here.species().to_vec();
+        for s in &mut disarmed {
+            s.ruin_patrol_count = 0;
+        }
+        assert_eq!(disarmed, bundled.species());
     }
 
     #[test]

@@ -119,6 +119,25 @@ fn the_air_temperature_never_jumps() {
 }
 
 #[test]
+fn an_event_under_way_starts_at_full_intensity_and_fades_out() {
+    let (mut c, h) = climate(quiet(), 7);
+    h.force_event_underway(ExtremeKind::Heatwave, 0.8, 1.0);
+    c.run_ticks(UPDATE_TICKS);
+    let state = h.extreme();
+    assert_eq!((state.kind, state.intensity), (ExtremeKind::Heatwave, 0.8));
+    assert!((state.remaining_days - 1.0).abs() < 0.01, "{state:?}");
+    c.run_ticks(DAY_TICKS * 3 / 4);
+    let fading = h.extreme().intensity;
+    assert!((0.2..0.6).contains(&fading), "{fading}");
+    c.run_ticks(DAY_TICKS / 2);
+    assert_eq!(h.extreme(), ExtremeEventState::default(), "over");
+    // Nothing starts without a kind.
+    h.force_event_underway(ExtremeKind::None, 1.0, 1.0);
+    c.run_ticks(UPDATE_TICKS);
+    assert_eq!(h.extreme(), ExtremeEventState::default());
+}
+
+#[test]
 fn a_constant_climate_keeps_its_temperature() {
     let (mut c, h) = climate(quiet(), 7);
     c.set_fixed_sea_level_temperature_k(Some(290.0));

@@ -201,6 +201,7 @@ mod tests {
         player.attach_weather(|_, _| cw_game::Weather {
             wind_m_s: 5.0,
             rain_mm_h: 8.0,
+            ..cw_game::Weather::default()
         });
         for tick in 1..=30 {
             player.tick(&mut rig.world, tick);

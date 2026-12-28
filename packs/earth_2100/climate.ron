@@ -174,4 +174,12 @@
         slope_scale: 0.4,
         max_wind_m_s: 40.0,
     ),
+
+    // Extreme events (optional; `ExtremesConfig` has the defaults). 2100: the severity divides the
+    // mean gap between two events (60 game days) and multiplies their strength (0.6 to 1, limited
+    // to 1), so they come about a third more often and most of them at full strength. A design
+    // value (check).
+    extremes: (
+        severity_scale: 1.3,
+    ),
 )

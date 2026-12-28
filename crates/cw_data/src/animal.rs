@@ -330,6 +330,10 @@ pub struct AnimalSpecies {
     /// Radius around its post within which a machine patrols, m.
     #[serde(default)]
     pub patrol_radius_m: f32,
+    /// How many of them guard each ruin near the start of a new world (machines only; 0: they
+    /// appear only where a scene or the Lab spawns them).
+    #[serde(default)]
+    pub ruin_patrol_count: u8,
 }
 
 /// Contents of `animals.ron`.
@@ -492,6 +496,9 @@ impl AnimalSpecies {
             return Err(format!(
                 "{n}: only a machine has emissive_eye_srgb and salvage_drops"
             ));
+        }
+        if self.ruin_patrol_count > 0 {
+            return Err(format!("{n}: only a machine has ruin_patrol_count"));
         }
         Ok(())
     }

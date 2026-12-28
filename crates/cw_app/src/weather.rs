@@ -12,7 +12,9 @@
 use crate::sim_climate::ClimateTool;
 use crate::sim_hydro::override_value;
 use cw_render_smooth::weather::{RAIN_SCALE_MM_H, WeatherInput, WeatherOverrides, WeatherState};
-use cw_sim_climate::{ClimateConfig, ClimateSnapshot, snow_fraction};
+use cw_sim_climate::{
+    ClimateConfig, ClimateSnapshot, ExtremeEventState, ExtremeKind, snow_fraction,
+};
 
 /// `--set` key: rain intensity, 0 to 1.
 pub const RAIN_KEY: &str = "weather_rain";
@@ -97,8 +99,30 @@ pub fn air_temperature_c(snapshot: Option<&ClimateSnapshot>, at_m: (f64, f64)) -
         .map_or(SUMMER_AIR_C, |r| r.temperature_k - ZERO_C_K)
 }
 
-/// The weather a body stands in at a place: the wind near the ground and the rain of the climate
-/// (none without one), with the rain of `--set weather_rain` instead if given. It runs in the
+/// The extreme weather the HUD warns of.
+pub fn alert(extreme: ExtremeEventState) -> Option<cw_ui::WeatherAlert> {
+    let event = match extreme.kind {
+        ExtremeKind::None => return None,
+        ExtremeKind::Heatwave => cw_ui::WeatherEvent::Heatwave,
+        ExtremeKind::Superstorm => cw_ui::WeatherEvent::Superstorm,
+        ExtremeKind::Drought => cw_ui::WeatherEvent::Drought,
+    };
+    Some(cw_ui::WeatherAlert {
+        event,
+        intensity: extreme.intensity,
+    })
+}
+
+/// How intense a heatwave the extreme weather is, 0 (none) to 1.
+fn heatwave(extreme: ExtremeEventState) -> f32 {
+    match extreme.kind {
+        ExtremeKind::Heatwave => extreme.intensity,
+        _ => 0.0,
+    }
+}
+
+/// The weather a body stands in at a place: the wind near the ground, the rain, the sun and the
+/// heatwave of the climate (none without one), with the rain of `--set weather_rain` instead if given. It runs in the
 /// ticks of the simulation, so it depends on neither the frames nor the debug panel.
 pub fn on_the_body(
     climate: Option<&ClimateTool>,
@@ -125,6 +149,8 @@ pub fn on_the_body(
             weather.rain_mm_h = from_climate(Some(&snapshot), Some(params), at, 0.0).rain_mm_h;
             let [x, z] = crate::vegetation::surface_wind_m_s(Some(&snapshot), at, [0.0; 2]);
             weather.wind_m_s = x.hypot(z);
+            weather.sun_w_m2 = (snapshot.reading_at(x_m, z_m)).map_or(0.0, |r| r.insolation_w_m2);
+            weather.heatwave = heatwave(handle.extreme());
         }
         weather.rain_mm_h = forced.unwrap_or(weather.rain_mm_h);
         weather
@@ -310,6 +336,27 @@ mod tests {
             0.0,
         );
         assert_eq!((away.snow_mm_h, away.snow_depth_mm), (0.0, None));
+    }
+
+    #[test]
+    fn the_hud_and_the_body_hear_of_extreme_weather() {
+        let event = |kind, intensity| ExtremeEventState {
+            kind,
+            intensity,
+            ..ExtremeEventState::default()
+        };
+        assert_eq!(alert(ExtremeEventState::default()), None);
+        for (kind, label, hot) in [
+            (ExtremeKind::Heatwave, "Heatwave", 0.7),
+            (ExtremeKind::Superstorm, "Superstorm", 0.0),
+            (ExtremeKind::Drought, "Drought", 0.0),
+        ] {
+            let e = event(kind, 0.7);
+            assert_eq!(alert(e).and_then(|a| a.label()), Some(label));
+            assert_eq!(heatwave(e), hot);
+            // Still ramping in.
+            assert_eq!(alert(event(kind, 0.02)).and_then(|a| a.label()), None);
+        }
     }
 
     #[test]

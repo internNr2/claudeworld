@@ -63,8 +63,9 @@ pub(crate) struct Shared {
     pub focus: Option<(f64, f64)>,
     pub events: Vec<WeatherEvent>,
     pub storms: Vec<StormRequest>,
-    /// Extreme events to start: kind, intensity, duration in game days.
-    pub extremes: Vec<(ExtremeKind, f32, f32)>,
+    /// Extreme events to start: kind, intensity, duration in game days, and whether the event is
+    /// under way already.
+    pub extremes: Vec<(ExtremeKind, f32, f32, bool)>,
     pub fixed: Option<Option<f64>>,
     pub snapshot: Arc<ClimateSnapshot>,
     pub extreme: ExtremeEventState,
@@ -117,7 +118,15 @@ impl ClimateHandle {
     pub fn force_event(&self, kind: ExtremeKind, intensity: f32, duration_days: f32) {
         lock(&self.shared)
             .extremes
-            .push((kind, intensity, duration_days));
+            .push((kind, intensity, duration_days, false));
+    }
+
+    /// Like [`ClimateHandle::force_event`], but without the ramp in: the event is at full intensity
+    /// from the next update, so the weather jumps (scripted scenes that cannot wait half a day).
+    pub fn force_event_underway(&self, kind: ExtremeKind, intensity: f32, duration_days: f32) {
+        lock(&self.shared)
+            .extremes
+            .push((kind, intensity, duration_days, true));
     }
 
     /// What the extreme events did to the weather at the last update (published together with

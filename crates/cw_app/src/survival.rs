@@ -1136,18 +1136,23 @@ impl PlayerTool {
         self.registry.get(id).map_or("?", |m| m.name.as_str())
     }
 
-    /// The HUD of the walking player: vitals, the tool in hand, the materials to place and what the
-    /// hands do; with the `pack` open also the inventory, the crafting and the machine panels.
+    /// The HUD of the walking player: vitals with the extreme `weather`, the tool in hand, the
+    /// materials to place and what the hands do; with the `pack` open also the inventory, the
+    /// crafting and the machine panels. A free camera only gets the weather.
     pub fn hud(
         &mut self,
         ctx: &egui::Context,
         industry: Option<&mut crate::sim_industry::IndustryTool>,
         pack: bool,
+        weather: Option<cw_ui::WeatherAlert>,
     ) {
         if self.is_fly() {
+            if let Some(alert) = weather {
+                cw_ui::weather_badge(ctx, alert);
+            }
             return;
         }
-        self.player_hud(ctx);
+        self.player_hud(ctx, weather);
         if !pack {
             return;
         }
@@ -1166,7 +1171,7 @@ impl PlayerTool {
         }
     }
 
-    fn player_hud(&self, ctx: &egui::Context) {
+    fn player_hud(&self, ctx: &egui::Context, weather: Option<cw_ui::WeatherAlert>) {
         let p = &self.player;
         let warnings = self.warnings();
         let vitals = p.life().map(|life| {
@@ -1184,6 +1189,7 @@ impl PlayerTool {
                 comfort_c: (half_way(h.hypothermia_k), half_way(h.hyperthermia_k)),
                 sheltered: life.is_under_cover(),
                 warmed: life.is_by_a_fire(),
+                weather,
                 warnings: &warnings,
             }
         });
@@ -1797,8 +1803,9 @@ impl SharedPlayer {
         ctx: &egui::Context,
         industry: Option<&mut crate::sim_industry::IndustryTool>,
         pack: bool,
+        weather: Option<cw_ui::WeatherAlert>,
     ) {
-        self.tool().hud(ctx, industry, pack);
+        self.tool().hud(ctx, industry, pack, weather);
     }
 
     /// See [`PlayerTool::roast`].
