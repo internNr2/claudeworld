@@ -13,8 +13,9 @@
 //! 2. Every grain in flight advances ([`grain::step_grain`]), in parallel, reading the world.
 //! 3. Grains that came to rest are deposited serially in creation order (rolling down the
 //!    surface by the repose rule), one voxel per grain.
-//! 4. Every awake chunk is scanned in parallel from the read-only world ([`scan::scan_chunk`]),
-//!    producing proposals: falls, sinks, slides and failing wedges.
+//! 4. Every chunk that was woken for this subsystem and that it has not settled yet is scanned in
+//!    parallel from the read-only world ([`scan::scan_chunk`]), producing proposals: falls, sinks,
+//!    slides and failing wedges. Chunks that only other subsystems keep awake are not looked at.
 //! 5. The proposals are validated and applied serially in sorted chunk order.
 //! 6. Chunks without anything unstable for a few ticks report themselves settled.
 //!
@@ -89,6 +90,17 @@ pub const OWN_WAKE_REACH_VOXELS: i32 = props::REACH_CELLS as i32 + rules::SLOPE_
 const ROOT_WATCH_TICKS: u64 = 20;
 /// A sleeping chunk wakes when the roots over it have lost this share of their cohesion.
 const ROOT_WATCH_LOSS: f32 = 0.1;
+/// Every chunk that went to sleep is compared with the saturation it slept at once in this many
+/// ticks, a share of them each tick (see `Granular::moisture_watch`).
+const MOISTURE_WATCH_TICKS: u64 = 20;
+/// A sleeping chunk wakes when the saturation of a column of soil wetter than field capacity rose
+/// by this much since it went to sleep, however slowly.
+const MOISTURE_WATCH_RISE: f32 = 0.1;
+/// Distance of the columns the moisture watch samples, in voxels (one 0.4 m cell of the field).
+const MOISTURE_SAMPLE_STEP: i32 = 4;
+/// Samples per chunk.
+const MOISTURE_SAMPLES: usize =
+    ((cw_core::consts::CHUNK_SIZE / MOISTURE_SAMPLE_STEP) as usize).pow(2);
 /// Voxels a landing grain may roll down the surface in one tick.
 pub const ROLL_STEPS: usize = 3;
 /// Cells searched upwards for a free deposit cell when the landing cell is occupied.
@@ -258,6 +270,10 @@ pub struct Granular {
     /// the roots rot; every [`ROOT_WATCH_TICKS`] the sum is taken again and a chunk whose roots
     /// lost [`ROOT_WATCH_LOSS`] of it is woken. A watch list only (never part of the state hash).
     root_watch: BTreeMap<ChunkPos, f32>,
+    /// Per chunk that went to sleep with granular matter: the saturation of its columns at that
+    /// time. The hydro wakes chunks whose moisture jumps; soil that soaks slowly is seen here. A
+    /// watch list like `root_watch` (never part of the state hash).
+    moisture_watch: BTreeMap<ChunkPos, [f32; MOISTURE_SAMPLES]>,
     ledger: Ledger,
     stats: GranularStats,
     shared: Arc<Shared>,
@@ -279,6 +295,32 @@ fn chunk_root_sum_pa(roots: &dyn RootCohesion, chunk: ChunkPos) -> f32 {
     sum
 }
 
+/// Saturation of the soil at the sampled columns of a chunk (dry where the field has no data).
+fn chunk_saturation(moisture: &dyn SoilMoisture, chunk: ChunkPos) -> [f32; MOISTURE_SAMPLES] {
+    let o = chunk.origin().0;
+    let side = cw_core::consts::CHUNK_SIZE / MOISTURE_SAMPLE_STEP;
+    let at = |i: i32| i * MOISTURE_SAMPLE_STEP + MOISTURE_SAMPLE_STEP / 2;
+    std::array::from_fn(|i| {
+        let i = i as i32;
+        moisture
+            .saturation_at_voxel(o.x + at(i % side), o.z + at(i / side))
+            .unwrap_or(0.0)
+    })
+}
+
+/// Whether soil that went to sleep at the saturations `then` got wet enough to be looked at again.
+fn soaked(then: &[f32; MOISTURE_SAMPLES], now: &[f32; MOISTURE_SAMPLES]) -> bool {
+    then.iter()
+        .zip(now)
+        .any(|(t, n)| *n > props::FIELD_CAPACITY_SATURATION && n - t >= MOISTURE_WATCH_RISE)
+}
+
+/// The tick (modulo [`MOISTURE_WATCH_TICKS`]) in which a sleeping chunk is compared.
+fn moisture_slot(c: ChunkPos) -> u64 {
+    let h = mix(mix(c.0.x as u64, c.0.y as u64), c.0.z as u64);
+    (h >> 32) % MOISTURE_WATCH_TICKS
+}
+
 impl Default for Granular {
     fn default() -> Self {
         Self::new()
@@ -297,6 +339,7 @@ impl Granular {
             quiet: BTreeMap::new(),
             stable_at: BTreeMap::new(),
             root_watch: BTreeMap::new(),
+            moisture_watch: BTreeMap::new(),
             ledger: Vec::new(),
             stats: GranularStats::default(),
             shared: Arc::new(Shared {
@@ -693,7 +736,13 @@ impl Subsystem for Granular {
 
         // Chunks: scan in parallel from the read-only world.
         let t1 = Instant::now();
-        let chunks: Vec<ChunkPos> = ctx.active_chunks().to_vec();
+        // Only what was woken for this subsystem and is not settled yet (`pending_chunks`), not
+        // every chunk that is awake for someone: in play that is hundreds of chunks around moving
+        // water, plants and machines. Whatever changes the inputs of a scan wakes the chunk: edits
+        // (the wake policy, which reaches into the neighbours), jumps of the moisture (the hydro),
+        // and the two watch lists below.
+        let mut chunks = ctx.pending_chunks();
+        chunks.retain(|&c| ctx.world.is_loaded(c));
         let p_move = (slide_speed_m_s() * ctx.dt_s / f64::from(VOXEL_SIZE_M)).min(1.0) as f32;
         // The field of this tick: a lock-free copy if the source offers one (the scan reads it
         // for every exposed voxel from all threads).
@@ -732,6 +781,29 @@ impl Subsystem for Granular {
             }
             Some(_) => {}
             None => self.root_watch.clear(),
+        }
+        // Chunks that sleep under soil that slowly soaked are woken (see `moisture_watch`).
+        self.moisture_watch
+            .retain(|c, _| chunks.binary_search(c).is_err());
+        if let Some(m) = moisture.as_deref() {
+            let slot = ctx.tick.0 % MOISTURE_WATCH_TICKS;
+            let mut wake = Vec::new();
+            self.moisture_watch.retain(|&c, then| {
+                if moisture_slot(c) != slot {
+                    return true;
+                }
+                let loaded = ctx.world.is_loaded(c);
+                let wet = loaded && soaked(then, &chunk_saturation(m, c));
+                if wet {
+                    wake.push(c);
+                }
+                loaded && !wet
+            });
+            for c in wake {
+                ctx.wake(c);
+            }
+        } else {
+            self.moisture_watch.clear();
         }
         let results: Vec<(ChunkProposals, Option<u128>)> = {
             let shared_ctx: &SimContext<'_> = ctx;
@@ -790,10 +862,17 @@ impl Subsystem for Granular {
                 if *n >= QUIET_TICKS {
                     self.quiet.remove(c);
                     ctx.settle(*c);
-                    if let Some(r) = roots.as_deref() {
-                        let sum = chunk_root_sum_pa(r, *c);
-                        if sum > 0.0 && scan::has_granular(ctx.world, &props, *c) {
-                            self.root_watch.insert(*c, sum);
+                    if (roots.is_some() || moisture.is_some())
+                        && scan::has_granular(ctx.world, &props, *c)
+                    {
+                        if let Some(r) = roots.as_deref() {
+                            let sum = chunk_root_sum_pa(r, *c);
+                            if sum > 0.0 {
+                                self.root_watch.insert(*c, sum);
+                            }
+                        }
+                        if let Some(m) = moisture.as_deref() {
+                            self.moisture_watch.insert(*c, chunk_saturation(m, *c));
                         }
                     }
                 }

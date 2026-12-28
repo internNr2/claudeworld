@@ -1,9 +1,12 @@
 //! Smooth smoke: the transparent pass that draws the atmosphere window's aerosols
 //! (`smooth_smoke.wgsl`). The simulation's GPU buffers are bound as they are and marched in the
-//! fragment shader (bounding box of the window, depth tested against a copy of the opaque
-//! depth); nothing is read back to the CPU. The plumes of machines ([`crate::plumes`]) are drawn in
-//! the same pass.
+//! fragment shader (bounding box of the window, depth tested against the opaque depth); nothing is
+//! read back to the CPU. The plumes of machines ([`crate::plumes`]) are drawn in the same pass.
+//!
+//! Smoke is soft, so it is marched at half the internal resolution ([`SmokeGpu::encode`]) into a
+//! target of its own, which a second pass blends over the frame with a depth aware upsample.
 
+use crate::gtao::half_size;
 use crate::plumes::PlumeGpuState;
 use bytemuck::{Pod, Zeroable};
 use cw_core::glam::{DVec3, Vec3};
@@ -11,6 +14,9 @@ use cw_render::SmokeGrid;
 
 const TERRAIN_WGSL: &str = include_str!("../assets/shaders/smooth_terrain.wgsl");
 const SMOKE_WGSL: &str = include_str!("../assets/shaders/smooth_smoke.wgsl");
+
+/// Format of the half-resolution target: premultiplied linear HDR and coverage.
+const HALF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// `struct SmokeView` of `smooth_smoke.wgsl`.
 #[repr(C)]
@@ -45,12 +51,23 @@ pub(crate) fn window_box(origin_cell: [i32; 3], dims: [u32; 3], cell_m: f64) -> 
     (lo, lo + size)
 }
 
+/// The half-resolution target and the bindings that depend on the frame size.
+struct SmokeTargets {
+    /// Internal size the target is half of.
+    size: (u32, u32),
+    half: wgpu::TextureView,
+    depth_bind: wgpu::BindGroup,
+    composite_bind: wgpu::BindGroup,
+}
+
 /// Pipeline, bindings and per-frame uniform of the smoke pass.
 pub(crate) struct SmokeGpu {
     pipeline: wgpu::RenderPipeline,
     depth_bgl: wgpu::BindGroupLayout,
     grid_bgl: wgpu::BindGroupLayout,
-    depth_bind: Option<wgpu::BindGroup>,
+    composite_pipeline: wgpu::RenderPipeline,
+    composite_bgl: wgpu::BindGroupLayout,
+    targets: Option<SmokeTargets>,
     uniform: wgpu::Buffer,
     grid: Option<(SmokeGrid, wgpu::BindGroup)>,
     /// The window has something to draw this frame.
@@ -75,16 +92,25 @@ impl SmokeGpu {
             has_dynamic_offset: false,
             min_binding_size: None,
         };
+        let texture_ty = |sample_type| wgpu::BindingType::Texture {
+            sample_type,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let depth_entry = entry(0, texture_ty(wgpu::TextureSampleType::Depth));
         let depth_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("smooth smoke depth bgl"),
-            entries: &[entry(
-                0,
-                wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-            )],
+            entries: &[depth_entry],
+        });
+        let composite_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("smooth smoke composite bgl"),
+            entries: &[
+                depth_entry,
+                entry(
+                    1,
+                    texture_ty(wgpu::TextureSampleType::Float { filterable: false }),
+                ),
+            ],
         });
         let storage = wgpu::BufferBindingType::Storage { read_only: true };
         let grid_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -113,33 +139,48 @@ impl SmokeGpu {
             },
             alpha: wgpu::BlendComponent::OVER,
         };
-        let target = wgpu::ColorTargetState {
+        let target = |format| wgpu::ColorTargetState {
             format,
             blend: Some(blend),
             write_mask: wgpu::ColorWrites::ALL,
         };
-        let plumes = PlumeGpuState::new(device, &module, target.clone(), frame_bgl, &depth_bgl);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("smooth smoke"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_smoke"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_smoke"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(target)],
-            }),
-            multiview_mask: None,
-            cache: None,
+        let plumes =
+            PlumeGpuState::new(device, &module, target(HALF_FORMAT), frame_bgl, &depth_bgl);
+        let composite_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("smooth smoke composite"),
+            bind_group_layouts: &[Some(frame_bgl), Some(&composite_bgl)],
+            immediate_size: 0,
         });
+        let fullscreen = |label: &str, layout: &wgpu::PipelineLayout, entry: &str, format| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_smoke"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(target(format))],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = fullscreen("smooth smoke", &layout, "fs_smoke", HALF_FORMAT);
+        let composite_pipeline = fullscreen(
+            "smooth smoke composite",
+            &composite_layout,
+            "fs_smoke_composite",
+            format,
+        );
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("smooth smoke view"),
             size: size_of::<SmokeView>() as u64,
@@ -150,7 +191,9 @@ impl SmokeGpu {
             pipeline,
             depth_bgl,
             grid_bgl,
-            depth_bind: None,
+            composite_pipeline,
+            composite_bgl,
+            targets: None,
             uniform,
             grid: None,
             grid_active: false,
@@ -158,16 +201,57 @@ impl SmokeGpu {
         }
     }
 
-    /// (Re)binds the readable copy of the opaque depth.
-    pub(crate) fn bind_depth(&mut self, device: &wgpu::Device, depth_copy: &wgpu::TextureView) {
-        self.depth_bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+    /// (Re)creates the half-resolution target for an internal `size` and binds the opaque `depth`.
+    pub(crate) fn bind_targets(
+        &mut self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        depth: &wgpu::TextureView,
+    ) {
+        let (width, height) = half_size(size);
+        let half = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("smooth smoke half"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: HALF_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let depth_entry = wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::TextureView(depth),
+        };
+        let depth_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("smooth smoke depth bind"),
             layout: &self.depth_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(depth_copy),
-            }],
-        }));
+            entries: std::slice::from_ref(&depth_entry),
+        });
+        let composite_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("smooth smoke composite bind"),
+            layout: &self.composite_bgl,
+            entries: &[
+                depth_entry,
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&half),
+                },
+            ],
+        });
+        self.targets = Some(SmokeTargets {
+            size,
+            half,
+            depth_bind,
+            composite_bind,
+        });
     }
 
     /// Binds (or unbinds) the atmosphere window; the simulation's buffers are used as they are.
@@ -262,19 +346,61 @@ impl SmokeGpu {
         true
     }
 
-    /// Draws the smoke over the frame (inside a pass that loads the colour target).
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, frame: &wgpu::BindGroup) {
-        let Some(depth) = &self.depth_bind else {
+    /// Marches the smoke at half resolution, then blends it over `target` (the finished frame).
+    /// `stamps(begin, end)` makes the timestamp writes of a pass that begins and ends the timing.
+    pub(crate) fn encode<'a>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        frame: &wgpu::BindGroup,
+        stamps: impl Fn(bool, bool) -> Option<wgpu::RenderPassTimestampWrites<'a>>,
+    ) {
+        let Some(t) = &self.targets else {
             return;
         };
-        self.plumes.draw(pass, frame, depth);
-        let Some((_, grid_bind)) = self.grid.as_ref().filter(|_| self.grid_active) else {
-            return;
+        let mut begin = |label: &str, view, load, timestamp_writes| {
+            encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime()
         };
-        pass.set_pipeline(&self.pipeline);
+        let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let mut pass = begin("smooth smoke", &t.half, clear, stamps(true, false));
+        // Exactly half the frame, so that a pixel of an odd-sized one covers two of its pixels, too.
+        let (w, h) = (t.size.0.max(1) as f32, t.size.1.max(1) as f32);
+        pass.set_viewport(0.0, 0.0, 0.5 * w, 0.5 * h, 0.0, 1.0);
+        self.plumes.draw(&mut pass, frame, &t.depth_bind);
+        if let Some((_, grid_bind)) = self.grid.as_ref().filter(|_| self.grid_active) {
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, frame, &[]);
+            pass.set_bind_group(1, &t.depth_bind, &[]);
+            pass.set_bind_group(2, grid_bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        drop(pass);
+        let mut pass = begin(
+            "smooth smoke composite",
+            target,
+            wgpu::LoadOp::Load,
+            stamps(false, true),
+        );
+        pass.set_pipeline(&self.composite_pipeline);
         pass.set_bind_group(0, frame, &[]);
-        pass.set_bind_group(1, depth, &[]);
-        pass.set_bind_group(2, grid_bind, &[]);
+        pass.set_bind_group(1, &t.composite_bind, &[]);
         pass.draw(0..3, 0..1);
     }
 }

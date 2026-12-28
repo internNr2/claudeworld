@@ -5,6 +5,8 @@
 //! The opaque pass writes the direct and the ambient light to separate targets, so the occlusion
 //! never darkens the sun and the contact shadows never darken the sky light.
 
+use crate::quality::QualityPreset;
+
 const GTAO_WGSL: &str = include_str!("../assets/shaders/smooth_gtao.wgsl");
 
 /// Format of the half-resolution visibility target.
@@ -63,12 +65,13 @@ fn texture_entry(binding: u32, depth: bool) -> wgpu::BindGroupLayoutEntry {
 
 impl GtaoPass {
     /// Builds the pipelines. `frame_bgl` is the layout of the frame bind group (group 0);
-    /// `hdr_format` is the format of the composite target.
+    /// `hdr_format` is the format of the composite target, `quality` sets the step counts.
     pub(crate) fn new(
         device: &wgpu::Device,
         hdr_format: wgpu::TextureFormat,
         terrain_wgsl: &str,
         frame_bgl: &wgpu::BindGroupLayout,
+        quality: QualityPreset,
     ) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("smooth gtao"),
@@ -88,6 +91,7 @@ impl GtaoPass {
                 texture_entry(4, false),
             ],
         });
+        let constants = quality.gtao_constants();
         let pipeline =
             |label: &str, bgl: &wgpu::BindGroupLayout, entry: &str, format: wgpu::TextureFormat| {
                 let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -110,7 +114,10 @@ impl GtaoPass {
                     fragment: Some(wgpu::FragmentState {
                         module: &module,
                         entry_point: Some(entry),
-                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                        compilation_options: wgpu::PipelineCompilationOptions {
+                            constants: &constants,
+                            ..Default::default()
+                        },
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             blend: None,

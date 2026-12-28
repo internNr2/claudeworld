@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Round 12 complete on `main`, Round 13 (ravine flora and water) on `feat/r13-ravine-flora-water` · **1,449 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–13 complete, Round 14 (60 fps and simulation sprint) on `feat/r14-60fps-perf-sprint` · **1,456 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -79,9 +79,31 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 - **Wind motion vectors:** the plants' previous positions use exactly the wind the last frame was drawn with.
 - **GPU cost of the waterline** (primary pass): +0.09 ms in a wood with pools; +0.53 ms with a lake bed filling half the view, over the 0.1 ms target.
 
+### 60 fps & Simulation Sprint (Round 14)
+- **Shadow cascade 0 is cached** like cascade 1: static casters in a map that reaches 1.6 m further than the view needs, moving things drawn over a copy. An edit after a quiet moment shows in the same frame; ground that keeps crumbling costs one redraw in six frames.
+- **Half-resolution smoke and steam** with a depth aware upsample; **the sky drawn last**, behind everything opaque; **distance tiers** in the terrain shading (one projection from 50 m, two materials from 75 m; the relief maps stay, because fading them flattened the cliffs and gained nothing).
+- **`--quality low|medium|high`** (default `high`): render scale 0.50 / 0.60 / 0.70, shorter GTAO, contact shadow and water reflection marches, 8 / 16 / 32 lights.
+- **Granular scans only the chunks woken for it**, with a watch list for soil that soaks slowly. **Plants and animals autosave every 60 s** again: the clock counted only frames that got the world.
+
+GPU frame, p50 in ms (M1 Pro on AC power, 3200x1800 output, `--bench-gpu-headless`, medians of 3 interleaved rounds, standing camera; "change" is the median of the paired differences):
+
+| Scene | Before | After, `high` | Change | After, `medium` | Change |
+|---|---|---|---|---|---|
+| Woodland | 20.7 | 18.9 | -1.9 | **16.4** | -4.3 |
+| Lake | 26.5 | 24.7 | -1.8 | 19.8 | -6.8 |
+| Night, machines | 30.6 | 25.5 | -5.1 | 21.4 | -9.2 |
+| Ruin | 19.2 | 17.5 | -1.8 | not measured | |
+
+- Per pass at `high`: shadows 4.6 -> 0.5 ms in the woodland (p95 5.9 -> 5.1: a frame that redraws cascade 0 costs what it did), smoke 4.1 -> 1.7 ms at night. The frame gains less than the passes, because the GPU used to run the vertex work of the main pass under the shadow pass.
+- **60 fps is not reached at `high`.** Bound: at render scale 0.25 the woodland's main pass still takes 4 to 5 ms, the vertex work of about 3.3 M triangles, which no change to the pixel shading can lower.
+- Simulation: `granular` p50 **23.5 -> 22.6 ms** (3 live pairs, median difference -0.4 ms: no real gain). In the one pair with a visible window the whole tick was 58.4 -> 59.6 ms, about 0.75x speed. The other pairs ran behind a locked screen, where the hydro waits for the GPU (79.2 -> 65.2 ms), so their whole-tick numbers do not stand for play.
+
 ---
 
 ## Known Open Loops & Future Candidates
+- **The simulation still runs at about 0.75x in the seed 1 survival world.** `granular` was thought to scan chunks that only others keep awake; those are 5 %. The rest is real: a landslide edits some 35 chunks in every tick, each edit wakes about 8 neighbours, and the memo of the scan is keyed on 3 x 3 x 13 chunks, so it rarely holds. The floor is about 2 ms a tick (14 M voxels on 8 cores) against 23 ms. Next design: scan only the columns whose inputs changed. Also worth asking why that slope never comes to rest.
+- **60 fps at `high` needs less geometry, not cheaper pixels:** culling hidden regions, or clusters with their own level of detail, for the 2.3 M terrain triangles in view.
+- **Harsh chunk LOD swaps, and cliffs that do not match between the voxel terrain and `far_mesh`:** a chunk changes its level (rings at 32 / 64 / 112 m) in one frame, and steep faces jump in outline where the far clipmap takes over. A later pass should dither or morph between the levels.
 - The waterline shading misses its 0.1 ms budget where a lake bed fills the view (+0.53 ms, see the `cw_render_smooth` README). Half of that is the larger terrain shader: a separate pass over the bed, or shading it in the water pass, would be the next design to try.
 - Waterline effects need the hydro grid: the Lab has none, so it shows no wet band, algae or caustics. Logs and plants in the water do not get them either.
 - Plants pushed aside by an actor use its current position for their previous one, so their motion vectors miss the actor's own movement.

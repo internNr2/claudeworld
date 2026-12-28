@@ -47,12 +47,34 @@ pub fn restore_animals(animals: &mut Animals, dir: &Path) -> bool {
     })
 }
 
+/// Says when the next save is due. It runs on every frame, whether or not that frame has the world.
+#[derive(Clone, Copy, Debug, Default)]
+struct SaveClock {
+    age_s: f64,
+}
+
+impl SaveClock {
+    fn advance(&mut self, dt_s: f64) {
+        self.age_s += dt_s;
+    }
+
+    /// Whether a save is due, which a frame that can ask for it takes. A late one does not move the
+    /// next, so the saves stay [`SAVE_EVERY_S`] apart in the mean.
+    fn take_due(&mut self) -> bool {
+        let due = self.age_s >= SAVE_EVERY_S;
+        if due {
+            self.age_s %= SAVE_EVERY_S;
+        }
+        due
+    }
+}
+
 /// Saves the plants and the animals of a world, now and then and at the end.
 pub struct NatureSaver {
     dir: PathBuf,
     plants: Option<PlantsHandle>,
     animals: Option<AnimalsHandle>,
-    age_s: f64,
+    clock: SaveClock,
     /// Asked for, and the tick that answers has not been seen yet.
     asked: bool,
     writer: Option<JoinHandle<()>>,
@@ -65,7 +87,7 @@ impl NatureSaver {
             dir: dir.to_path_buf(),
             plants,
             animals,
-            age_s: 0.0,
+            clock: SaveClock::default(),
             asked: false,
             writer: None,
         }
@@ -83,10 +105,11 @@ impl NatureSaver {
         self.asked = true;
     }
 
-    /// One frame that has the world: asks for a save when it is time, and hands the answer to the
-    /// writer.
-    pub fn frame(&mut self, lease: &Lease<'_>, dt_s: f64) {
-        self.age_s += dt_s;
+    /// One frame, with the world if it has it (most frames of a busy simulation do not): asks for a
+    /// save when it is time, and hands the answer to the writer.
+    pub fn frame(&mut self, lease: Option<&Lease<'_>>, dt_s: f64) {
+        self.clock.advance(dt_s);
+        let Some(lease) = lease else { return };
         if self.asked {
             // Between ticks both have answered or neither has.
             let Some(answer) = self.answer() else { return };
@@ -97,10 +120,8 @@ impl NatureSaver {
                 Ok(writer) => self.writer = Some(writer),
                 Err(e) => tracing::error!("cannot save the plants and animals: {e}"),
             }
-        } else if self.age_s >= SAVE_EVERY_S
-            && self.writer.as_ref().is_none_or(JoinHandle::is_finished)
+        } else if self.writer.as_ref().is_none_or(JoinHandle::is_finished) && self.clock.take_due()
         {
-            self.age_s = 0.0;
             self.ask(lease);
         }
     }
@@ -200,6 +221,28 @@ mod tests {
             );
         }
         (plants, animals)
+    }
+
+    #[test]
+    fn saves_are_a_minute_apart_when_one_frame_in_ten_has_the_world() {
+        let dt_s = 1.0 / 60.0;
+        let mut clock = SaveClock::default();
+        let mut saved_at_s = Vec::new();
+        for frame in 1..=36_100u32 {
+            clock.advance(dt_s);
+            if frame % 10 == 7 && clock.take_due() {
+                saved_at_s.push(f64::from(frame) * dt_s);
+            }
+        }
+        // Ten minutes, ten saves, each within the ten frames until the world is free.
+        assert_eq!(saved_at_s.len(), 10);
+        for (i, t) in (1u32..).zip(&saved_at_s) {
+            let late_s = t - f64::from(i) * SAVE_EVERY_S;
+            assert!(
+                (-1.0e-6..=10.0 * dt_s).contains(&late_s),
+                "save {i} at {t} s"
+            );
+        }
     }
 
     #[test]

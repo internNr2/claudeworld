@@ -92,8 +92,13 @@ fn emits(light: &PointLight) -> bool {
 
 /// Indices of the lights to shade: those that emit and whose sphere of reach touches `frustum`
 /// (camera-relative; `None` keeps every direction), nearest first, ties in input order, at most
-/// [`MAX_POINT_LIGHTS`].
-pub(crate) fn select(lights: &[PointLight], cam: DVec3, frustum: Option<&Frustum>) -> Vec<usize> {
+/// `most` (and [`MAX_POINT_LIGHTS`]).
+pub(crate) fn select(
+    lights: &[PointLight],
+    cam: DVec3,
+    frustum: Option<&Frustum>,
+    most: usize,
+) -> Vec<usize> {
     let mut picked: Vec<(f64, usize)> = lights
         .iter()
         .enumerate()
@@ -108,20 +113,21 @@ pub(crate) fn select(lights: &[PointLight], cam: DVec3, frustum: Option<&Frustum
         .collect();
     // Distance, then input index: the order never depends on anything but the inputs.
     picked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    picked.truncate(MAX_POINT_LIGHTS);
+    picked.truncate(most.min(MAX_POINT_LIGHTS));
     picked.into_iter().map(|(_, i)| i).collect()
 }
 
 /// Packs the lights [`select`] picks for the camera at `cam`, flickering at animation time
-/// `time_s`.
+/// `time_s`, at most `most` of them.
 pub(crate) fn pack(
     lights: &[PointLight],
     cam: DVec3,
     frustum: Option<&Frustum>,
     time_s: f32,
+    most: usize,
 ) -> PackedLights {
     let mut slots = [[0.0f32; 4]; LIGHT_SLOTS];
-    let picked = select(lights, cam, frustum);
+    let picked = select(lights, cam, frustum, most);
     for (k, &i) in picked.iter().enumerate() {
         let l = &lights[i];
         let rel = (DVec3::from_array(l.position_m) - cam).as_vec3();
@@ -202,7 +208,7 @@ mod tests {
             .map(|i| light(f64::from((i * 37) % 50) + 1.0, 2.0, 1.0))
             .collect();
         lights.push(light(-1.0, 2.0, 1.0));
-        let picked = select(&lights, DVec3::ZERO, None);
+        let picked = select(&lights, DVec3::ZERO, None, MAX_POINT_LIGHTS);
         assert_eq!(picked.len(), MAX_POINT_LIGHTS);
         let dist: Vec<f64> = picked
             .iter()
@@ -213,7 +219,7 @@ mod tests {
         // Equal distance keeps the input order: x = +1 comes before the later x = -1.
         assert_eq!(lights[picked[0]].position_m[0], 1.0);
         assert_eq!(lights[picked[1]].position_m[0], -1.0);
-        assert_eq!(picked, select(&lights, DVec3::ZERO, None));
+        assert_eq!(picked, select(&lights, DVec3::ZERO, None, MAX_POINT_LIGHTS));
     }
 
     #[test]
@@ -230,7 +236,10 @@ mod tests {
             nan,
             light(4.0, 3.0, 1.0),
         ];
-        assert_eq!(select(&lights, DVec3::ZERO, None), vec![5]);
+        assert_eq!(
+            select(&lights, DVec3::ZERO, None, MAX_POINT_LIGHTS),
+            vec![5]
+        );
     }
 
     #[test]
@@ -248,7 +257,10 @@ mod tests {
             ..light(0.0, radius_m, 1.0)
         };
         let lights = [at(-5.0, 2.0), at(20.0, 2.0), at(3.0, 4.0)];
-        assert_eq!(select(&lights, DVec3::ZERO, Some(&frustum)), vec![2, 0]);
+        assert_eq!(
+            select(&lights, DVec3::ZERO, Some(&frustum), MAX_POINT_LIGHTS),
+            vec![2, 0]
+        );
     }
 
     #[test]
@@ -259,7 +271,7 @@ mod tests {
             ..light(0.0, 16.0, 2.0)
         };
         let steady = PointLight { flicker: 0.0, ..l };
-        let packed = pack(&[steady], cam, None, 3.0);
+        let packed = pack(&[steady], cam, None, 3.0, MAX_POINT_LIGHTS);
         assert_eq!(packed.count, 1);
         assert_eq!(packed.slots[0], [1.5, -0.25, 3.125, 16.0]);
         assert_eq!(packed.slots[1], [2.0, 1.2, 0.6, 1.0 / 256.0]);

@@ -13,6 +13,8 @@ use bytemuck::{Pod, Zeroable};
 use cw_core::glam::DVec3;
 use cw_render::{WaterGrid, WaterState};
 
+use crate::quality::QualityPreset;
+
 const TERRAIN_WGSL: &str = include_str!("../assets/shaders/smooth_terrain.wgsl");
 const WATER_GRID_WGSL: &str = include_str!("../../../assets/shaders/water_grid.wgsl");
 const WATER_WGSL: &str = include_str!("../assets/shaders/smooth_water.wgsl");
@@ -99,6 +101,7 @@ impl WaterGpu {
         depth_format: wgpu::TextureFormat,
         samples: u32,
         frame_bgl: &wgpu::BindGroupLayout,
+        quality: QualityPreset,
     ) -> Self {
         let uniform_entry = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
@@ -196,7 +199,10 @@ impl WaterGpu {
                     entry: &str,
                     buffers: &[wgpu::VertexBufferLayout],
                     night_fx: bool| {
-            let constants = [("NIGHT_FX", if night_fx { 1.0 } else { 0.0 })];
+            let constants = [
+                ("NIGHT_FX", if night_fx { 1.0 } else { 0.0 }),
+                ("SSR_STEPS", f64::from(quality.reflection_steps())),
+            ];
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(pipeline_layout),

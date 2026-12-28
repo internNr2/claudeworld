@@ -1,7 +1,7 @@
 // Screen-space grounding, appended to smooth_terrain.wgsl (frame uniform, aerial perspective,
 // octahedral normals, IGN). Two fullscreen passes read what the opaque pass wrote:
 //   fs_gtao       half resolution ground-truth ambient occlusion (Jimenez et al. 2016): two
-//                 rotated slices of six steps per direction, rotated every frame so the temporal
+//                 rotated slices of six steps (at high quality) per direction, rotated every frame so the temporal
 //                 upscaler integrates the noise. Writes the visibility to an R8 target.
 //   fs_composite  full resolution: depth and normal aware upsample of the half-resolution GTAO,
 //                 a short screen-space contact shadow march towards the sun, then
@@ -19,14 +19,16 @@
 
 // Near plane of the camera: keep in sync with `NEAR_M` in renderer.rs.
 const GTAO_NEAR_M: f32 = 0.1;
-const GTAO_SLICES: i32 = 2;
-const GTAO_STEPS: i32 = 6;
+// Set per quality preset (quality.rs).
+override GTAO_SLICES: i32 = 2;
+override GTAO_STEPS: i32 = 6;
 const GTAO_PI: f32 = 3.14159265;
 // Pixels further than this show no occlusion at all.
 const GTAO_FADE_START_M: f32 = 120.0;
 const GTAO_FADE_END_M: f32 = 220.0;
 const CONTACT_LENGTH_M: f32 = 0.45;
-const CONTACT_STEPS: i32 = 12;
+// 0: no contact shadows.
+override CONTACT_STEPS: i32 = 12;
 const CONTACT_FADE_START_M: f32 = 40.0;
 const CONTACT_FADE_END_M: f32 = 60.0;
 
@@ -181,7 +183,7 @@ fn upsample_ao(ic: vec2<i32>, z: f32, n: vec3<f32>) -> f32 {
 // geometry in the depth buffer within the next 45 cm towards the sun.
 fn contact_vis(p: vec3<f32>, nv: vec3<f32>, z: f32, px: vec2<f32>) -> f32 {
     let sun_v = to_view(frame.sun.xyz);
-    if (frame.sun.y <= 0.0 || frame.sun.w <= 0.0 || dot(nv, sun_v) <= 0.02 || z >= CONTACT_FADE_END_M) {
+    if (CONTACT_STEPS == 0 || frame.sun.y <= 0.0 || frame.sun.w <= 0.0 || dot(nv, sun_v) <= 0.02 || z >= CONTACT_FADE_END_M) {
         return 1.0;
     }
     let size = vec2<i32>(frame.jitter.zw);
