@@ -10,7 +10,7 @@ use crate::machine_ops::{self, Hands};
 use crate::sim_industry::IndustryTool;
 use cw_core::coords::VoxelPos;
 use cw_core::glam::{DVec3, IVec3};
-use cw_data::{MachineRole, MaterialRegistry};
+use cw_data::{MachineRole, MaterialRegistry, MicroShape};
 use cw_sim::{SimEvent, VoxelBox};
 use cw_sim_chem::MachineId;
 use cw_voxel::{Voxel, VoxelWorld};
@@ -138,7 +138,16 @@ fn build_hut(
         floor + ROOF + 2,
         middle.z + HALF_WIDTH,
     );
-    let air = |v: Voxel| v.is_air();
+    // The walls take the place of grass and flowers, which would leave holes at their foot.
+    let free = |v: Voxel| {
+        v.is_air()
+            || registry.get(v.material()).is_some_and(|m| {
+                matches!(
+                    m.detail.micro_shape,
+                    MicroShape::Grass | MicroShape::Flower | MicroShape::Frond
+                )
+            })
+    };
     let mut placed = 0;
     for z in lo.z..hi.z {
         for y in lo.y..hi.y {
@@ -148,7 +157,7 @@ fn build_hut(
                 let up = y - floor;
                 let built = up >= ROOF || top.is_some_and(|top| up < top);
                 let pos = VoxelPos(at);
-                if built && air(world.get(pos)) && world.set(pos, voxel) {
+                if built && free(world.get(pos)) && world.set(pos, voxel) {
                     placed += 1;
                 }
             }

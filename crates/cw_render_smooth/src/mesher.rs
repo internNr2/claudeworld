@@ -13,8 +13,12 @@
 //! their shared cells and the seams are closed by construction. Level of detail `lod` meshes the
 //! same grid with cells of `2^lod` voxels (box-averaged density); boundary skirts hide the cracks
 //! between chunks of different levels.
+//!
+//! Architecture (placed voxels, [`MaterialTable::is_architectural`]) is not part of that surface:
+//! it is meshed as sharp greedy quads by `arch_mesher.rs` and appended to the same mesh.
 
 use crate::MesherKind;
+use crate::arch_mesher::{ArchCells, ArchTally, keep_quad, mesh_arch};
 use crate::sky_vis::{SkyProbe, ray_origin};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos};
@@ -38,10 +42,6 @@ const BLUR_MAX_LOD: u8 = 1;
 const ISO: [f32; 4] = [-0.17, -0.08, -0.07, -0.04];
 /// Regularisation of the Dual Contouring solve towards the mass point (cell units).
 const QEF_LAMBDA: f32 = 0.05;
-/// Least density of a cell that holds a sheet of placed voxels: the blur and the box average
-/// would erode a wall one voxel thick, a post or a single block to nothing. At this value a
-/// lone voxel keeps about its size and a thin wall is a fifth thicker than it is.
-const PLACED_DENSITY: f32 = 0.35;
 /// How far outside its cell (in cell units) a Dual Contouring vertex may move. The blurred
 /// field erodes convex corners by about half a voxel, so the sharp corner can sit just outside
 /// the active cell.
@@ -300,6 +300,13 @@ impl MaterialTable {
         self.get(i).solid || (v.is_placed() && self.placed_solid.get(i).copied().unwrap_or(false))
     }
 
+    /// Whether a voxel is architecture, meshed with sharp faces: a solid that was laid
+    /// ([`cw_voxel::PLACED_STATE_BIT`]) by a player or as part of a ruin.
+    #[inline]
+    pub fn is_architectural(&self, v: Voxel) -> bool {
+        v.is_placed() && self.is_solid(v)
+    }
+
     /// Whether the material is wood (tagged `wood`: trunks, stumps, logs).
     pub fn is_wood(&self, material_index: usize) -> bool {
         self.wood.get(material_index).copied().unwrap_or(false)
@@ -349,24 +356,27 @@ impl MaterialTable {
 
 /// Highest supported level of detail (`stride = 8` voxels, 80 cm cells).
 pub const MAX_LOD: u8 = 3;
+/// Number of levels of detail.
+pub(crate) const LOD_COUNT: usize = MAX_LOD as usize + 1;
 
 /// The sampled window: a padded grid of `n + 4` cells per axis around a chunk, each cell a box of
 /// `stride^3` voxels. At `lod = 0` a cell is one voxel.
-struct Window {
+pub(crate) struct Window {
     /// Cells per chunk edge (`32 / stride`).
-    n: i32,
+    pub(crate) n: i32,
     /// Edge of the padded grid (`n + 2 * HALO`).
-    g: usize,
+    pub(crate) g: usize,
     /// Voxels per cell edge.
-    stride: i32,
+    pub(crate) stride: i32,
     /// Whether the density is blurred before meshing (fine levels only).
     blur: bool,
-    /// Mean occupancy of every cell in `[-1, 1]` (`+1` solid, `-1` air), unblurred.
+    /// Mean occupancy of every cell in `[-1, 1]` (`+1` solid, `-1` air) by natural ground,
+    /// unblurred.
     density: Vec<f32>,
-    /// The (up to four) most common materials of the solid voxels of every cell.
+    /// The (up to four) most common materials of the natural solid voxels of every cell.
     mats: Vec<CellMats>,
-    /// Cells holding a sheet of placed voxels, whose density stays at [`PLACED_DENSITY`] or more.
-    placed: Vec<usize>,
+    /// The architecture, if the window holds any.
+    arch: Option<ArchCells>,
     any_solid: bool,
     any_air: bool,
 }
@@ -509,7 +519,7 @@ fn sample_window<W: VoxelRead + ?Sized>(
         blur: lod <= BLUR_MAX_LOD,
         density: vec![-1.0; g * g * g],
         mats: vec![CellMats::default(); g * g * g],
-        placed: Vec::new(),
+        arch: None,
         any_solid: false,
         any_air: false,
     };
@@ -524,7 +534,7 @@ fn sample_window<W: VoxelRead + ?Sized>(
                 let origin =
                     IVec3::new(sx as i32 - HALO, sy as i32 - HALO, sz as i32 - HALO) * stride;
                 let mut count = 0u32;
-                let mut placed = 0u32;
+                let mut tally = ArchTally::default();
                 // Distinct materials of the cell and their voxel counts (rare extras are dropped).
                 let mut acc = [(0usize, 0u16); 8];
                 let mut kinds = 0usize;
@@ -542,9 +552,14 @@ fn sample_window<W: VoxelRead + ?Sized>(
                                 continue;
                             }
                             let mut id = voxel.material().index();
-                            placed += u32::from(voxel.is_placed());
-                            // Ground cover above tints the ground it grows on.
                             let above = sampler.voxel(l + IVec3::Y);
+                            if table.is_architectural(voxel) {
+                                let open = above.is_some_and(|a| !table.is_solid(a));
+                                let weight = if open { skin_weight } else { 1 };
+                                tally.add(IVec3::new(dx, dy, dz), id_u8(id), weight);
+                                continue;
+                            }
+                            // Ground cover above tints the ground it grows on.
                             let cover = above
                                 .map(|a| a.material().index())
                                 .filter(|&a| table.get(a).cover);
@@ -576,16 +591,20 @@ fn sample_window<W: VoxelRead + ?Sized>(
                     }
                     w.mats[i] = cell;
                 }
-                // A wall one voxel thick puts `stride^2` voxels into a cell it crosses.
-                if placed >= (stride * stride) as u32 {
-                    w.placed.push(i);
-                    w.any_solid = true;
+                if !tally.is_empty() {
+                    w.arch
+                        .get_or_insert_with(|| ArchCells::new(g * g * g))
+                        .set(i, &tally);
                 }
-                w.any_solid |= w.density[i] >= 0.0;
-                w.any_air |= w.density[i] < 0.0;
             }
         }
     }
+    if let Some(arch) = &mut w.arch {
+        arch.resolve(&mut w.density, g, stride);
+        arch.extend_ground(&mut w.density, g);
+    }
+    w.any_solid = w.density.iter().any(|&d| d >= 0.0);
+    w.any_air = w.density.iter().any(|&d| d < 0.0);
     w
 }
 
@@ -970,11 +989,7 @@ pub fn mesh_chunk_lod<W: VoxelRead + ?Sized>(
     kind: MesherKind,
     lod: u8,
 ) -> ChunkMesh {
-    let lod = lod.min(MAX_LOD);
-    let mut mesh = mesh_chunk_lod_no_skirts(world, table, pos, kind, lod);
-    append_boundary_skirts(&mut mesh, 1usize << lod);
-    unify_triangle_materials(&mut mesh);
-    mesh
+    mesh_with_skirts(world, table, pos, kind, lod, None)
 }
 
 /// Gives the three vertices of every triangle the same four material ids.
@@ -1067,7 +1082,11 @@ pub(crate) fn mesh_chunk_lod_no_skirts<W: VoxelRead + ?Sized>(
 ) -> ChunkMesh {
     let window = sample_window(world, table, pos, lod, None);
     let mut sky = SkyProbe::new(world, table, pos);
-    mesh_window(&window, kind, lod, &mut sky)
+    let mut mesh = mesh_window(&window, kind, lod, &mut sky);
+    if let Some(arch) = &window.arch {
+        mesh_arch(&window, arch, lod, &mut sky, false, &mut mesh);
+    }
+    mesh
 }
 
 /// Like [`mesh_chunk_lod`], reading the voxels in `mask` as air.
@@ -1079,13 +1098,44 @@ pub fn mesh_chunk_lod_masked<W: VoxelRead + ?Sized>(
     lod: u8,
     mask: &CellMask,
 ) -> ChunkMesh {
+    mesh_with_skirts(world, table, pos, kind, lod, Some(mask))
+}
+
+/// The ground with its skirts, then the architecture with its caps.
+fn mesh_with_skirts<W: VoxelRead + ?Sized>(
+    world: &W,
+    table: &MaterialTable,
+    pos: ChunkPos,
+    kind: MesherKind,
+    lod: u8,
+    mask: Option<&CellMask>,
+) -> ChunkMesh {
     let lod = lod.min(MAX_LOD);
-    let window = sample_window(world, table, pos, lod, Some(mask));
+    let window = sample_window(world, table, pos, lod, mask);
     let mut sky = SkyProbe::new(world, table, pos);
     let mut mesh = mesh_window(&window, kind, lod, &mut sky);
     append_boundary_skirts(&mut mesh, 1usize << lod);
     unify_triangle_materials(&mut mesh);
+    if let Some(arch) = &window.arch {
+        mesh_arch(&window, arch, lod, &mut sky, true, &mut mesh);
+    }
     mesh
+}
+
+/// Removes the vertices no triangle uses, keeping the order of the others.
+fn drop_unused_vertices(mesh: &mut ChunkMesh) {
+    let mut moved = vec![u32::MAX; mesh.vertices.len()];
+    for &i in &mesh.indices {
+        moved[i as usize] = 0;
+    }
+    for (m, kept) in moved.iter_mut().filter(|m| **m == 0).zip(0..) {
+        *m = kept;
+    }
+    let mut used = moved.iter().map(|&m| m != u32::MAX);
+    mesh.vertices.retain(|_| used.next().unwrap_or(false));
+    for i in &mut mesh.indices {
+        *i = moved[*i as usize];
+    }
 }
 
 /// Hangs a skirt under every boundary edge of the mesh (an edge of exactly one triangle: the
@@ -1141,14 +1191,13 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8, sky: &mut SkyProbe<'_>) ->
     }
     let (n, g) = (w.n, w.g);
     let iso = ISO[usize::from(lod).min(ISO.len() - 1)];
-    let mut den = if w.blur {
+    let den = if w.blur {
         blurred_density(&w.density, g)
     } else {
         w.density.clone()
     };
-    for &i in &w.placed {
-        den[i] = den[i].max(PLACED_DENSITY);
-    }
+    // Walls shade the ground at their foot.
+    let occupied = w.arch.as_ref().map_or(&w.density, |a| &a.union);
     let cell_m = w.stride as f32 * VOXEL_SIZE_M;
     let cells = (n + 1) as usize;
     // Cell lower corner `c` (chunk-local, -1..=n-1) is grid index `c + HALO`.
@@ -1257,7 +1306,7 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8, sky: &mut SkyProbe<'_>) ->
                     mat_ids,
                     mat_weights,
                     ao: unorm16(vertex_ao(
-                        &w.density,
+                        occupied,
                         g,
                         Vec3::new(px as f32, py as f32, pz as f32) + pc,
                         normal,
@@ -1285,6 +1334,14 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8, sky: &mut SkyProbe<'_>) ->
                     };
                     if lo == (den[hi_idx] >= iso) {
                         continue;
+                    }
+                    if let Some(arch) = &w.arch {
+                        let below = IVec3::new(px as i32, py as i32, pz as i32);
+                        let above = below + IVec3::AXES[axis];
+                        let (inner, outer) = if lo { (below, above) } else { (above, below) };
+                        if !keep_quad(arch, &w.density, g, iso, inner, outer, axis) {
+                            continue;
+                        }
                     }
                     let e = |a: usize| {
                         let mut v = IVec3::ZERO;
@@ -1317,6 +1374,9 @@ fn mesh_window(w: &Window, kind: MesherKind, lod: u8, sky: &mut SkyProbe<'_>) ->
                 }
             }
         }
+    }
+    if w.arch.is_some() {
+        drop_unused_vertices(&mut mesh);
     }
     mesh
 }
@@ -1413,24 +1473,22 @@ mod tests {
         let mut w = empty_world();
         let (lo, hi) = (VoxelPos::new(40, 40, 45), VoxelPos::new(80, 60, 46));
         w.fill_box(lo, hi, Voxel::placed(MaterialId(wood as u16)));
-        // Every edge of the two halves together belongs to two triangles.
-        let mut edges = std::collections::BTreeMap::new();
+        // The rectangles of the two halves together cover the surface of the box exactly once.
+        let mut area = [0.0f32; 6];
         for cx in 1..=2 {
-            let pos = ChunkPos::new(cx, 1, 1);
-            let m = mesh_chunk(&w, &table, pos, MesherKind::SurfaceNets);
-            let key = |i: u32| {
-                let p = m.vertices[i as usize].pos;
-                let x = p[0] + cx as f32 * N as f32 * VOXEL_SIZE_M;
-                [x, p[1], p[2]].map(|c| (c * 1.0e4).round() as i32)
-            };
+            let m = mesh_chunk(&w, &table, ChunkPos::new(cx, 1, 1), MesherKind::SurfaceNets);
             for t in m.indices.chunks_exact(3) {
-                for k in 0..3 {
-                    let (a, b) = (key(t[k]), key(t[(k + 1) % 3]));
-                    *edges.entry((a.min(b), a.max(b))).or_insert(0) += 1;
-                }
+                let [a, b, c] = [t[0], t[1], t[2]].map(|i| m.vertices[i as usize]);
+                let p = |v: &Vertex| Vec3::from(v.pos) / VOXEL_SIZE_M;
+                let cross = (p(&b) - p(&a)).cross(p(&c) - p(&a));
+                let axis = (0..3).find(|&k| a.normal[k] != 0.0).expect("a normal");
+                assert!(cross.dot(Vec3::from(a.normal)) > 0.0, "faces outwards");
+                area[axis * 2 + usize::from(a.normal[axis] < 0.0)] += cross.length() / 2.0;
             }
         }
-        assert!(edges.len() > 1000 && edges.values().all(|&n| n == 2));
+        for (got, want) in area.into_iter().zip([20.0, 20.0, 40.0, 40.0, 800.0, 800.0]) {
+            assert!((got - want).abs() < 0.01 * want, "{got} for {want} faces");
+        }
     }
 
     fn table() -> MaterialTable {

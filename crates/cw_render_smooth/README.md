@@ -100,15 +100,30 @@ others lifted the ground by 0.24 / 0.49 / 0.03 / 0.00 voxels at level 0 / 1 / 2 
 and the RMS height change from level 2 to 1 falls from 0.64 to 0.38 voxels (test landscape of hills,
 ridges and a cliff). Blurring level 2 as well was tried and is worse (1.2 voxels): it flattens crests.
 
+**Sharp architecture (R18 Stage 1, `arch_mesher.rs`):** voxels with `PLACED_STATE_BIT` (what a player
+builds, and the ruins of `cw_worldgen`) are not part of the smooth surface. `sample_window` counts them
+apart from the natural ground, and `mesh_arch` appends greedy rectangles on their voxel faces to the
+same `ChunkMesh`, so pipelines, shadows, edits and LOD fades are shared.
+- *Merging:* faces of one plane with the same material and corner occlusion (3-neighbour corner AO; not
+  merged along an edge it changes on). A rectangle is halved while its interpolated `sky_vis` is off by
+  more than 0.06. Rectangles overlap by 0.3 mm in their plane against cracks at T-junctions.
+- *Foundations:* the outermost cells of a building take the density of the ground at their sides, so
+  the ground runs level into the wall; its parts hidden in the building are dropped, and walls keep
+  their faces below ground until two solid layers cover them. A test casts rays at the foot of a hut on
+  a slope and finds no gap.
+- *Levels of detail:* a cell of `2^lod` voxels is architecture if it is over half full or holds a sheet one
+  voxel thick; a thin part split between two cells goes to the fuller one. Cut faces ("caps") at chunk
+  borders close the gap to a neighbour of another level.
+- Logs of felled trees carry the mark too, so at rest they are drawn as blocks.
+
 **Instanced trees (Stage 2B):** `SmoothRenderer::set_trees(&[SmoothTreeInstance])` draws trees from
 0 to 900 m. Two archetypes (broadleaf, conifer) times three levels (under 90 m, 90 to 300 m, 300
 to 900 m) are built procedurally at startup (`trees::build_tree_mesh`) and drawn instanced: at most
 6 draw calls in the main pass, 4 per shadow cascade (levels 0 and 1 cast shadows). The vertex
 shader deforms the unit mesh per instance; `smooth_trees.wgsl` is appended to the terrain shader so
 trees share its lighting. In world mode `set_exclude_trees(registry, true)` leaves wood, foliage and
-berry voxels (by material tag) out of the terrain meshes, except voxels that were laid by hand
-(`Voxel::is_placed`): a hut of logs is meshed like any other solid. A cell with a placed solid keeps
-a density of at least `PLACED_DENSITY`, so walls and posts one voxel thick survive the blur. The main pass no longer uses MSAA
+berry voxels (by material tag) out of the terrain meshes, except voxels that were laid
+(`Voxel::is_placed`), which are architecture (see below). The main pass no longer uses MSAA
 (measured: about 1.3 ms of the main pass, not the 16 ms assumed).
 
 **Water, boxes, point lights (Stage 3A):** one transparent water pass (`smooth_water.wgsl`) runs

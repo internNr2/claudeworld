@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–16 complete, Round 17 (minimap and open sea) on `feat/r17-real-minimap-horizon` · **1,540 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–17 complete, Round 18 Stage 1 (sharp architecture) on `feat/r18-s1-sharp-arch-meshing` · **1,547 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -190,9 +190,27 @@ GPU frame, p50 in ms (AC power, 3200x1800 output, `--bench-gpu-headless`, 3 inte
 
 - **The last scene misses the budget of 0.05 ms.** The first version cost +0.26 ms there and +0.07 ms on a plain sky, because the longer shader slowed every pixel of the sky; hence the two half domes with a pipeline each.
 
+### Sharp Architecture (Round 18)
+**Stage 1: buildings with flat walls and square corners**
+- **What was built looks built:** everything a player lays and every ruin (`PLACED_STATE_BIT`, now on all stamped masonry) is drawn as flat rectangles on its voxel faces, with corner occlusion, in the same mesh and pipelines as the ground. Natural ground stays the same smooth surface (`arch_mesher.rs` in `cw_render_smooth`).
+- **Foundations close with the slope:** the ground runs on level into a wall and ends inside it; a test casts rays at the foot of a hut on a hillside and finds no gap.
+- **Far ruins keep their shape:** walls stay about as thick as they are at every level of detail, and windows no longer melt into round holes.
+- **Fewer triangles:** a flat wall takes less than an eighth of what it did.
+- The recorded chunk hashes did not change (their test world holds no ruin). The hut of `hearth_demo` now also stands where grass grew; the 10 cm holes it left there had been hidden by the smooth surface.
+
+GPU frame, p50 in ms (hillside above Porto Santo Stefano, AC power, 3200x1800 output, `--bench-gpu-headless`, 3 interleaved pairs; "change" is the median of the paired differences):
+
+| | Before | After | Change | Range of the pairs |
+|---|---|---|---|---|
+| Whole frame | 20.82 | 19.84 | **-1.10** | -1.58 to -0.38 |
+| Main pass | 14.36 | 13.82 | **-0.57** | -1.03 to -0.41 |
+
 ---
 
 ## Known Open Loops & Future Candidates
+- **Logs of felled trees carry the placed mark** and are now drawn as blocks once they lie still. A mark of their own would let them stay round.
+- **Ruins in chunks that were changed and saved before Round 18 carry no mark** and stay rounded; new worlds and untouched chunks are sharp.
+- The sandstone scan repeats visibly on large flat walls; before, the uneven surface hid it.
 - **Land still ends in a straight cut at the edge of a world**, and so does shallow water: the sea beyond is deep, so off a coast that crosses the edge the turquoise stops at a line. The sea beyond the edge has no ripples close by either. A real map also ends there.
 - The map has 3.9 m per pixel (1024 pixels for 4 km), so street names look a little soft in the near view of the minimap.
 - The sea bed of a fetched region is made up (the elevation tiles are flat at 0 m there), and so are most building heights. Footprints are the bounding boxes of the real ones, turned to the axes of the world.
