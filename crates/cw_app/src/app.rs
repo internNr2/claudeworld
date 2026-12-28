@@ -269,6 +269,8 @@ struct Game {
     ballistics_demo: Option<crate::ballistics_demo::BallisticsDemo>,
     /// `--set mech_demo=1`: the scripted machine before a broken wall.
     mech_demo: Option<crate::mech_demo::MechDemo>,
+    /// `--set earth2100_demo=1`: a guarded ruin with a perimeter alarm in extreme weather.
+    earth2100_demo: Option<crate::earth2100_demo::Earth2100Demo>,
     /// The hydro window (persistent worlds only).
     hydro: Option<HydroTool>,
     /// The atmosphere window (persistent worlds only).
@@ -996,6 +998,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || crate::hearth_demo::KEYS.contains(&key.as_str())
             || crate::ballistics_demo::KEYS.contains(&key.as_str())
             || crate::mech_demo::KEYS.contains(&key.as_str())
+            || crate::earth2100_demo::KEYS.contains(&key.as_str())
             || crate::workbench::KEYS.contains(&key.as_str())
             || crate::night_lights::KEYS.contains(&key.as_str())
             || crate::micro_world::KEYS.contains(&key.as_str())
@@ -1356,6 +1359,12 @@ impl Game {
                         &setup.plan,
                         spawn_ground,
                     );
+                    sim_animals::populate_ruins(
+                        &tool.handle,
+                        tool.registry(),
+                        &setup.source,
+                        spawn_ground,
+                    );
                 }
                 sim.add_subsystem(Box::new(subsystem))?;
                 Some(tool)
@@ -1455,6 +1464,7 @@ impl Game {
                 &opts.overrides,
             ),
             mech_demo: crate::mech_demo::MechDemo::from_overrides(&opts.overrides),
+            earth2100_demo: crate::earth2100_demo::Earth2100Demo::from_overrides(&opts.overrides),
             industry,
             hydro,
             atmos,
@@ -1769,6 +1779,7 @@ impl Game {
                 &opts.overrides,
             ),
             mech_demo: crate::mech_demo::MechDemo::from_overrides(&opts.overrides),
+            earth2100_demo: crate::earth2100_demo::Earth2100Demo::from_overrides(&opts.overrides),
             industry,
             hydro: None,
             atmos: None,
@@ -1836,6 +1847,12 @@ impl Game {
         {
             lease.emit(event);
         }
+    }
+
+    /// Whether the debug panel is open until F3 says otherwise: with a free camera, but not over
+    /// half of the `earth_2100` scene.
+    fn opens_debug(&self) -> bool {
+        self.player.is_fly() && self.earth2100_demo.is_none()
     }
 
     /// The game day that dates the pickings: the climate's (saved with the world), else the
@@ -2129,10 +2146,12 @@ impl Game {
 }
 
 /// A `--screenshot` run that keeps the egui windows (`--set shot_ui=1`; the sculpting demo has
-/// its strip on unless `shot_ui=0`).
+/// its strip and the `earth_2100` demo its weather badge on unless `shot_ui=0`).
 fn shot_ui(opts: &Options) -> bool {
     let value = |key| sim_hydro::override_value(&opts.overrides, key);
-    let on = value(SHOT_UI_KEY).or_else(|| value(crate::micro_sculpt::DEMO_KEY));
+    let on = value(SHOT_UI_KEY)
+        .or_else(|| value(crate::micro_sculpt::DEMO_KEY))
+        .or_else(|| value(crate::earth2100_demo::DEMO_KEY));
     opts.screenshot.is_some() && on.is_some_and(|v| v > 0.5)
 }
 
@@ -2890,6 +2909,9 @@ impl App {
             if let Some(demo) = game.industry_demo.as_ref() {
                 bend.extend_from_slice(demo.bend_actors());
             }
+            if let Some(demo) = game.earth2100_demo.as_ref() {
+                bend.extend_from_slice(demo.bend_actors());
+            }
             smooth.set_bend_actors(&bend);
         }
         if let Some(industry) = game.industry.as_ref() {
@@ -2972,6 +2994,27 @@ impl App {
                 &mut game.camera,
                 animals,
                 !game.player.is_fly(),
+                demo_dt_s,
+            );
+            if let Some(event) = built {
+                l.emit(event);
+            }
+        }
+        if let Some(l) = lease.as_mut()
+            && let Some(demo) = game.earth2100_demo.as_mut()
+            && let Some(animals) = game.animals.as_ref()
+            && game.session.as_ref().is_none_or(Session::settled)
+        {
+            let built = demo.frame(
+                l.world(),
+                &game.registry,
+                &mut game.camera,
+                crate::earth2100_demo::Actors {
+                    animals,
+                    climate: game.climate.as_ref().map(|c| &c.handle),
+                    micro: &mut game.micro,
+                    walking: !game.player.is_fly(),
+                },
                 demo_dt_s,
             );
             if let Some(event) = built {
@@ -3226,7 +3269,7 @@ impl App {
         let mut mesher_choice: Option<MesherKind> = None;
         let mut tier = game.renderer.smooth_mut().map(|s| s.tree_tier());
         let tier_before = tier;
-        let debug_open = (self.debug_open).unwrap_or_else(|| game.player.is_fly());
+        let debug_open = (self.debug_open).unwrap_or_else(|| game.opens_debug());
         let mut controls = cw_ui::ControlsOutput::default();
         let output = gfx.egui_ctx.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
@@ -3239,7 +3282,10 @@ impl App {
             game.wiring.hud(&ctx);
             if !sculpting {
                 game.build.hud(&ctx);
-                game.player.hud(&ctx, game.industry.as_mut(), self.pack_open);
+                let extreme = game.climate.as_ref().map(|c| c.handle.extreme());
+                let alert = extreme.and_then(crate::weather::alert);
+                let pack = self.pack_open;
+                game.player.hud(&ctx, game.industry.as_mut(), pack, alert);
                 let (hands, fire) = (game.player.hand_prompt(), game.player.roast_prompt());
                 let (machine, hands) = (game.build.line(), hands.as_deref());
                 if let Some(line) = game.prompt.line(machine, hands, fire.as_deref()) {
@@ -3706,7 +3752,10 @@ impl App {
                 .is_none_or(crate::industry_demo::IndustryDemo::shot_ready)
             && (game.hearth_demo.as_ref()).is_none_or(crate::hearth_demo::HearthDemo::shot_ready)
             && (game.ballistics_demo.as_ref()).is_none_or(|d| d.shot_ready(&game.ballistics))
-            && (game.mech_demo.as_ref()).is_none_or(crate::mech_demo::MechDemo::shot_ready);
+            && (game.mech_demo.as_ref()).is_none_or(crate::mech_demo::MechDemo::shot_ready)
+            && (game.earth2100_demo.as_ref()).is_none_or(|d| {
+                d.shot_ready(&game.micro, game.climate.as_ref().map(|c| &c.handle))
+            });
         let screenshot_ready = demo_ready
             && match (self.bench.as_ref(), game.session.as_ref()) {
                 // World benchmark: a frame of the flight (counted from the start of the flight).
@@ -4263,8 +4312,8 @@ impl App {
                 self.controls_open = true;
             }
             KeyCode::F3 => {
-                let fly = self.game.as_ref().is_some_and(|g| g.player.is_fly());
-                self.debug_open = Some(!self.debug_open.unwrap_or(fly));
+                let open = self.game.as_ref().is_some_and(Game::opens_debug);
+                self.debug_open = Some(!self.debug_open.unwrap_or(open));
             }
             KeyCode::Tab if self.pack_open => self.set_grab(true),
             KeyCode::Tab => {

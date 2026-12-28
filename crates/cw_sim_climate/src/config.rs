@@ -584,6 +584,8 @@ mod tests {
         assert!(then.storm.peak_mm_h_median > now.storm.peak_mm_h_median);
         let speed = |c: &ClimateConfig| c.wind.base_wind_m_s[0].hypot(c.wind.base_wind_m_s[1]);
         assert!(speed(&then) > speed(&now) && then.wind.max_wind_m_s > now.wind.max_wind_m_s);
+        assert!(then.extremes.severity_scale > now.extremes.severity_scale);
+        assert_eq!(then.extremes.heatwave, now.extremes.heatwave);
         // The clock is shared with the tools and the needs, which the pack leaves alone.
         assert_eq!(then.day_length_s, now.day_length_s);
         let wild = text.replace("offset_k: 4.5", "offset_k: 277.0");

@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–13 complete, Round 14 (60 fps and simulation sprint): Stages 1 and 2 merged, Stage 3 on `feat/r14-s3-superstorm-lightning-gtao` · **1,492 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–13 complete, Round 14 (60 fps and simulation sprint): Stages 1 to 3 merged, Stage 4 on `feat/r14-s4-earth2100-playable-vertical` · **1,501 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -135,6 +135,13 @@ GPU frame, p50 in ms (AC power, 3200x1800 output, `--bench-gpu-headless`, 3 inte
 - The budget of 0.3 ms holds except in the frames of a flash. The passes account for +0.04 ms (composite) and +0.03 ms (clouds) in the meadow, against a bound of about 0.03 and 0.02 ms.
 - **The cloud pass misses its 0.25 ms target:** 1.87 ms p50, of which 1.85 ms were there before this stage.
 
+**Stage 4: a playable `packs/earth_2100`**
+- **Machines guard the ruins:** `ruin_patrol_count` in `animals.ron` (default 0, so the bundled wilderness has none) posts them before the doorways within 400 m of a new world's start; 10 on seed 1. None stands where it could notice a player at the start.
+- **Extreme weather in the HUD:** a `Heatwave`, `Superstorm` or `Drought` pill above an intensity of 0.1. The pack's extremes run at `severity_scale: 1.3`.
+- **The sun of a heatwave costs water in the open:** the body sweats off what it absorbs; under a roof it does not.
+- **Salvage** names what went into the pack: `Salvaged 1.5 kg iron ingot, 0.6 kg copper`.
+- `--pack packs/earth_2100 --set earth2100_demo=1`: a ruin, a machine, a proximity sensor that sets off a beacon strobe, and a heatwave (`=2`: a superstorm).
+
 ---
 
 ## Known Open Loops & Future Candidates
@@ -148,8 +155,8 @@ GPU frame, p50 in ms (AC power, 3200x1800 output, `--bench-gpu-headless`, 3 inte
 - The waterline shading misses its 0.1 ms budget where a lake bed fills the view (+0.53 ms, see the `cw_render_smooth` README). Half of that is the larger terrain shader: a separate pass over the bed, or shading it in the water pass, would be the next design to try.
 - Waterline effects need the hydro grid: the Lab has none, so it shows no wet band, algae or caustics. Logs and plants in the water do not get them either.
 - Plants pushed aside by an actor use its current position for their previous one, so their motion vectors miss the actor's own movement.
-- Hostile machines only appear where a scene or the Lab spawns them: nothing places them at the ruins of a world yet. They notice the player by distance alone, also through walls.
+- Machines guard the ruins of **new** `earth_2100` worlds only, within 400 m of the start; older saves and ruins farther out have none. They notice the player by distance alone, also through walls.
+- The sun of a heatwave asks for a roof: the shade of trees and walls does not count. The heat of the air itself is as strong indoors unless the atmosphere cools it.
 - Projectile craters remove their mass from the world, and a thrown stone is gone (`ImpactKind::Voxel::carved_voxels` lists what was carved, for rubble later); falling debris is not hit by projectiles.
-- The extreme events have no place in the HUD and no section of their own in `packs/earth_2100/climate.ron` (it runs on the defaults of `ExtremesConfig`).
 - Wood laid before Round 11 Stage 5 carries no placed mark and stays invisible in the smooth renderer until it is laid again.
 - Expand `assets/data/` scientific catalog (more plant/tree species inspired by MIT `ProcThreeTree`, minerals/alloys, chemistry chains, fauna).

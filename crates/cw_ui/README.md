@@ -22,3 +22,5 @@ New panels (animals, industry) go here as a state struct, an output struct and a
 **Controls card.** `controls_card(ctx, &mut SoundSettings) -> ControlsOutput`: the key list, the buttons, and the sound row (volume slider, *Mute*); the row is disabled when `SoundSettings::available` is false. `cw_app` copies the settings from and to its audio engine.
 
 **Comforts (R11 stage 3).** `PlayerVitals::{sheltered, warmed}` show the pills `Sheltered` and `Warm` above the vitals; out in the open there are none.
+
+**Extreme weather (R14 stage 4).** `PlayerVitals::weather` (`WeatherAlert { event, intensity }`) adds a `Heatwave`, `Superstorm` or `Drought` pill while the intensity is above 0.1; `weather_badge` shows it without the vitals.

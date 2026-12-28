@@ -12,6 +12,7 @@ mod cloud_weather;
 mod crosshair;
 mod day_sun;
 mod dyn_demo;
+mod earth2100_demo;
 mod editing;
 mod far_trees;
 mod fell_demo;
@@ -150,7 +151,9 @@ claudeworld [options]
                              player pays its ammo_tag, see projectiles.ron); ballistics_demo=1 builds a wall of
                              stone and wood ahead of the camera and shoots at it; mech_demo=1 puts a hostile
                              machine before a broken wall ahead of the camera (2: stunned; with --survival it
-                             attacks)
+                             attacks); earth2100_demo=1 stands a ruin ahead of the camera with a patrolling
+                             machine, a proximity sensor that sets off a beacon strobe, and a heatwave
+                             (2: a superstorm); best with --pack packs/earth_2100
                              lightning_demo=1 holds a lightning strike ahead of the camera (add weather_rain=1 for the
                              storm; otherwise lightning comes with superstorms and rain over 0.65)
                              body: at a fire within 4 m C roasts food; weather_rain=0..1 also wets the player

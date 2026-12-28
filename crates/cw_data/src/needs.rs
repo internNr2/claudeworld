@@ -180,6 +180,10 @@ pub struct ExposureData {
     pub burning_voxel_area_m2: f32,
     /// Glow from which the body feels a fire, in W/m2.
     pub fire_felt_w_m2: f32,
+    /// Area of the body that catches the sun in the open, in m2.
+    pub sun_area_m2: f32,
+    /// Share of the sunlight on skin and clothes that is absorbed.
+    pub sun_absorptivity: f32,
     /// Height above the head up to which a roof shelters, in m.
     pub roof_reach_m: f32,
     /// Distance within which a wall shelters, in m.
@@ -422,6 +426,7 @@ impl NeedsData {
             ("exposure.burning_voxel_k", x.burning_voxel_k),
             ("exposure.burning_voxel_area_m2", x.burning_voxel_area_m2),
             ("exposure.fire_felt_w_m2", x.fire_felt_w_m2),
+            ("exposure.sun_area_m2", x.sun_area_m2),
             ("exposure.roof_reach_m", x.roof_reach_m),
             ("exposure.wall_reach_m", x.wall_reach_m),
         ] {
@@ -430,6 +435,7 @@ impl NeedsData {
         for (n, v) in [
             ("soaked_insulation_loss", x.soaked_insulation_loss),
             ("fire_drying_share", x.fire_drying_share),
+            ("sun_absorptivity", x.sun_absorptivity),
         ] {
             if !(0.0..1.0).contains(&v) {
                 return Err(format!("needs.exposure.{n} must be 0 to below 1, got {v}"));

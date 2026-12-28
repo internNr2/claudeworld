@@ -212,6 +212,26 @@ impl ExtremeSchedule {
         });
     }
 
+    /// Like [`ExtremeSchedule::force`], but the event is past its ramp in and at full intensity at
+    /// `now_s`: the weather jumps (scripted scenes).
+    pub fn force_underway(
+        &mut self,
+        now_s: f64,
+        kind: ExtremeKind,
+        intensity: f32,
+        duration_days: f32,
+    ) {
+        let before = self.forced.len();
+        self.force(now_s, kind, intensity, duration_days);
+        let ramp_s = self.cfg.ramp_days * self.day_length_s;
+        if let Some(e) = self.forced.get_mut(before) {
+            // At most half of an event is its ramp in.
+            let past_s = ramp_s.min(e.duration_s);
+            e.start_s -= past_s;
+            e.duration_s += past_s;
+        }
+    }
+
     /// The state at `t_s`. Forced events that are over are forgotten, so `t_s` must not go back.
     pub fn sample(&mut self, t_s: f64) -> ExtremeEventState {
         self.forced.retain(|e| e.end_s() > t_s);

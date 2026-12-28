@@ -1,0 +1,264 @@
+// Animal species of the data pack `earth_2100`: it replaces `assets/data/animals.ron`, which
+// explains the fields and names the sources. The species, their order (saves refer to it) and their
+// values are the same; what differs is marked "2100": machines still guard the ruins.
+(
+    species: [
+        (
+            // European rabbit, Oryctolagus cuniculus: small, fast breeder, flees everything.
+            name: "rabbit",
+            display_name: "Rabbit",
+            diet: Herbivore,
+            adult_mass_kg: 1.8,
+            max_health: 15.0, // health of wildlife: 12 per kg^(1/3)
+            birth_mass_kg: 0.05, // [Fe94]
+            max_age_days: 600.0, // 5 years of 120 game days
+            walk_speed_m_s: 1.5,
+            run_speed_m_s: 13.0, // [Gar82] chase speed
+            vision_radius_m: 25.0, // CHECK: wide-set eyes see all around, detection range assumed
+            flee_radius_m: 20.0,
+            basal_metabolic_rate_w: 5.3, // [Kl32]: 3.39 * 1.8^0.75
+            food_need_kg_per_day: 0.055, // dry matter, about 3 % of body mass [Nag87]
+            water_need_l_per_day: 0.2,
+            assimilation_efficiency: 0.6, // [Nag87] herbivore digestion 0.5 to 0.7
+            repro_min_energy_frac: 0.6,
+            repro_cooldown_days: 30.0, // gestation [Fe94]
+            litter_size: 5, // [Fe94] 3 to 7
+            prey_max_mass_kg: 0.0,
+            seeks_shrub_cover: true, // bolts for bramble, bracken and scrub, then freezes there
+            c_frac: 0.15, // [Ste02]
+            n_frac: 0.03,
+            p_frac: 0.007,
+            k_frac: 0.003,
+            body: (
+                length_m: 0.4,
+                width_m: 0.16,
+                height_m: 0.22,
+                body_color_srgb: (140, 116, 90),
+                accent_color_srgb: (235, 230, 220),
+            ),
+            anatomy: (
+                // Hunched, egg-shaped trunk on long folded hind legs; long ears, white scut.
+                body_length_m: 0.24,
+                shoulder_height_m: 0.17,
+                torso_radius_ratio: 0.26,
+                chest_depth_ratio: 0.27,
+                neck_length_ratio: 0.14,
+                neck_pitch_deg: 55.0,
+                head_length_ratio: 0.31,
+                snout_taper: 0.8,
+                ear_length_ratio: 1.25,
+                ear_width_ratio: 0.38,
+                ear_pitch_deg: 28.0,
+                ear_spread_deg: 10.0,
+                tail_length_ratio: 0.2,
+                tail_radius_ratio: 0.085,
+                tail_pitch_deg: 22.0,
+                leg_upper_ratio: 0.28,
+                leg_lower_ratio: 0.27,
+                leg_thickness_ratio: 0.13,
+                hind_leg_scale: 2.2,
+                antler_scale: 0.0,
+                coat_srgb: (132, 110, 86), // agouti grey-brown
+                belly_srgb: (212, 202, 186),
+                accent_srgb: (244, 240, 232), // the white scut
+                extremity_srgb: (58, 48, 40), // dark ear rims and nose
+                tail_accent: 1.0,
+                rump_patch: 0.0,
+                coat_roughness: 0.9,
+                gait: BoundHop,
+            ),
+        ),
+        (
+            // Red / fallow deer sized grazer and browser (a 70 kg hind or buck).
+            name: "deer",
+            display_name: "Deer",
+            diet: Herbivore,
+            adult_mass_kg: 70.0,
+            max_health: 50.0,
+            birth_mass_kg: 5.0, // [Ca87]
+            max_age_days: 1800.0, // 15 years of 120 game days
+            walk_speed_m_s: 1.4,
+            run_speed_m_s: 12.0, // [Gar82] sustained flight speed
+            vision_radius_m: 60.0, // CHECK: assumed detection range
+            flee_radius_m: 50.0,
+            basal_metabolic_rate_w: 81.7, // [Kl32]: 3.39 * 70^0.75
+            food_need_kg_per_day: 1.4, // dry matter, 2 % of body mass [Nag87]
+            water_need_l_per_day: 6.0,
+            assimilation_efficiency: 0.55, // [Nag87] ruminant digestion
+            repro_min_energy_frac: 0.7,
+            repro_cooldown_days: 120.0, // one calf per year [Ca87]
+            litter_size: 1,
+            prey_max_mass_kg: 0.0,
+            browses_shrubs: true, // [Ho89] intermediate feeder: grazes and browses shrubs and saplings
+            c_frac: 0.15,
+            n_frac: 0.03,
+            p_frac: 0.009, // heavier skeleton than a rabbit
+            k_frac: 0.003,
+            body: (
+                length_m: 1.5,
+                width_m: 0.4,
+                height_m: 1.0,
+                body_color_srgb: (150, 104, 66),
+                accent_color_srgb: (226, 214, 190),
+            ),
+            anatomy: (
+                // Deep chest, slim legs, long neck carried high; white rump patch and tail.
+                body_length_m: 1.0,
+                shoulder_height_m: 0.95,
+                torso_radius_ratio: 0.155,
+                chest_depth_ratio: 0.2,
+                neck_length_ratio: 0.5,
+                neck_pitch_deg: 52.0,
+                head_length_ratio: 0.36,
+                snout_taper: 0.42,
+                ear_length_ratio: 0.45,
+                ear_width_ratio: 0.5,
+                ear_pitch_deg: 12.0,
+                ear_spread_deg: 52.0,
+                tail_length_ratio: 0.15,
+                tail_radius_ratio: 0.032,
+                tail_pitch_deg: -62.0,
+                leg_upper_ratio: 0.39,
+                leg_lower_ratio: 0.38,
+                leg_thickness_ratio: 0.045,
+                hind_leg_scale: 1.08,
+                antler_scale: 1.5, // branching antlers on the bucks
+                coat_srgb: (136, 96, 64), // red-brown summer coat
+                belly_srgb: (216, 198, 172),
+                accent_srgb: (240, 234, 222), // rump patch and tail underside
+                extremity_srgb: (42, 34, 30), // hooves, nose, ear rims
+                tail_accent: 0.25,
+                rump_patch: 0.65,
+                coat_roughness: 0.8,
+                gait: Bound,
+            ),
+        ),
+        (
+            // Grey wolf, Canis lupus: hunts herbivores up to the size of a deer.
+            name: "wolf",
+            display_name: "Wolf",
+            diet: Predator,
+            adult_mass_kg: 40.0,
+            max_health: 41.0,
+            birth_mass_kg: 0.45, // [Me03]
+            max_age_days: 1560.0, // 13 years of 120 game days
+            walk_speed_m_s: 1.8,
+            run_speed_m_s: 17.0, // [Gar82] [Me03] bursts of 15 to 20 m/s
+            vision_radius_m: 80.0, // CHECK: assumed detection range, scent not modelled
+            flee_radius_m: 0.0, // an apex predator does not flee
+            basal_metabolic_rate_w: 53.9, // [Kl32]: 3.39 * 40^0.75
+            food_need_kg_per_day: 2.0, // fresh meat [Me03] 2 to 5 kg
+            water_need_l_per_day: 2.5,
+            assimilation_efficiency: 0.8, // [Nag87] carnivore digestion 0.8 to 0.9
+            repro_min_energy_frac: 0.6,
+            repro_cooldown_days: 60.0, // half-year breeding cadence for game-year dynamics
+            litter_size: 5, // [Me03] 4 to 6
+            prey_max_mass_kg: 80.0,
+            c_frac: 0.15,
+            n_frac: 0.03,
+            p_frac: 0.008,
+            k_frac: 0.003,
+            body: (
+                length_m: 1.2,
+                width_m: 0.3,
+                height_m: 0.8,
+                body_color_srgb: (110, 108, 104),
+                accent_color_srgb: (200, 196, 186),
+            ),
+            anatomy: (
+                // Narrow deep chest, long legs, wedge-shaped head with upright ears, bushy tail.
+                body_length_m: 0.95,
+                shoulder_height_m: 0.78,
+                torso_radius_ratio: 0.135,
+                chest_depth_ratio: 0.18,
+                neck_length_ratio: 0.3,
+                neck_pitch_deg: 30.0,
+                head_length_ratio: 0.32,
+                snout_taper: 0.4,
+                ear_length_ratio: 0.42,
+                ear_width_ratio: 0.62,
+                ear_pitch_deg: 2.0,
+                ear_spread_deg: 16.0,
+                tail_length_ratio: 0.48,
+                tail_radius_ratio: 0.05,
+                tail_pitch_deg: -55.0,
+                leg_upper_ratio: 0.38,
+                leg_lower_ratio: 0.37,
+                leg_thickness_ratio: 0.052,
+                hind_leg_scale: 1.0,
+                antler_scale: 0.0,
+                coat_srgb: (122, 116, 106), // grizzled grey
+                belly_srgb: (212, 204, 188),
+                accent_srgb: (214, 206, 190), // pale tail underside
+                extremity_srgb: (50, 46, 42), // nose, dark tail tip and ear backs
+                tail_accent: 0.0,
+                rump_patch: 0.0,
+                coat_roughness: 0.88,
+                gait: Trot,
+            ),
+        ),
+        (
+            // Autonomous patrol quadruped. Game design values (CHECK), sized after the 30 to 50 kg
+            // quadruped robots of the 2020s (0.6 to 0.8 m tall, 1.6 to 3.7 m/s) with room for a
+            // century of progress in speed and armour.
+            name: "stalker_hound",
+            display_name: "Stalker hound",
+            diet: Nothing,
+            adult_mass_kg: 48.0,
+            walk_speed_m_s: 1.6,
+            run_speed_m_s: 8.0, // faster than a sprinting player, slower than a wolf
+            vision_radius_m: 45.0,
+            flee_radius_m: 0.0,
+            mechanical: true,
+            hostile_to_player: true,
+            max_health: 120.0,
+            emp_stun_s: 7.0,
+            emissive_eye_srgb: Some((255, 50, 36)),
+            salvage_drops: [("iron_ingot", 1.5), ("copper", 0.6)],
+            detect_range_m: 32.0,
+            attack_range_m: 1.8,
+            attack_damage: 12.0,
+            attack_interval_s: 1.2,
+            patrol_radius_m: 24.0,
+            ruin_patrol_count: 1, // 2100: one at the entrance of every ruin near the start
+            body: (
+                length_m: 1.15,
+                width_m: 0.34,
+                height_m: 0.78,
+                body_color_srgb: (58, 62, 68),
+                accent_color_srgb: (96, 100, 106),
+            ),
+            anatomy: (
+                // Long low chassis on slim legs, wedge head carried forward, whip antenna tail.
+                body_length_m: 0.95,
+                shoulder_height_m: 0.76,
+                torso_radius_ratio: 0.14,
+                chest_depth_ratio: 0.15,
+                neck_length_ratio: 0.2,
+                neck_pitch_deg: 24.0,
+                head_length_ratio: 0.33,
+                snout_taper: 0.5,
+                ear_length_ratio: 0.42, // sensor fins
+                ear_width_ratio: 0.4,
+                ear_pitch_deg: 48.0,
+                ear_spread_deg: 14.0,
+                tail_length_ratio: 0.34,
+                tail_radius_ratio: 0.026,
+                tail_pitch_deg: 18.0,
+                leg_upper_ratio: 0.4,
+                leg_lower_ratio: 0.4,
+                leg_thickness_ratio: 0.062,
+                hind_leg_scale: 1.0,
+                antler_scale: 0.0,
+                coat_srgb: (74, 79, 86), // gunmetal armour
+                belly_srgb: (34, 36, 40), // dark joints and undercarriage
+                accent_srgb: (122, 126, 132), // bare plate edges
+                extremity_srgb: (24, 25, 28), // rubber feet, visor housing
+                tail_accent: 0.0,
+                rump_patch: 0.0,
+                coat_roughness: 0.32,
+                gait: Trot,
+            ),
+        ),
+    ],
+)

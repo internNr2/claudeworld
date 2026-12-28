@@ -23,6 +23,8 @@ const FEET: IVec3 = IVec3::new(128, GROUND, 128);
 const STORM: Weather = Weather {
     wind_m_s: 8.0,
     rain_mm_h: 10.0,
+    sun_w_m2: 0.0,
+    heatwave: 0.0,
 };
 
 struct Rig {
@@ -257,6 +259,60 @@ fn cover_keeps_the_rain_off_and_the_wind_out() {
         lost_in < 0.1 * lost_out,
         "outside {lost_out} K, in the hut {lost_in} K below the calm"
     );
+}
+
+#[test]
+fn the_sun_of_a_heatwave_costs_water_in_the_open_and_a_roof_saves_it() {
+    let hot_day = Weather {
+        wind_m_s: 1.0,
+        sun_w_m2: 900.0,
+        heatwave: 1.0,
+        ..Weather::default()
+    };
+    // 36 C, as on the plains of `earth_2100` in a heatwave.
+    let lost = |weather: Weather, roof: bool, air_k: f32| {
+        let mut r = rig(air_k);
+        if roof {
+            r.roof("oak_wood");
+        }
+        r.weather = weather;
+        r.run(30 * TICKS_PER_MIN);
+        let n = r.needs();
+        let sun_w = n.totals.sun_heat_j / 1800.0;
+        assert!(n.core_k < f64::from(r.params.data.heat.hyperthermia_k));
+        (
+            n.totals.vapour_produced_w as f64 / r.params.w_per_kg,
+            n.core_k,
+            sun_w,
+        )
+    };
+    let open = lost(hot_day, false, 309.15);
+    let shade = lost(hot_day, true, 309.15);
+    let ordinary = lost(
+        Weather {
+            heatwave: 0.0,
+            ..hot_day
+        },
+        false,
+        309.15,
+    );
+    assert!((30.0..150.0).contains(&open.2), "{} W of sun", open.2);
+    assert_eq!((shade.2, ordinary.2), (0.0, 0.0));
+    assert!(open.0 > 1.5 * shade.0, "{open:?} against {shade:?} kg");
+    assert!(open.0 > 1.5 * ordinary.0, "{open:?} against {ordinary:?}");
+    // Sweat carries the sun off again: it costs water, not (yet) health.
+    assert!((open.1 - shade.1).abs() < 0.1, "{open:?} {shade:?}");
+    // In cold air the same sun is welcome: it takes no sweat.
+    let cold = lost(hot_day, false, 278.15);
+    let cold_shade = lost(hot_day, true, 278.15);
+    assert!(cold.1 > cold_shade.1 && cold.0 < 1.05 * cold_shade.0);
+    // Half a heatwave burdens half as much.
+    let half = Weather {
+        heatwave: 0.5,
+        ..hot_day
+    };
+    let half = lost(half, false, 309.15);
+    assert!((half.2 / open.2 - 0.5).abs() < 1e-6);
 }
 
 #[test]

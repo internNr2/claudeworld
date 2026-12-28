@@ -672,8 +672,12 @@ impl Climate {
         for e in events {
             self.events.add_manual(e);
         }
-        for (kind, intensity, duration_days) in extremes {
-            self.extremes.force(now_s, kind, intensity, duration_days);
+        for (kind, intensity, duration_days, underway) in extremes {
+            if underway {
+                (self.extremes).force_underway(now_s, kind, intensity, duration_days);
+            } else {
+                self.extremes.force(now_s, kind, intensity, duration_days);
+            }
         }
         if let Some(f) = fixed {
             self.fixed_sea_level_k = f;

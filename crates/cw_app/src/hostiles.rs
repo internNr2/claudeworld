@@ -86,15 +86,15 @@ impl Fight {
             self.player.receive(material, mg);
             let what = self.materials.get(material);
             let what = what.map_or("scrap", |m| m.display_name.as_str());
-            parts.push(format!("{mass_kg:.1} kg of {}", what.to_lowercase()));
+            parts.push(format!("{mass_kg:.1} kg {}", what.to_lowercase()));
         }
         let name = self.name(wreck.species);
         let text = if parts.is_empty() {
             format!("{name} destroyed")
         } else {
-            format!("{name} destroyed: salvaged {}", parts.join(", "))
+            format!("Salvaged {}", parts.join(", "))
         };
-        tracing::info!(id = wreck.id.0, "{text}");
+        tracing::info!(id = wreck.id.0, name, "{text}");
         self.player.tell(text);
     }
 
@@ -109,6 +109,7 @@ impl Fight {
 mod tests {
     use super::*;
     use crate::ballistics::{BallisticsTool, SCRIPTED_SHOOTER, ScriptedShot};
+    use crate::micro_world::MicroWorldTool;
     use crate::survival::test_player;
     use cw_core::coords::VoxelPos;
     use cw_data::ProjectileRegistry;
@@ -224,8 +225,54 @@ mod tests {
         assert_eq!(rig.carried("copper"), 600_000);
         assert!(rig.animals.handle.take_salvage().is_empty());
         let player = rig.player.tool();
-        let told = player.notice().expect("a message").to_lowercase();
-        assert!(told.contains("salvaged 1.5 kg"), "{told}");
+        let told = player.notice().expect("a message");
+        assert_eq!(told, "Salvaged 1.5 kg iron ingot, 0.6 kg copper");
+    }
+
+    /// The perimeter alarm of `earth_2100`, from the machine that sets it off to its scrap.
+    #[test]
+    fn a_hound_sets_off_the_alarm_until_it_is_stunned_wrecked_and_salvaged() {
+        // Out of sight of the player.
+        let mut rig = Rig::new(DVec3::new(50.0, 0.0, 0.0));
+        let mut micro = MicroWorldTool::new(Arc::clone(&rig.materials), None, &[]);
+        let alarm = crate::earth2100_demo::place_alarm(
+            &mut micro,
+            &rig.materials,
+            DVec3::new(52.0, 0.0, 0.0),
+            DVec3::new(53.0, 0.0, 0.0),
+            0.0,
+        );
+        let alarm = alarm.expect("placed and wired");
+        // Watches for ten seconds: the brightest flash, and how often the strobe opened.
+        let watch = |rig: &Rig, micro: &mut MicroWorldTool| {
+            let (mut peak_lm, mut flashes, mut open) = (0.0f64, 0, false);
+            for _ in 0..600 {
+                micro.set_nearby_targets(&rig.animals.positions_m());
+                micro.step(None, 1.0 / 60.0);
+                let strobe = micro.world().device(alarm.strobe).expect("strobe");
+                peak_lm = peak_lm.max(strobe.reading().light_lm);
+                flashes += u32::from(strobe.tripped && !open);
+                open = strobe.tripped;
+            }
+            (peak_lm, flashes)
+        };
+        let (peak_lm, flashes) = watch(&rig, &mut micro);
+        assert!(peak_lm > 100.0 && flashes >= 2, "{peak_lm} lm, {flashes}");
+        // Stunned it still stands there: the alarm goes on.
+        rig.shoot("emp_bolt");
+        assert_eq!(rig.animals.stunned_ids().len(), 1);
+        assert!(watch(&rig, &mut micro).0 > 100.0);
+        for _ in 0..4 {
+            if !rig.animals.handle.hitboxes().is_empty() {
+                rig.shoot("kinetic_slug");
+            }
+        }
+        assert_eq!(rig.animals.handle.snapshot().stats.destroyed, 1);
+        assert_eq!(rig.carried("iron_ingot"), 1_500_000);
+        assert_eq!(rig.carried("copper"), 600_000);
+        // Nothing is near any more: after the last glow it stays dark.
+        watch(&rig, &mut micro);
+        assert_eq!(watch(&rig, &mut micro), (0.0, 0));
     }
 
     #[test]

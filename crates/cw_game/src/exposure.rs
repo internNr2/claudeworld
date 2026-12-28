@@ -33,6 +33,10 @@ pub struct Weather {
     pub wind_m_s: f32,
     /// Rain (no snow, which brushes off), mm/h.
     pub rain_mm_h: f32,
+    /// Sunlight on level ground, W/m2.
+    pub sun_w_m2: f32,
+    /// How intense a heatwave is, 0 (none) to 1.
+    pub heatwave: f32,
 }
 
 /// Something hot that is not made of voxels.
@@ -55,24 +59,32 @@ pub struct Exposure {
     pub rain_mm_h: f64,
     /// Glow of the fires around it, W per m2 of the side that faces them.
     pub glow_w_m2: f64,
+    /// Sunlight that burdens the body, W/m2: that of a heatwave, in the open.
+    pub sun_w_m2: f64,
     /// Share of the body under water.
     pub immersion: f64,
 }
 
 impl Exposure {
-    /// The `weather` that gets past a `shelter` of 0 to 1: under cover no rain, and wind in
-    /// proportion to the openness.
+    /// The `weather` that gets past a `shelter` of 0 to 1: under cover no rain and no sun, and wind
+    /// in proportion to the openness. The sun counts by the intensity of the heatwave: in ordinary
+    /// weather one is taken to dress and rest for it.
     pub fn new(weather: Weather, shelter: f32, glow_w_m2: f64, immersion: f32) -> Self {
-        let rain = if shelter > UNDER_COVER {
-            0.0
+        let (rain, sun) = if shelter > UNDER_COVER {
+            (0.0, 0.0)
         } else {
-            weather.rain_mm_h.max(0.0)
+            let heatwave = weather.heatwave.clamp(0.0, 1.0);
+            (
+                weather.rain_mm_h.max(0.0),
+                weather.sun_w_m2.max(0.0) * heatwave,
+            )
         };
         let open = 1.0 - shelter.clamp(0.0, 1.0);
         Self {
             wind_m_s: f64::from(weather.wind_m_s.max(0.0) * open),
             rain_mm_h: f64::from(rain),
             glow_w_m2,
+            sun_w_m2: f64::from(sun),
             immersion: f64::from(immersion.clamp(0.0, 1.0)),
         }
     }

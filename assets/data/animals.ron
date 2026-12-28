@@ -26,7 +26,8 @@
 // fleeing and hides there), browses_shrubs (feeds at the edge of browseable shrubs and saplings).
 // Machines (the `mechanical` flag, with the diet `Nothing`) leave out metabolism, reproduction and elements; they
 // patrol patrol_radius_m around their post. The wilderness places wildlife by diet (herbivores and
-// predators), so a machine only appears where a scene or the Lab spawns it by name.
+// predators), so a machine only appears where a scene or the Lab spawns it by name, or, with a
+// `ruin_patrol_count` (default 0), at the ruins near the start of a new world.
 (
     species: [
         (

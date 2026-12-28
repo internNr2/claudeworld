@@ -234,6 +234,11 @@ fn bad_machine_data_is_rejected() {
         ("diet: Predator", "diet: Nothing", "only a machine"),
         (
             "seeks_shrub_cover: true,",
+            "ruin_patrol_count: 1,",
+            "ruin_patrol_count",
+        ),
+        (
+            "seeks_shrub_cover: true,",
             "salvage_drops: [(\"copper\", 0.1)],",
             "only a machine",
         ),
