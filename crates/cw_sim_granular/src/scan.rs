@@ -1,18 +1,20 @@
 //! The per-chunk scan: finds unsupported voxels, sinking voxels, unstable slopes and failing
-//! cohesive faces in one chunk, from a read-only world. Results are proposals; they are applied
-//! serially in chunk order (see `lib.rs`).
+//! cohesive faces in the columns of one chunk, from a read-only world. Results are proposals; they
+//! are applied serially in chunk order (see `lib.rs`).
 
-use crate::props::{Class, FIELD_CAPACITY_SATURATION, Props, REMOLDED_STATE_BIT, Reader};
+use crate::props::{
+    Class, FIELD_CAPACITY_SATURATION, Props, REMOLDED_STATE_BIT, Reader, WATER_UNIT_WEIGHT_N_M3,
+};
 use crate::rules::{
-    CrestColumn, DIRS, MAX_FACE_DROP_CELLS, MIN_WATER_FRACTION, VoxelStrength, WEDGE_REACH_CELLS,
-    Wedge, find_slip, find_wedge_in, slide_target, unstable_dirs,
+    CrestColumn, DIRS, MIN_WATER_FRACTION, VoxelStrength, Wedge, find_slip, find_wedge_in,
+    slide_target, unstable_dirs,
 };
 use cw_core::consts::{BRICK_SIZE, CHUNK_SIZE, CHUNK_VOLUME, VOXEL_SIZE_M};
 use cw_core::coords::{ChunkPos, VoxelPos, chunk_brick_coords};
 use cw_core::glam::{IVec3, UVec3};
 use cw_core::rng::Pcg32;
 use cw_sim::{RootCohesion, SoilMoisture};
-use cw_voxel::{Brick, BrickArray, ChunkSlot, Voxel, VoxelWorld};
+use cw_voxel::{Brick, BrickArray, ChunkSlot, ColumnMask, Voxel, VoxelWorld};
 use std::cell::Cell;
 
 /// What a scan wants done in one chunk.
@@ -29,8 +31,8 @@ pub struct ChunkProposals {
     /// Whether anything is unstable here (even if a coin flip postponed it): the chunk must
     /// stay awake.
     pub busy: bool,
-    /// The scan was skipped because nothing it reads has changed since the last stable scan.
-    pub skipped: bool,
+    /// Columns that were scanned (0: nothing the chunk reads has changed and nothing was unstable).
+    pub scanned_columns: u32,
 }
 
 impl ChunkProposals {
@@ -115,8 +117,27 @@ pub(crate) fn has_granular(world: &VoxelWorld, props: &Props, pos: ChunkPos) -> 
     }
 }
 
-/// Copies a chunk that [`has_granular`] into the scratch arrays.
-fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) {
+/// Index of the stack of bricks that holds the chunk-local column `(x, z)`.
+#[inline]
+fn stack_index(x: i32, z: i32) -> i32 {
+    x / BRICK_SIZE + BRICKS_PER_AXIS * (z / BRICK_SIZE)
+}
+
+/// The brick stacks (bit [`stack_index`]) that hold a column of the mask.
+fn brick_stacks(columns: &ColumnMask) -> u16 {
+    let mut out = 0;
+    for (z, &row) in columns.0.iter().enumerate().filter(|(_, r)| **r != 0) {
+        for x in (0..CHUNK_SIZE).step_by(BRICK_SIZE as usize) {
+            if row >> x & 0xff != 0 {
+                out |= 1 << stack_index(x, z as i32);
+            }
+        }
+    }
+    out
+}
+
+/// Copies the brick stacks `stacks` of a chunk that [`has_granular`] into the scratch arrays.
+fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, stacks: u16, s: &mut Scratch) {
     match world.slot(pos) {
         None => {}
         Some(ChunkSlot::Uniform(v)) => {
@@ -128,6 +149,9 @@ fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) {
             let mut tmp: BrickArray = [Voxel::AIR; 512];
             for (bi, brick) in c.bricks() {
                 let b = chunk_brick_coords(bi).as_ivec3() * BRICK_SIZE;
+                if stacks >> stack_index(b.x, b.z) & 1 == 0 {
+                    continue;
+                }
                 if let Brick::Uniform(v) = brick {
                     // A single value: fill rows, no per-voxel lookups.
                     s.uniform[bi] = Some(*v);
@@ -159,72 +183,67 @@ fn load(world: &VoxelWorld, props: &Props, pos: ChunkPos, s: &mut Scratch) {
     }
 }
 
-/// Fingerprint of everything a scan of the chunk at `pos` can read, see [`scan_chunk_memo`].
-type InputKey = u128;
+/// The fields a scan reads besides the voxels.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Fields<'a> {
+    /// Soil moisture and surface water, `None` when all soil is dry.
+    pub moisture: Option<&'a dyn SoilMoisture>,
+    /// Root cohesion, `None` when there are no roots.
+    pub roots: Option<&'a dyn RootCohesion>,
+}
 
-/// Chunks below the scanned one that a scan can read: a face is measured down to
-/// `MAX_FACE_DROP_CELLS` voxels below its crest.
-const READ_CHUNKS_BELOW: i32 = (MAX_FACE_DROP_CELLS + CHUNK_SIZE - 1) / CHUNK_SIZE + 1;
-/// Chunks above the scanned one that a scan can read: the cell above an exposed voxel, the
-/// surface search of the slip test (9 voxels up) and the first cells of a failure plane.
-const READ_CHUNKS_ABOVE: i32 = 1;
-/// Voxels around the chunk (horizontally) that a scan can read: the face reach, which also
-/// covers the slope reach and the slip stencil.
-const READ_REACH_VOXELS: i32 = WEDGE_REACH_CELLS;
-
-/// A fingerprint of the world, the moisture and the roots as a scan of `pos` can see them: for the
-/// neighbourhood of chunks that it reads, the kind, the version and the replacement epoch of
-/// every slot, and the moisture and root fields over the columns it reads. Equal keys mean equal
-/// inputs (up to 64-bit hash collisions in the field signatures and 128-bit ones in the rest),
-/// so equal results. `None` if a field cannot fingerprint itself.
-fn input_key(
-    world: &VoxelWorld,
-    pos: ChunkPos,
-    moisture: Option<&dyn SoilMoisture>,
-    roots: Option<&dyn RootCohesion>,
-) -> Option<InputKey> {
-    let (mut a, mut b) = (0x9e37_79b9_7f4a_7c15u64, 0xc2b2_ae3d_27d4_eb4fu64);
-    let mut put = |x: u64| {
-        a = (a ^ x).wrapping_mul(0xff51_afd7_ed55_8ccd).rotate_left(23);
-        b = (b.rotate_left(17) ^ x.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-            .wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    };
-    put(world.slot_epoch());
-    put(u64::from(world.edits_need_loaded()));
-    for dy in -READ_CHUNKS_BELOW..=READ_CHUNKS_ABOVE {
-        for dz in -1..=1 {
-            for dx in -1..=1 {
-                let cp = ChunkPos::new(pos.0.x + dx, pos.0.y + dy, pos.0.z + dz);
-                put(match world.slot(cp) {
-                    None => 1,
-                    Some(ChunkSlot::Uniform(v)) => 2 | u64::from(v.raw()) << 8,
-                    Some(ChunkSlot::Mixed(c)) => 3 | c.version() << 8,
-                });
-            }
-        }
+impl Fields<'_> {
+    /// Whether there is any field.
+    pub(crate) fn any(&self) -> bool {
+        self.moisture.is_some() || self.roots.is_some()
     }
-    let o = pos.origin().0;
-    let m = match moisture {
-        None => 0,
-        Some(m) => m.columns_signature(
-            o.x - READ_REACH_VOXELS,
-            o.z - READ_REACH_VOXELS,
-            o.x + CHUNK_SIZE + READ_REACH_VOXELS,
-            o.z + CHUNK_SIZE + READ_REACH_VOXELS,
-        )?,
-    };
-    put(m);
-    let r = match roots {
-        None => 0,
-        Some(r) => r.columns_signature(
-            o.x - READ_REACH_VOXELS,
-            o.z - READ_REACH_VOXELS,
-            o.x + CHUNK_SIZE + READ_REACH_VOXELS,
-            o.z + CHUNK_SIZE + READ_REACH_VOXELS,
-        )?,
-    };
-    put(r);
-    Some(u128::from(a) << 64 | u128::from(b))
+
+    /// Whether there is a moisture field.
+    pub(crate) fn has_moisture(&self) -> bool {
+        self.moisture.is_some()
+    }
+
+    /// The roots in the column `(x, z)`: cohesion and depth, as bits.
+    pub(crate) fn root_key(&self, x: i32, z: i32) -> u64 {
+        self.roots.map_or(0, |r| {
+            u64::from(r.cohesion_pa_at_voxel(x, z).to_bits()) << 32
+                | u64::from(r.root_depth_m_at_voxel(x, z).to_bits())
+        })
+    }
+
+    /// Everything the scan of the column `(x, z)` reads from the moisture at that column, as one
+    /// value: equal values give equal scans.
+    pub(crate) fn soil_key(&self, x: i32, z: i32) -> u64 {
+        let s = moisture_at(self.moisture, IVec3::new(x, 0, z));
+        // Whether an exposed voxel lies under water depends on the whole voxels of the level.
+        let level = self
+            .moisture
+            .and_then(|m| m.water_surface_at_voxel(x, z))
+            .map_or(i32::MIN, |w| w.floor() as i32);
+        u64::from(s.to_bits()) << 32 | u64::from(level as u32)
+    }
+
+    /// What the face test reads of the water level over a toe column `(x, z)`: which soil layers
+    /// of a crest have their centre below the water (levels between two centres are the same).
+    pub(crate) fn water_key(&self, x: i32, z: i32) -> i64 {
+        self.moisture
+            .and_then(|m| m.water_surface_at_voxel(x, z))
+            .map_or(i64::MIN, |w| (0.5 - f64::from(w)).floor() as i64)
+    }
+}
+
+/// What a scan learned about the columns it looked at (see [`crate::columns`]).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ScanColumns {
+    /// Columns with something unstable.
+    pub hot: ColumnMask,
+    /// Columns with cohesive soil steeper than its angle of repose that holds.
+    pub steep: ColumnMask,
+    /// Columns whose wet slip test could fail if the soil were saturated: the only ones, with the
+    /// steep ones, whose scan depends on the moisture as long as nothing else changes.
+    pub slippery: ColumnMask,
+    /// Whether the chunk holds granular matter.
+    pub granular: bool,
 }
 
 /// Scans one chunk. `rng` is the chunk's stream for this tick; every random draw is made in
@@ -243,75 +262,47 @@ pub fn scan_chunk(
     moisture: Option<&dyn SoilMoisture>,
     roots: Option<&dyn RootCohesion>,
 ) -> ChunkProposals {
-    scan_impl(
+    let fields = Fields { moisture, roots };
+    let all = &ColumnMask::FULL;
+    scan_columns(
         world,
         props,
         pos,
+        all,
+        &ColumnMask::EMPTY,
         scratch,
         rng,
         slide_probability,
-        moisture,
-        roots,
-        None,
+        &fields,
     )
     .0
 }
 
-/// [`scan_chunk`] with a memo of the last stable scan. `stable_at` is the key returned by the
-/// previous scan of this chunk if that scan found nothing to do. When the inputs have not
-/// changed since (same key), the scan would again find nothing and draw no random numbers, so
-/// it is skipped and the empty result returned. The second value is the key of the inputs of
-/// this scan: store it (as `stable_at` of the next scan) only if the result is
-/// [stable](ChunkProposals::is_stable). `None` for chunks with no granular matter (nothing to
-/// remember) and when the moisture field cannot be fingerprinted.
+/// [`scan_chunk`] of the columns in `columns` only (in the same order), and what it learned
+/// about them. Those in `firm` are known not to slip however wet they are.
 #[allow(clippy::too_many_arguments)]
-pub fn scan_chunk_memo(
+pub(crate) fn scan_columns(
     world: &VoxelWorld,
     props: &Props,
     pos: ChunkPos,
+    columns: &ColumnMask,
+    firm: &ColumnMask,
     scratch: &mut Scratch,
     rng: &mut Pcg32,
     slide_probability: f32,
-    moisture: Option<&dyn SoilMoisture>,
-    roots: Option<&dyn RootCohesion>,
-    stable_at: Option<InputKey>,
-) -> (ChunkProposals, Option<InputKey>) {
-    scan_impl(
-        world,
-        props,
-        pos,
-        scratch,
-        rng,
-        slide_probability,
-        moisture,
-        roots,
-        Some(stable_at),
-    )
-}
-
-/// The scan; `memo` is `Some(stable_at)` when the inputs are to be fingerprinted.
-#[allow(clippy::too_many_arguments)]
-fn scan_impl(
-    world: &VoxelWorld,
-    props: &Props,
-    pos: ChunkPos,
-    scratch: &mut Scratch,
-    rng: &mut Pcg32,
-    slide_probability: f32,
-    moisture: Option<&dyn SoilMoisture>,
-    roots: Option<&dyn RootCohesion>,
-    memo: Option<Option<InputKey>>,
-) -> (ChunkProposals, Option<InputKey>) {
+    fields: &Fields<'_>,
+) -> (ChunkProposals, ScanColumns) {
     let mut out = ChunkProposals::default();
+    let mut found = ScanColumns::default();
     if !has_granular(world, props, pos) {
-        return (out, None);
+        return (out, found);
     }
-    let key = memo.and_then(|_| input_key(world, pos, moisture, roots));
-    if key.is_some() && key == memo.flatten() {
-        out.skipped = true;
-        return (out, key);
-    }
-    load(world, props, pos, scratch);
+    found.granular = true;
+    out.scanned_columns = columns.count();
+    let Fields { moisture, roots } = *fields;
+    // Only the brick stacks with a column to scan are decoded; the rest is read from the world.
+    let stacks = brick_stacks(columns);
+    load(world, props, pos, stacks, scratch);
     let origin = pos.origin().0;
     let cls = &scratch.cls;
     let vox = &scratch.vox;
@@ -319,7 +310,7 @@ fn scan_impl(
     let reader = Reader::new(world, props);
     let class_at = |p: IVec3| -> Class {
         let l = p - origin;
-        if in_chunk(l) {
+        if in_chunk(l) && stacks >> stack_index(l.x, l.z) & 1 != 0 {
             cls[idx(l.x, l.y, l.z)]
         } else {
             reader.class(p)
@@ -370,7 +361,7 @@ fn scan_impl(
     };
     let strength_at = |p: IVec3| -> Option<VoxelStrength> {
         let l = p - origin;
-        let v = if in_chunk(l) {
+        let v = if in_chunk(l) && stacks >> stack_index(l.x, l.z) & 1 != 0 {
             vox[idx(l.x, l.y, l.z)]
         } else {
             world.get(VoxelPos(p))
@@ -409,7 +400,14 @@ fn scan_impl(
         probability: slide_probability,
     };
     for z in 0..CHUNK_SIZE {
-        for x in 0..CHUNK_SIZE {
+        let mut row = columns.0[z as usize];
+        while row != 0 {
+            let x = row.trailing_zeros() as i32;
+            row &= row - 1;
+            let mut column = Column {
+                firm: firm.contains(x as usize, z as usize),
+                ..Column::default()
+            };
             let mut below = support_below(world, props, pos, x, z);
             let mut y = 0;
             while y < CHUNK_SIZE {
@@ -445,11 +443,11 @@ fn scan_impl(
                         match below {
                             Below::Falling => {
                                 out.falls.push((p, v));
-                                out.busy = true;
+                                column.hot = true;
                             }
                             Below::Liquid(d) if d < props.density_of(v.material()) => {
                                 out.sinks.push((p, v));
-                                out.busy = true;
+                                column.hot = true;
                                 below = Below::Support;
                             }
                             _ => {
@@ -471,6 +469,7 @@ fn scan_impl(
                                     v,
                                     &mut coin,
                                     &mut out,
+                                    &mut column,
                                 );
                             }
                         }
@@ -478,9 +477,32 @@ fn scan_impl(
                 }
                 y += 1;
             }
+            if column.hot {
+                out.busy = true;
+                found.hot.insert(x as usize, z as usize);
+            }
+            if column.steep {
+                found.steep.insert(x as usize, z as usize);
+            }
+            if column.slippery {
+                found.slippery.insert(x as usize, z as usize);
+            }
         }
     }
-    (out, key)
+    (out, found)
+}
+
+/// What the scan of one column found.
+#[derive(Default)]
+struct Column {
+    /// Known before the scan: the soil holds even saturated.
+    firm: bool,
+    /// Something is unstable.
+    hot: bool,
+    /// Cohesive soil steeper than its angle of repose holds.
+    steep: bool,
+    /// Soil that could slip if it were saturated.
+    slippery: bool,
 }
 
 /// What supports the grains of the column `(x, z)` (chunk-local) of chunk `pos`, looking at the
@@ -584,6 +606,7 @@ fn scan_exposed(
     v: Voxel,
     coin: &mut SlideCoin<'_>,
     out: &mut ChunkProposals,
+    column: &mut Column,
 ) {
     if class_at(p + IVec3::Y) != Class::Gas {
         return;
@@ -595,18 +618,33 @@ fn scan_exposed(
     // the surface water is hydrostatic (the buoyancy acts on the driving and the resisting
     // weight alike, there is no seepage force): it has no pore pressure slip, only the
     // friction rules and the face test with the saturated strength and the buoyant weight.
-    let submerged = water_surface_at(p).is_some_and(|w| w >= p.y as f32 + 1.0);
-    let saturation = saturation_at(p);
+    //
     // Only intact cohesive soil slips this way: debris that already moved (remolded) is governed
     // by the angle of repose, and re-testing it every tick while it stays wet would never end.
-    if g.is_cohesive(v.state())
-        && !submerged
-        && saturation > FIELD_CAPACITY_SATURATION + 0.5 * MIN_WATER_FRACTION as f32
-        && let Some(w) = find_slip(class_at, strength_at, p, saturation)
-    {
-        out.wedges.push(w);
-        out.busy = true;
-        return;
+    if !column.firm && g.is_cohesive(v.state()) {
+        // The factor of safety only falls as the soil soaks beyond field capacity: the pore
+        // pressure grows faster than the weight of the water, and the registry rejects soil that
+        // gains cohesion. What would hold saturated holds now.
+        let soaked = |q: IVec3| {
+            strength_at(q).map(|s| VoxelStrength {
+                cohesion_pa: s.submerged_cohesion_pa,
+                unit_weight_n_m3: s.buoyant_unit_weight_n_m3 + WATER_UNIT_WEIGHT_N_M3 as f32,
+                ..s
+            })
+        };
+        if find_slip(class_at, &soaked, p, 1.0).is_some() {
+            column.slippery = true;
+            let submerged = water_surface_at(p).is_some_and(|w| w >= p.y as f32 + 1.0);
+            let saturation = saturation_at(p);
+            if !submerged
+                && saturation > FIELD_CAPACITY_SATURATION + 0.5 * MIN_WATER_FRACTION as f32
+                && let Some(w) = find_slip(class_at, strength_at, p, saturation)
+            {
+                out.wedges.push(w);
+                column.hot = true;
+                return;
+            }
+        }
     }
     let mask = unstable_dirs(class_at, p, g);
     if mask == 0 {
@@ -615,6 +653,7 @@ fn scan_exposed(
     if g.is_cohesive(v.state()) {
         // Intact cohesive soil holds slopes steeper than its repose angle up to the critical
         // height; only axis-aligned faces are evaluated, a failure removes a whole wedge.
+        column.steep = true;
         crest.reset();
         for (i, &dir) in DIRS.iter().enumerate().take(4) {
             if mask & (1 << i) != 0
@@ -622,12 +661,12 @@ fn scan_exposed(
                     find_wedge_in(crest, class_at, strength_at, water_surface_at, p, dir)
             {
                 out.wedges.push(w);
-                out.busy = true;
+                column.hot = true;
             }
         }
         return;
     }
-    out.busy = true;
+    column.hot = true;
     let n = mask.count_ones();
     let pick = coin.rng.next_u32() % n;
     let flip = coin.rng.next_f32();

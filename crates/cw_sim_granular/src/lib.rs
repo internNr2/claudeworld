@@ -15,7 +15,9 @@
 //!    surface by the repose rule), one voxel per grain.
 //! 4. Every chunk that was woken for this subsystem and that it has not settled yet is scanned in
 //!    parallel from the read-only world ([`scan::scan_chunk`]), producing proposals: falls, sinks,
-//!    slides and failing wedges. Chunks that only other subsystems keep awake are not looked at.
+//!    slides and failing wedges. Only the columns that were unstable or whose inputs changed since
+//!    their last scan are looked at (the private `columns` module), which finds exactly what a scan
+//!    of all of them would. Chunks that only other subsystems keep awake are not looked at.
 //! 5. The proposals are validated and applied serially in sorted chunk order.
 //! 6. Chunks without anything unstable for a few ticks report themselves settled.
 //!
@@ -52,11 +54,13 @@
 //! stay where they are. Edits into unloaded chunks are blocked by the world, and the grain or
 //! voxel is kept and retried (nothing is lost).
 
+mod columns;
 pub mod grain;
 pub mod props;
 pub mod rules;
 pub mod scan;
 
+use columns::{ChunkColumns, ColumnTracker};
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, Vec3};
@@ -64,12 +68,13 @@ use cw_core::ids::MaterialId;
 use cw_sim::{
     InvariantReport, RootCohesion, SimContext, SimEvent, SoilMoisture, Subsystem, WakePolicy,
 };
-use cw_voxel::{Voxel, VoxelWorld};
+use cw_voxel::{ChunkEdit, ColumnMask, EditBox, Voxel, VoxelWorld};
 use grain::{Grain, Outcome, step_grain};
 use props::{Class, GRAVITY_M_S2, Props, REMOLDED_STATE_BIT, Reader};
 use rayon::prelude::*;
 use rules::unstable_dirs;
-use scan::{ChunkProposals, Scratch, scan_chunk_memo};
+use scan::{ChunkProposals, Fields, Scratch, scan_columns};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -101,6 +106,8 @@ const MOISTURE_SAMPLE_STEP: i32 = 4;
 /// Samples per chunk.
 const MOISTURE_SAMPLES: usize =
     ((cw_core::consts::CHUNK_SIZE / MOISTURE_SAMPLE_STEP) as usize).pow(2);
+/// Fewest grains worth a task of their own; fewer are stepped by the calling thread.
+const GRAINS_PER_TASK: usize = 256;
 /// Voxels a landing grain may roll down the surface in one tick.
 pub const ROLL_STEPS: usize = 3;
 /// Cells searched upwards for a free deposit cell when the landing cell is occupied.
@@ -147,9 +154,11 @@ pub struct GranularStats {
     pub scanned_chunks: u32,
     /// Of those, chunks with something unstable.
     pub busy_chunks: u32,
-    /// Of those, chunks whose scan was skipped because nothing it reads had changed since the
-    /// last scan found them stable.
+    /// Of those, chunks without a column to scan: nothing they read had changed since the last
+    /// scan found them stable.
     pub skipped_chunks: u32,
+    /// Voxel columns scanned (1024 make a chunk).
+    pub scanned_columns: u32,
     /// Time stepping and landing grains (ms).
     pub grain_ms: f64,
     /// Time scanning chunks (ms).
@@ -261,10 +270,12 @@ pub struct Granular {
     sources: Vec<PourSource>,
     next_source_id: u64,
     quiet: BTreeMap<ChunkPos, u8>,
-    /// Per chunk whose last scan found nothing to do: the fingerprint of what that scan read.
-    /// A pure memo (never part of the state hash): a scan whose inputs are unchanged would
-    /// find nothing again.
-    stable_at: BTreeMap<ChunkPos, u128>,
+    /// Which columns of the chunks have to be scanned again. A pure memo (never part of the state
+    /// hash): scanning every column would find the same.
+    columns: ColumnTracker,
+    /// Scan every column of every pending chunk (the reference the tests compare with).
+    #[cfg(test)]
+    scan_everything: bool,
     /// Per chunk that went to sleep with granular matter under roots: the summed root cohesion
     /// over its columns at that time. A sleeping chunk is not scanned, so the memo cannot see
     /// the roots rot; every [`ROOT_WATCH_TICKS`] the sum is taken again and a chunk whose roots
@@ -337,7 +348,9 @@ impl Granular {
             sources: Vec::new(),
             next_source_id: 0,
             quiet: BTreeMap::new(),
-            stable_at: BTreeMap::new(),
+            columns: ColumnTracker::default(),
+            #[cfg(test)]
+            scan_everything: false,
             root_watch: BTreeMap::new(),
             moisture_watch: BTreeMap::new(),
             ledger: Vec::new(),
@@ -476,9 +489,9 @@ impl Granular {
     }
 
     /// Deposits a grain that came to rest in `cell`, preferably at `hint` (the cell the parallel
-    /// pre-pass found against the world before this tick's deposits). Returns `false` if there
-    /// was no free cell or the world refused the edit; the grain then stays in flight and tries
-    /// again.
+    /// pre-pass found against the world before this tick's deposits). Returns where it went, or
+    /// `None` if there was no free cell or the world refused the edit; the grain then stays in
+    /// flight and tries again.
     fn deposit(
         ctx: &mut SimContext<'_>,
         props: &Props,
@@ -486,7 +499,7 @@ impl Granular {
         cell: IVec3,
         hint: Option<IVec3>,
         stats: &mut GranularStats,
-    ) -> bool {
+    ) -> Option<VoxelPos> {
         // The hinted cell, or the first free cell above it when an earlier grain of this tick
         // took it (grains of a falling column land in the same cell one after the other and
         // simply stack; the repose rule spreads the stack from the next tick on).
@@ -506,10 +519,8 @@ impl Granular {
             let reader = Reader::new(ctx.world, props);
             target = rest_cell(&reader, props, grain, cell, &mut rng);
         }
-        let Some(c) = target else {
-            return false;
-        };
-        ctx.world.set(VoxelPos(c), remold(grain.voxel))
+        let at = VoxelPos(target?);
+        ctx.world.set(at, remold(grain.voxel)).then_some(at)
     }
 }
 
@@ -644,6 +655,11 @@ fn apply(world: &mut VoxelWorld, props: &Props, prop: &ChunkProposals, sink: &mu
     }
 }
 
+thread_local! {
+    /// The arrays a scan decodes a chunk into, kept between chunks and ticks.
+    static SCRATCH: RefCell<Scratch> = RefCell::default();
+}
+
 #[inline]
 fn mix(h: u64, x: u64) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
@@ -662,6 +678,18 @@ impl Subsystem for Granular {
             // The rules read materials only (state bits are written by this subsystem, fill
             // levels of liquids do not matter to grains).
             on_value_changes: false,
+        }
+    }
+
+    fn note_edit(&mut self, chunk: ChunkPos, edit: &ChunkEdit) {
+        if let Some(props) = &self.props {
+            self.columns.note_edit(props, chunk, edit);
+        }
+    }
+
+    fn note_replaced(&mut self, chunk: ChunkPos) {
+        if let Some(props) = &self.props {
+            self.columns.note_replaced(props, chunk);
         }
     }
 
@@ -691,6 +719,7 @@ impl Subsystem for Granular {
             let world: &VoxelWorld = ctx.world;
             self.grains
                 .par_iter_mut()
+                .with_min_len(GRAINS_PER_TASK)
                 .map(|g| step_grain(world, &props, g, dt))
                 .collect()
         };
@@ -702,6 +731,7 @@ impl Subsystem for Granular {
             let grains = &self.grains;
             outcomes
                 .par_iter()
+                .with_min_len(GRAINS_PER_TASK)
                 .enumerate()
                 .map(|(i, o)| match *o {
                     Outcome::Landed(cell) => {
@@ -715,10 +745,18 @@ impl Subsystem for Granular {
         };
         let old = std::mem::take(&mut self.grains);
         let mut kept = Vec::with_capacity(old.len());
+        // The scan of this tick already sees the landings, the edit log only reports them after it.
+        let mut landings: BTreeMap<ChunkPos, (EditBox, ColumnMask)> = BTreeMap::new();
         for ((g, o), hint) in old.into_iter().zip(outcomes).zip(hints) {
             match o {
                 Outcome::Landed(cell) => {
-                    if Self::deposit(ctx, &props, &g, cell, hint, &mut self.stats) {
+                    if let Some(at) = Self::deposit(ctx, &props, &g, cell, hint, &mut self.stats) {
+                        let voxel = EditBox::voxel(at.local_in_chunk());
+                        let (b, columns) = landings
+                            .entry(at.chunk())
+                            .or_insert((voxel, ColumnMask::EMPTY));
+                        *b = b.union(voxel);
+                        columns.insert_box(&voxel);
                         ledger_entry(&mut self.ledger, g.voxel.material())[1] += 1;
                         self.stats.landed_voxels += 1;
                     } else {
@@ -729,6 +767,10 @@ impl Subsystem for Granular {
                 }
                 Outcome::Moving => kept.push(g),
             }
+        }
+        for (chunk, (b, columns)) in &landings {
+            let opened = &ColumnMask::EMPTY;
+            self.columns.mark(&props, *chunk, b, columns, opened);
         }
         // New grains appended by `spawn` were stepped above; keep creation order.
         self.grains = kept;
@@ -805,47 +847,58 @@ impl Subsystem for Granular {
         } else {
             self.moisture_watch.clear();
         }
-        let results: Vec<(ChunkProposals, Option<u128>)> = {
+        // Take the records of the chunks out, scan the columns that need it, put them back.
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let mut records: Vec<Box<ChunkColumns>> =
+            chunks.iter().map(|&c| self.columns.check_out(c)).collect();
+        #[cfg(test)]
+        if self.scan_everything {
+            records.iter_mut().for_each(|r| r.mark_all());
+        }
+        let results: Vec<ChunkProposals> = {
             let shared_ctx: &SimContext<'_> = ctx;
-            let field = moisture.as_deref();
-            let root_field = roots.as_deref();
-            let stable_at = &self.stable_at;
+            let fields = Fields {
+                moisture: moisture.as_deref(),
+                roots: roots.as_deref(),
+            };
             chunks
                 .par_iter()
-                .map_init(Scratch::default, |scratch, &c| {
-                    let mut rng = shared_ctx.chunk_rng(c);
-                    scan_chunk_memo(
-                        shared_ctx.world,
-                        &props,
-                        c,
-                        scratch,
-                        &mut rng,
-                        p_move,
-                        field,
-                        root_field,
-                        stable_at.get(&c).copied(),
-                    )
+                .zip(&mut records)
+                .map(|(&c, record)| {
+                    let columns: ColumnMask = record.take(&fields, c);
+                    if columns.is_empty() {
+                        return ChunkProposals::default();
+                    }
+                    let (out, found) = SCRATCH.with_borrow_mut(|scratch| {
+                        scan_columns(
+                            shared_ctx.world,
+                            &props,
+                            c,
+                            &columns,
+                            &record.firm(),
+                            scratch,
+                            &mut shared_ctx.chunk_rng(c),
+                            p_move,
+                            &fields,
+                        )
+                    });
+                    record.store(&columns, &found, &fields, c);
+                    out
                 })
                 .collect()
         };
+        for (&c, record) in chunks.iter().zip(records) {
+            self.columns.check_in(c, record);
+        }
         self.stats.scan_ms = t1.elapsed().as_secs_f64() * 1e3;
 
         // Apply serially in chunk order, then update the sleep counters.
         let t2 = Instant::now();
         self.stats.scanned_chunks = chunks.len() as u32;
         self.quiet.retain(|c, _| chunks.binary_search(c).is_ok());
-        self.stable_at
-            .retain(|c, _| chunks.binary_search(c).is_ok());
-        for (c, (r, key)) in chunks.iter().zip(&results) {
-            match key {
-                Some(k) if r.is_stable() => {
-                    self.stable_at.insert(*c, *k);
-                }
-                _ => {
-                    self.stable_at.remove(c);
-                }
-            }
-            self.stats.skipped_chunks += u32::from(r.skipped);
+        for (c, r) in chunks.iter().zip(&results) {
+            self.stats.skipped_chunks += u32::from(r.scanned_columns == 0);
+            self.stats.scanned_columns += r.scanned_columns;
             let mut sink = Sink {
                 grains: &mut self.grains,
                 next_grain_id: &mut self.next_grain_id,

@@ -6,7 +6,7 @@ Granular matter (PLAN section 5, subsystem 1): sand, gravel, soils and snow sett
 - `Granular` (`cw_sim::Subsystem`, rate divisor 1): `new()`, `handle()` (take before boxing), `stats()`, `grain_count()`, `grain_counts()`, `poured_counts()`.
 - `GranularHandle` (cheap, thread-safe): `stats() -> GranularStats` (grains, moved / released / landed voxels, wedge failures, chunks scanned and busy, phase times), `grains() -> Arc<Vec<GrainView>>` (position, velocity, material of every grain at the end of the last tick; the first call enables publishing).
 - Pouring is driven by `cw_sim::SimEvent::PourStream { x_mm, y_mm, z_mm, material, rate_g_s, duration_ticks }` (player tool, scripts): grains are released at the mass flow, jittered inside one voxel and at a random moment of the tick.
-- `props` (material classes, `Culmann` and Rankine critical heights), `rules` (slope test, slide target, wedge), `grain` (`step_grain`), `scan` (`scan_chunk`, `scan_chunk_memo`): public so tests and tools can use the pure parts.
+- `props` (material classes, `Culmann` and Rankine critical heights), `rules` (slope test, slide target, wedge), `grain` (`step_grain`), `scan` (`scan_chunk`): public so tests and tools can use the pure parts.
 
 **Model** (details and sources in the crate docs)
 - **Settling.** An exposed voxel slides when, for some run `k <= 10` voxels in one of 8 directions, the surface falls by more than `ceil(k * run * tan(phi))` voxels. Discrete error below one voxel over the reach: measured pile angles are 33.8 deg (data 34, sand) and 36.5 deg (data 38, gravel). An unstable voxel moves one voxel with probability `sqrt(g h) dt / d` = 0.7 per tick (`h` = 2 voxels, thin-layer granular front speed), so a 4 m sand column collapses in about 8 s.
@@ -37,14 +37,24 @@ on the layer under an exposed voxel (at most 1 m, depth averages as for wedges),
 
 ## M5 task P2: scan cost
 
-`rules::CrestColumn` shares lazily built strength sums between the directions tested at a crest voxel (no allocation). `scan::scan_chunk_memo` skips a chunk whose last scan was stable when nothing it reads has changed: the key is the kind, `Chunk::version` and `VoxelWorld::slot_epoch` of the 3 x 3 x 13 chunks around it plus `SoilMoisture::columns_signature` of the columns within 32 voxels (a field without a signature is never cached). It is a pure memo: results are identical with and without it (`GranularStats::skipped_chunks` counts the skips).
+`rules::CrestColumn` shares lazily built strength sums between the directions tested at a crest voxel (no allocation). (The per-chunk memo of this milestone is replaced by the dirty columns below.)
 
 ## M7a task D: root cohesion
 
-`GranularHandle::set_root_cohesion` / `Granular::set_root_cohesion` take a `RootCohesion`. The scan adds its cohesion to the intact cohesive soil voxels (dry and submerged) when they lie within the root depth of the surface (depth <= 0: every depth); cohesionless grains and already failed voxels get nothing. `columns_signature` of the field is part of the scan memo key (a field without one is never cached), so the memo stays a pure memo. Settled chunks never rescan by themselves, so a `root_watch` list (checked every 20 ticks) wakes a chunk whose root sum dropped by 10 % or more: a rooted slope that holds comes down once the roots have decayed (`tests/granular.rs`, `roots_hold_a_saturated_slope_until_they_decay`). The public `scan_chunk` and `scan_chunk_memo` take an extra `roots: Option<&dyn RootCohesion>`.
+`GranularHandle::set_root_cohesion` / `Granular::set_root_cohesion` take a `RootCohesion`. The scan adds its cohesion to the intact cohesive soil voxels (dry and submerged) when they lie within the root depth of the surface (depth <= 0: every depth); cohesionless grains and already failed voxels get nothing. Settled chunks never rescan by themselves, so a `root_watch` list (checked every 20 ticks) wakes a chunk whose root sum dropped by 10 % or more: a rooted slope that holds comes down once the roots have decayed (`tests/granular.rs`, `roots_hold_a_saturated_slope_until_they_decay`). The public `scan_chunk` takes an extra `roots: Option<&dyn RootCohesion>`.
 
 ## Round 14: what is scanned
 
 Only chunks that were woken for this subsystem and that it has not settled yet (`SimContext::pending_chunks`) are scanned, not every chunk that some subsystem keeps awake. What changes the inputs of a scan wakes the chunk: edits of a material within the wake reach (also across chunk borders), jumps of the moisture (the hydro) and two watch lists for slow changes, `root_watch` and `moisture_watch` (the saturation of a chunk's columns when it went to sleep, compared every 20 ticks; a rise of 0.1 in soil wetter than field capacity wakes it).
 
-In the seed 1 survival world this leaves out only about 5 % of the scans: some 35 chunks slide in every tick, and each edit wakes about 8 neighbours for this subsystem. The memo rarely helps there, because an edit anywhere in the 3 x 3 x 13 chunks around a chunk changes its key. Scanning only the columns whose inputs changed is the open next step.
+## Round 14 stage 2: dirty columns
+
+The scan of a voxel column is a pure function of the voxels, moisture and roots around it, plus random draws made only for unstable voxels in scan order. So scanning, in the same order, only the columns that could give another answer than last time is **bit-identical** to scanning everything (`columns.rs`; the test compares the two after every tick, on 1, 5 and 8 threads, with and without weather). Per chunk (`ColumnTracker`) it keeps which columns are
+
+- *dirty*: a voxel they read changed (edits of any subsystem through `Subsystem::note_edit`, streamed chunks through `note_replaced`, own landings at once). Only a cell that *opens to air* can make a slope unstable, along the 8 rays of 10 voxels; one that is filled matters only to the slip stencil and the support above it;
+- *hot*: unstable at the last scan;
+- *steep* or *slippery*: cohesive soil steeper than its angle of repose, or that would slip if it were saturated. Only these depend on the moisture and on faces far away (up to 32 columns).
+
+A settled slope scans no column at all; a neighbour chunk is woken only if a changed *column* lies within reach of its border (`ChunkEdit::material_neighbour_offsets`). `GranularStats::scanned_columns` counts the work.
+
+**The slope in the seed 1 world that never settles** is not an oscillation: 53,545 slides in 500 ticks go downhill, only 78 pairs of them reverse. Without the river nothing moves at all, without river erosion it dies out: the channel keeps undercutting its banks and they keep failing. That is the physics asked for, so it is not damped.

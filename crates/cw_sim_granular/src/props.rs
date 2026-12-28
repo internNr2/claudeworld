@@ -145,6 +145,8 @@ pub struct Props {
     class: Vec<Class>,
     density: Vec<f32>,
     granular: Vec<Option<GranularProps>>,
+    max_allowed_drop: i32,
+    air_is_only_gas: bool,
 }
 
 impl Props {
@@ -185,11 +187,32 @@ impl Props {
                 class[i] = Class::Solid;
             }
         }
+        let air_is_only_gas = registry
+            .iter()
+            .all(|(id, m)| m.phase != Phase::Gas || Voxel::from_material(id).is_air());
+        let max_allowed_drop = granular
+            .iter()
+            .flatten()
+            .flat_map(|g| g.rule.allowed.iter().flatten().copied())
+            .max()
+            .unwrap_or(0);
         Self {
             class,
             density,
             granular,
+            max_allowed_drop,
+            air_is_only_gas,
         }
+    }
+
+    /// The deepest drop (voxels) that the slope test of any material looks at.
+    pub fn max_allowed_drop(&self) -> i32 {
+        self.max_allowed_drop
+    }
+
+    /// Whether a cell can only become gas by becoming air.
+    pub(crate) fn air_is_only_gas(&self) -> bool {
+        self.air_is_only_gas
     }
 
     /// The class of a voxel (ids outside the registry are solid).
@@ -231,13 +254,17 @@ impl Props {
     }
 }
 
-/// Cell classifier over a world that remembers the last chunk it looked up: neighbourhood
-/// queries (slope tests, sweeps) hit the same chunk many times in a row. One per thread and
-/// task; not `Sync`.
+/// A chunk that was looked up and what the world holds there.
+type SeenChunk<'a> = (ChunkPos, Option<&'a ChunkSlot>);
+
+/// Cell classifier over a world that remembers the chunks it looked up: neighbourhood queries
+/// (slope tests, sweeps) hit the same few chunks many times in a row. One per thread and task; not
+/// `Sync`.
 pub struct Reader<'a> {
     world: &'a VoxelWorld,
     props: &'a Props,
-    last: Cell<Option<(ChunkPos, Option<&'a ChunkSlot>)>>,
+    /// One place per parity of the chunk coordinates: neighbours never displace each other.
+    seen: [Cell<Option<SeenChunk<'a>>>; 8],
 }
 
 impl<'a> Reader<'a> {
@@ -246,7 +273,7 @@ impl<'a> Reader<'a> {
         Self {
             world,
             props,
-            last: Cell::new(None),
+            seen: Default::default(),
         }
     }
 
@@ -258,11 +285,12 @@ impl<'a> Reader<'a> {
             return Class::Solid;
         }
         let cp = vp.chunk();
-        let slot = match self.last.get() {
+        let seen = &self.seen[((cp.0.x & 1) | (cp.0.y & 1) << 1 | (cp.0.z & 1) << 2) as usize];
+        let slot = match seen.get() {
             Some((c, slot)) if c == cp => slot,
             _ => {
                 let slot = self.world.slot(cp);
-                self.last.set(Some((cp, slot)));
+                seen.set(Some((cp, slot)));
                 slot
             }
         };

@@ -252,6 +252,7 @@ impl State {
 
 /// The sim thread's loop: wait until a tick is owed and nobody wants the world, run it, repeat.
 fn sim_thread(shared: &Shared) {
+    let _pool = crate::sim_pool::enter();
     loop {
         {
             let mut t = lock(&shared.timing);

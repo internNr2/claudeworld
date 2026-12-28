@@ -203,6 +203,57 @@ impl EditBox {
     }
 }
 
+/// A set of the 32 x 32 voxel columns of one chunk: bit `x` of row `z` is the column `(x, z)`
+/// (chunk-local).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColumnMask(pub [u32; CHUNK_SIZE as usize]);
+
+impl ColumnMask {
+    /// No column.
+    pub const EMPTY: ColumnMask = ColumnMask([0; CHUNK_SIZE as usize]);
+    /// Every column.
+    pub const FULL: ColumnMask = ColumnMask([u32::MAX; CHUNK_SIZE as usize]);
+
+    /// Whether no column is set.
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|&r| r == 0)
+    }
+
+    /// Number of columns set.
+    pub fn count(&self) -> u32 {
+        self.0.iter().map(|r| r.count_ones()).sum()
+    }
+
+    /// Whether the column `(x, z)` is set.
+    #[inline]
+    pub fn contains(&self, x: usize, z: usize) -> bool {
+        self.0[z] >> x & 1 != 0
+    }
+
+    /// Adds the column `(x, z)`.
+    #[inline]
+    pub fn insert(&mut self, x: usize, z: usize) {
+        self.0[z] |= 1 << x;
+    }
+
+    /// Adds every column of `other`.
+    #[inline]
+    pub fn union_with(&mut self, other: &ColumnMask) {
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            *a |= b;
+        }
+    }
+
+    /// Adds every column under the box.
+    #[inline]
+    pub fn insert_box(&mut self, b: &EditBox) {
+        let bits = (u32::MAX >> (31 - (b.max[0] - b.min[0]))) << b.min[0];
+        for row in &mut self.0[usize::from(b.min[2])..=usize::from(b.max[2])] {
+            *row |= bits;
+        }
+    }
+}
+
 /// What the edit APIs did to one chunk since the last [`VoxelWorld::take_edit_log`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkEdit {
@@ -211,9 +262,41 @@ pub struct ChunkEdit {
     /// Bounding box of the voxels whose *material* changed, `None` when only state, aux or
     /// temperature bits changed (for example fill levels of water).
     pub material_changed: Option<EditBox>,
+    /// The columns that hold a voxel whose material changed (empty when `material_changed` is
+    /// `None`). Scattered edits of one chunk stay apart here, where their box covers all between.
+    pub material_columns: ColumnMask,
+    /// Those of [`ChunkEdit::material_columns`] in which a voxel became air (the others only had
+    /// voxels filled or replaced by other matter).
+    pub opened_columns: ColumnMask,
 }
 
 impl ChunkEdit {
+    /// Like [`EditBox::neighbour_offsets`] of [`ChunkEdit::material_changed`], but a horizontal
+    /// neighbour counts only if a changed *column* lies within the reach of it. Empty when no
+    /// material changed.
+    pub fn material_neighbour_offsets(&self, reach_voxels: i32) -> Vec<IVec3> {
+        let Some(b) = self.material_changed else {
+            return Vec::new();
+        };
+        let n = CHUNK_SIZE;
+        // Rows (or bits of a row) within the reach of the neighbour at offset -1, 0 or 1.
+        let span = |d: i32| match d {
+            -1 => (0, reach_voxels.min(n)),
+            1 => ((n - reach_voxels).max(0), n),
+            _ => (0, n),
+        };
+        let mut v = b.neighbour_offsets(reach_voxels);
+        v.retain(|o| {
+            let (x0, x1) = span(o.x);
+            let (z0, z1) = span(o.z);
+            let bits = (((1u64 << (x1 - x0)) - 1) << x0) as u32;
+            self.material_columns.0[z0 as usize..z1 as usize]
+                .iter()
+                .any(|r| r & bits != 0)
+        });
+        v
+    }
+
     fn record(&mut self, changed: EditBox, material: Option<EditBox>) {
         self.changed = self.changed.union(changed);
         self.material_changed = match (self.material_changed, material) {
@@ -225,7 +308,20 @@ impl ChunkEdit {
     /// Merges another entry of the same chunk into this one.
     pub fn merge(&mut self, other: &ChunkEdit) {
         self.record(other.changed, other.material_changed);
+        self.material_columns.union_with(&other.material_columns);
+        self.opened_columns.union_with(&other.opened_columns);
     }
+}
+
+/// The columns of one edit whose material changed, for [`VoxelWorld::log_edit`].
+enum EditedColumns<'a> {
+    /// Every column under the box of the edit; `air`: its voxels became air.
+    Box { air: bool },
+    /// These, and of them the ones with a voxel that became air.
+    Masks {
+        material: &'a ColumnMask,
+        opened: &'a ColumnMask,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -255,6 +351,8 @@ pub struct VoxelWorld {
     modified: BTreeSet<ChunkPos>,
     /// Chunks changed by the edit APIs since the last `take_edited_chunks` (simulation wake log).
     edited: FxHashMap<ChunkPos, ChunkEdit>,
+    /// Chunks inserted or removed since the last [`VoxelWorld::take_replaced_chunks`].
+    replaced: BTreeSet<ChunkPos>,
     edits_need_loaded: bool,
     /// Counts the replacements of whole chunk slots (see [`VoxelWorld::slot_epoch`]).
     slot_epoch: u64,
@@ -278,6 +376,7 @@ impl VoxelWorld {
             pending: BTreeMap::new(),
             modified: BTreeSet::new(),
             edited: FxHashMap::default(),
+            replaced: BTreeSet::new(),
             edits_need_loaded: false,
             slot_epoch: 0,
         }
@@ -371,6 +470,7 @@ impl VoxelWorld {
         };
         self.chunks.insert(pos, slot);
         self.slot_epoch += 1;
+        self.replaced.insert(pos);
         let p = self.pending.entry(pos).or_default();
         p.mask = !0;
         p.structural = true;
@@ -385,6 +485,7 @@ impl VoxelWorld {
         self.detach_dirty(pos);
         let slot = self.chunks.remove(&pos)?;
         self.slot_epoch += 1;
+        self.replaced.insert(pos);
         self.pending.entry(pos).or_default().structural = true;
         Some(match slot {
             ChunkSlot::Uniform(v) => ChunkSlot::Uniform(v).to_chunk(),
@@ -414,16 +515,47 @@ impl VoxelWorld {
         v
     }
 
-    /// Adds an entry to the wake log.
+    /// The chunks that were inserted or removed as a whole (streamed in or out, not edited) since
+    /// the last call, sorted ascending. Clears the log. Readers that remember something about the
+    /// voxels around a chunk need it next to the edit log.
+    pub fn take_replaced_chunks(&mut self) -> Vec<ChunkPos> {
+        std::mem::take(&mut self.replaced).into_iter().collect()
+    }
+
+    /// Adds an entry to the wake log. `columns` are the columns whose material changed and those
+    /// opened to air.
     #[inline]
-    fn log_edit(&mut self, cp: ChunkPos, changed: EditBox, material: Option<EditBox>) {
-        self.edited
+    fn log_edit(
+        &mut self,
+        cp: ChunkPos,
+        changed: EditBox,
+        material: Option<EditBox>,
+        columns: EditedColumns<'_>,
+    ) {
+        let e = self
+            .edited
             .entry(cp)
             .and_modify(|e| e.record(changed, material))
             .or_insert(ChunkEdit {
                 changed,
                 material_changed: material,
+                material_columns: ColumnMask::EMPTY,
+                opened_columns: ColumnMask::EMPTY,
             });
+        match columns {
+            EditedColumns::Box { air } => {
+                if let Some(b) = material {
+                    e.material_columns.insert_box(&b);
+                    if air {
+                        e.opened_columns.insert_box(&b);
+                    }
+                }
+            }
+            EditedColumns::Masks { material, opened } => {
+                e.material_columns.union_with(material);
+                e.opened_columns.union_with(opened);
+            }
+        }
     }
 
     /// Whether the chunk was changed by an edit and not yet saved.
@@ -539,7 +671,12 @@ impl VoxelWorld {
         if changed {
             self.modified.insert(cp);
             let b = EditBox::voxel(local);
-            self.log_edit(cp, b, (old.material() != v.material()).then_some(b));
+            self.log_edit(
+                cp,
+                b,
+                (old.material() != v.material()).then_some(b),
+                EditedColumns::Box { air: v.is_air() },
+            );
         }
         true
     }
@@ -595,6 +732,7 @@ impl VoxelWorld {
         self.modified.insert(cp);
         let origin = pos.local_in_chunk() * BRICK_SIZE as u32;
         let (mut any, mut mat): (Option<EditBox>, Option<EditBox>) = (None, None);
+        let (mut columns, mut opened) = (ColumnMask::EMPTY, ColumnMask::EMPTY);
         for (i, (o, n)) in old_vox.iter().zip(&new_vox).enumerate() {
             if o == n {
                 continue;
@@ -602,11 +740,23 @@ impl VoxelWorld {
             let b = EditBox::voxel(origin + brick_voxel_coords(i));
             any = Some(any.map_or(b, |a| a.union(b)));
             if o.material() != n.material() {
+                columns.insert_box(&b);
+                if n.is_air() {
+                    opened.insert_box(&b);
+                }
                 mat = Some(mat.map_or(b, |a| a.union(b)));
             }
         }
         if let Some(any) = any {
-            self.log_edit(cp, any, mat);
+            self.log_edit(
+                cp,
+                any,
+                mat,
+                EditedColumns::Masks {
+                    material: &columns,
+                    opened: &opened,
+                },
+            );
         }
         if chunk_air {
             self.demote_to_air(cp);
@@ -683,7 +833,7 @@ impl VoxelWorld {
                         self.modified.insert(cp);
                         // Cheap and conservative: the box counts as a material change.
                         let b = EditBox::span(l_lo.as_uvec3(), (l_hi - 1).as_uvec3());
-                        self.log_edit(cp, b, Some(b));
+                        self.log_edit(cp, b, Some(b), EditedColumns::Box { air: v.is_air() });
                     }
                     if chunk_air {
                         self.demote_to_air(cp);
@@ -780,15 +930,28 @@ impl VoxelWorld {
                     self.modified.insert(cp);
                     let b_origin = bp.local_in_chunk() * BRICK_SIZE as u32;
                     let (mut any, mut mat): (Option<EditBox>, Option<EditBox>) = (None, None);
-                    for (&(i, _), &m) in edits.iter().zip(&materials) {
+                    let (mut columns, mut opened) = (ColumnMask::EMPTY, ColumnMask::EMPTY);
+                    for (&(i, v), &m) in edits.iter().zip(&materials) {
                         let b = EditBox::voxel(b_origin + brick_voxel_coords(usize::from(i)));
                         any = Some(any.map_or(b, |a| a.union(b)));
                         if m {
+                            columns.insert_box(&b);
+                            if v.is_air() {
+                                opened.insert_box(&b);
+                            }
                             mat = Some(mat.map_or(b, |a| a.union(b)));
                         }
                     }
                     if let Some(any) = any {
-                        self.log_edit(cp, any, mat);
+                        self.log_edit(
+                            cp,
+                            any,
+                            mat,
+                            EditedColumns::Masks {
+                                material: &columns,
+                                opened: &opened,
+                            },
+                        );
                     }
                     touched.push(cp);
                 }

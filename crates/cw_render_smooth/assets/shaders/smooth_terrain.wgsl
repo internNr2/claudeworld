@@ -904,18 +904,33 @@ fn far_height(abs_xz: vec2<f32>) -> f32 {
 // pull fades to exactly 0 `SEAM_MORPH_BAND_M` inside it (caves, overhangs and banks further in are
 // never touched). Vertices far above or below the far surface stay (`SEAM_MORPH_REACH_M`); the
 // pull falls off monotonically with that distance, so the column never folds over.
-fn seam_morph(wp: vec3<f32>) -> f32 {
+// x = the offset, y = how far the vertex follows the far surface (0..1).
+fn seam_morph(wp: vec3<f32>) -> vec2<f32> {
     let s = seam_dist(wp.xz);
     if (s >= SEAM_MORPH_BAND_M) {
-        return 0.0;
+        return vec2<f32>(0.0);
     }
     let f = far_height(wp.xz);
     if (f < -1.0e8) {
-        return 0.0;
+        return vec2<f32>(0.0);
     }
     let e = 1.0 - smoothstep(0.0, SEAM_MORPH_BAND_M, s);
     let k = e * (1.0 - smoothstep(SEAM_MORPH_REACH_M.x, SEAM_MORPH_REACH_M.y, abs(wp.y - f)));
-    return k * (f - wp.y);
+    return vec2<f32>(k * (f - wp.y), k);
+}
+
+// Normal of the drawn far surface at `abs_xz` over about one cell of its grid, or zero at its
+// border.
+fn far_height_normal(abs_xz: vec2<f32>) -> vec3<f32> {
+    let e = 2.0;
+    let l = far_height(abs_xz - vec2<f32>(e, 0.0));
+    let r = far_height(abs_xz + vec2<f32>(e, 0.0));
+    let d = far_height(abs_xz - vec2<f32>(0.0, e));
+    let u = far_height(abs_xz + vec2<f32>(0.0, e));
+    if (min(min(l, r), min(d, u)) < -1.0e8) {
+        return vec3<f32>(0.0);
+    }
+    return normalize(vec3<f32>(l - r, 2.0 * e, d - u));
 }
 
 fn place_vertex(
@@ -926,9 +941,21 @@ fn place_vertex(
     ao_sky: vec2<f32>,
     instance: u32,
 ) -> VsOut {
-    let o = offsets[instance];
+    return place_vertex_at(pos, normal, mat_ids, mat_w, ao_sky, offsets[instance]);
+}
+
+// `place_vertex` with the instance offset `o` (xyz) and its flag (w).
+fn place_vertex_at(
+    pos: vec3<f32>,
+    normal: vec3<f32>,
+    mat_ids: u32,
+    mat_w: vec4<f32>,
+    ao_sky: vec2<f32>,
+    o: vec4<f32>,
+) -> VsOut {
     var rel = pos + o.xyz;
     var keep = ao_sky.y;
+    var n = normal;
     if (o.w > 0.5) {
         // Far terrain (absolute positions) sinks under the voxels at the edge of the loaded area
         // and dissolves out further in.
@@ -936,13 +963,20 @@ fn place_vertex(
         rel.y -= FAR_DIP_M * smoothstep(-1.0, 1.0, s);
         keep = 1.0 - smoothstep(SEAM_KEEP_M.x, SEAM_KEEP_M.y, s);
     } else if (o.w < -0.5) {
-        // A chunk region in the outer ring of the loaded area: taper into the far terrain.
-        rel.y += seam_morph(rel + frame.cam_pos.xyz);
+        // A chunk region in the outer ring of the loaded area: taper into the far terrain, the
+        // light on it too (voxel steps would shade otherwise than the smooth far hill they lie on).
+        let wp = rel + frame.cam_pos.xyz;
+        let m = seam_morph(wp);
+        rel.y += m.x;
+        if (m.y > 0.0) {
+            let t = mix(n, far_height_normal(wp.xz), m.y);
+            n = select(n, normalize(t), dot(t, t) > 1.0e-4);
+        }
     }
     var out: VsOut;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
-    out.normal = normal;
+    out.normal = n;
     out.mat_ids = mat_ids;
     out.mat_w = mat_w;
     out.far_flag = o.w;
@@ -963,6 +997,26 @@ fn vs_main(
     @builtin(instance_index) instance: u32,
 ) -> VsOut {
     return place_vertex(pos, normal, mat_ids, mat_w, ao_sky, instance);
+}
+
+// Vertex of a chunk that cross-fades between two levels of detail: like `vs_main`, with the fade
+// in the instance flag (renderer.rs `fade_flag`) handed on in `far_flag`: the share of the pixels
+// the incoming mesh shows, negative for the outgoing mesh.
+@vertex
+fn vs_fade(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) mat_ids: u32,
+    @location(3) mat_w: vec4<f32>,
+    @location(4) ao_sky: vec2<f32>,
+    @builtin(instance_index) instance: u32,
+) -> VsOut {
+    let o = offsets[instance];
+    let seam = o.w < -2.0;
+    let flag = select(0.0, -1.0, seam);
+    var out = place_vertex_at(pos, normal, mat_ids, mat_w, ao_sky, vec4<f32>(o.xyz, flag));
+    out.far_flag = o.w + select(0.0, 4.0, seam);
+    return out;
 }
 
 // Far clipmap vertex: like `vs_main`, plus the baked horizon (sine of the elevation of the
@@ -1230,6 +1284,19 @@ fn shade_surface_sky(rel: vec3<f32>, n: vec3<f32>, ng: vec3<f32>, albedo: vec3<f
 @fragment
 fn fs_chunk(in: VsOut) -> Opaque {
     return shade_chunk(in);
+}
+
+// Chunk that cross-fades (few, for a moment): the incoming and the outgoing mesh share the pixels
+// by the same noise, so every pixel shows exactly one of them (`vs_fade`).
+@fragment
+fn fs_fade(in: VsOut) -> Opaque {
+    let incoming = ign(in.pos.xy) < abs(in.far_flag);
+    if (incoming != (in.far_flag > 0.0)) {
+        discard;
+    }
+    var chunk = in;
+    chunk.far_flag = 0.0;
+    return shade_chunk(chunk);
 }
 
 // Far clipmap: dissolves into the voxel terrain over the seam band inside the loaded columns

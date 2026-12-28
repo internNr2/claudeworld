@@ -4,7 +4,8 @@
 
 /// Added cohesion of the soil per voxel column from plant roots, in pascals, and the depth the
 /// roots reach. Implementations must be deterministic: a value may only change between
-/// simulation ticks, never during one.
+/// simulation ticks, never during one. The field is constant over the cells of
+/// [`crate::units::CELL_VOXELS`] voxels: readers may sample one column per cell.
 pub trait RootCohesion: Send + Sync {
     /// Cohesion in Pa that the roots add to intact soil under the voxel column
     /// `(voxel_x, voxel_z)` (absolute voxel coordinates), `0.0` where there are no roots.

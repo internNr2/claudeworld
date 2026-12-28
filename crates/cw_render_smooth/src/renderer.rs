@@ -12,6 +12,7 @@ use crate::chunk_mirror::ChunkMirror;
 use crate::clouds::{CloudFrame, CloudWeather, CloudsGpu};
 use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m, priority_m};
 use crate::dynamic::{self, DynamicGpu};
+use crate::edit_pacing::{EditPacer, beat_ms};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
 use crate::far_mesh::{FarClipmap, FarTile, REBUILD_DISTANCE_M, clipmap_centre};
 use crate::far_relief::SurfaceSampler;
@@ -23,6 +24,7 @@ use crate::frustum::Frustum;
 use crate::ground_cover::CoverGpu;
 use crate::gtao::{AO_FORMAT, GtaoInputs, GtaoPass, half_size};
 use crate::hydro_surface::HydroSurface;
+use crate::lod_fade::LodFades;
 use crate::mesh_worker::{MeshContext, MeshJob, MeshOutput, MeshResult, MeshWorker};
 use crate::mesher::{ChunkMesh, MAX_LOD, MaterialTable, Vertex, WaterMesh};
 use crate::physical::{PhysicalProxy, PropTracker};
@@ -51,6 +53,7 @@ use cw_render::{
 use cw_voxel::{ChunkDelta, ChunkSlot, VoxelRead, VoxelWorld};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -180,6 +183,8 @@ struct LodScan {
     slice: usize,
 }
 
+/// Longest step of the cross-fades per frame, s.
+const MAX_FADE_STEP_S: f32 = 0.1;
 /// A budgeted sync that took this many budgets logs where its time went.
 const SLOW_SYNC_BUDGETS: u32 = 3;
 
@@ -331,8 +336,11 @@ fn same_terrain_geometry(a: &ChunkMesh, b: &ChunkMesh) -> bool {
 
 /// Concatenates the meshes of the chunks of region `rp` into one terrain and one water mesh with
 /// positions in region-local metres (chunk-local position plus the chunk's offset in the region),
-/// in a fixed chunk order. Also returns how many chunks have terrain.
-fn merge_region(cpu: &BTreeMap<ChunkPos, CpuChunk>, rp: RegionPos) -> (ChunkMesh, WaterMesh, u32) {
+/// in a fixed chunk order. Also returns where the terrain of each chunk lies in the indices.
+fn merge_region(
+    cpu: &BTreeMap<ChunkPos, CpuChunk>,
+    rp: RegionPos,
+) -> (ChunkMesh, WaterMesh, Vec<ChunkRange>) {
     let chunk_m = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
     let mut chunks = Vec::with_capacity((REGION_CHUNKS * REGION_CHUNKS * REGION_CHUNKS) as usize);
     for dz in 0..REGION_CHUNKS {
@@ -344,14 +352,15 @@ fn merge_region(cpu: &BTreeMap<ChunkPos, CpuChunk>, rp: RegionPos) -> (ChunkMesh
                     rp.2 * REGION_CHUNKS + dz,
                 ));
                 if let Some(c) = cpu.get(&pos) {
-                    chunks.push((Vec3::new(dx as f32, dy as f32, dz as f32) * chunk_m, c));
+                    let off = Vec3::new(dx as f32, dy as f32, dz as f32) * chunk_m;
+                    chunks.push((pos, off, c));
                 }
             }
         }
     }
     // Sized up front: the merge writes every byte once.
     let total = |f: &dyn Fn(&CpuChunk) -> (usize, usize)| {
-        chunks.iter().fold((0, 0), |(v, i), (_, c)| {
+        chunks.iter().fold((0, 0), |(v, i), (_, _, c)| {
             let (dv, di) = f(c);
             (v + dv, i + di)
         })
@@ -364,10 +373,15 @@ fn merge_region(cpu: &BTreeMap<ChunkPos, CpuChunk>, rp: RegionPos) -> (ChunkMesh
     let mut water = WaterMesh::default();
     water.vertices.reserve_exact(wv);
     water.indices.reserve_exact(wi);
-    let mut terrain_chunks = 0u32;
-    for (off, c) in chunks {
+    let mut ranges = Vec::new();
+    for (pos, off, c) in chunks {
         if !c.terrain.is_empty() {
-            terrain_chunks += 1;
+            let first = terrain.indices.len() as u32;
+            ranges.push(ChunkRange {
+                pos,
+                lod: c.lod,
+                indices: first..first + c.terrain.indices.len() as u32,
+            });
             let base = terrain.vertices.len() as u32;
             terrain.vertices.extend(c.terrain.vertices.iter().map(|v| {
                 let mut v = *v;
@@ -390,7 +404,51 @@ fn merge_region(cpu: &BTreeMap<ChunkPos, CpuChunk>, rp: RegionPos) -> (ChunkMesh
                 .extend(c.water.indices.iter().map(|i| i + base));
         }
     }
-    (terrain, water, terrain_chunks)
+    (terrain, water, ranges)
+}
+
+/// The terrain of one chunk in the merged mesh of its region.
+#[derive(Clone, Debug, PartialEq)]
+struct ChunkRange {
+    pos: ChunkPos,
+    lod: u8,
+    indices: Range<u32>,
+}
+
+/// The index ranges of `chunks` (in index order) that are not fading, joined where they touch.
+fn steady_ranges(chunks: &[ChunkRange], fading: impl Fn(ChunkPos) -> bool) -> Vec<Range<u32>> {
+    let mut out: Vec<Range<u32>> = Vec::new();
+    for c in chunks.iter().filter(|c| !fading(c.pos)) {
+        match out.last_mut() {
+            Some(r) if r.end == c.indices.start => r.end = c.indices.end,
+            _ => out.push(c.indices.clone()),
+        }
+    }
+    out
+}
+
+/// Indices of a merged terrain mesh that outlive their region while a chunk fades out (GPU buffers
+/// are shared handles).
+#[derive(Clone)]
+struct MeshPart {
+    vertex: wgpu::Buffer,
+    index: wgpu::Buffer,
+    indices: Range<u32>,
+}
+
+/// One draw of a fading chunk: its mesh and its offset slot (with the fade, see
+/// [`fade_flag`]).
+struct FadeDraw {
+    part: MeshPart,
+    slot: u32,
+}
+
+/// Instance flag of a fading chunk (`vs_fade` takes it apart): the share of the pixels the
+/// incoming mesh shows, negative for the outgoing mesh, which shows the rest; minus 4 in the
+/// morph band of the loaded area.
+fn fade_flag(progress: f64, outgoing: bool, seam_flag: f32) -> f32 {
+    let share = (progress as f32).clamp(1.0e-3, 1.0);
+    4.0 * seam_flag + if outgoing { -share } else { share }
 }
 
 /// Vertex and index buffer of one mesh on the GPU.
@@ -405,7 +463,7 @@ struct GpuBuf {
 struct BuiltRegion {
     terrain: Option<GpuBuf>,
     water: Option<GpuBuf>,
-    terrain_chunks: u32,
+    chunks: Vec<ChunkRange>,
 }
 
 /// The merged meshes of one region on the GPU: terrain and water share one offset slot.
@@ -414,8 +472,19 @@ struct GpuRegion {
     water: Option<GpuBuf>,
     /// Offset slot (camera-relative region origin).
     slot: u32,
-    /// Chunks with a terrain mesh in the region.
-    terrain_chunks: u32,
+    /// The chunks with a terrain mesh, in index order.
+    chunks: Vec<ChunkRange>,
+}
+
+impl GpuRegion {
+    /// The terrain of `chunk`, as a part that can outlive the region.
+    fn part(&self, chunk: &ChunkRange) -> Option<MeshPart> {
+        self.terrain.as_ref().map(|t| MeshPart {
+            vertex: t.vertex.clone(),
+            index: t.index.clone(),
+            indices: chunk.indices.clone(),
+        })
+    }
 }
 
 /// A clipmap rebuild is requested when the camera is this share of [`REBUILD_DISTANCE_M`] from the
@@ -507,6 +576,10 @@ struct Cascade {
 #[derive(Default)]
 struct FrameDraw {
     main: Vec<RegionPos>,
+    /// Regions of `main` with fading chunks: the indices of the others.
+    steady: BTreeMap<RegionPos, Vec<Range<u32>>>,
+    /// Fading chunks in view: the incoming and the outgoing meshes.
+    fades: Vec<FadeDraw>,
     shadow: [Vec<RegionPos>; CASCADES],
     water: Vec<RegionPos>,
     /// Far clipmap tiles (indices) drawn by the main pass, the last cascade and the water pass.
@@ -723,6 +796,10 @@ pub struct SmoothRenderer {
     known: BTreeMap<ChunkPos, u8>,
     /// Chunks waiting to be meshed, nearest first.
     dirty: DirtyQueue,
+    /// Drawn chunks whose edits wait for their turn to be meshed again (see
+    /// [`crate::edit_pacing`]), on the clock that started at `started`.
+    paced: EditPacer,
+    started: Instant,
     /// Copy of the loaded chunks the meshing jobs read (updated from the world's dirty chunks).
     mirror: ChunkMirror,
     /// The meshing threads (`None`: they could not start; jobs then run in place).
@@ -746,7 +823,18 @@ pub struct SmoothRenderer {
     // Loaded-column mask for the far terrain.
     mask_cols: (u32, u32),
     /// Distance to the edge of the loaded area per chunk column around the streaming centre.
+    /// The one the shaders see: follows [`SmoothRenderer::seam_target`] over a moment.
     seam_field: Option<SeamField>,
+    /// The distances of the columns that are loaded now, while the drawn field differs.
+    seam_target: Option<SeamField>,
+    /// Chunks whose level of detail changes on screen (see [`crate::lod_fade`]), on the clock
+    /// `fade_clock_s`: seconds of drawn frames.
+    fades: LodFades<MeshPart>,
+    fade_clock_s: f64,
+    /// Chunks meshed for the first time and chunks unloaded since their region was rebuilt: they
+    /// fade in and out. A chunk that gains or loses its surface by an edit does not.
+    arrived: BTreeSet<ChunkPos>,
+    departed: BTreeSet<ChunkPos>,
     /// The seam field must be rebuilt (the loaded columns or the centre changed).
     seam_dirty: bool,
     mask_words: Vec<u32>,
@@ -861,6 +949,8 @@ pub struct SmoothRenderer {
     /// The voxel terrain, one pipeline per [`GroundFx`] variant (by `GroundFx::index`): each frame
     /// draws the one with only the weather shading that can show.
     terrain_pipelines: Vec<wgpu::RenderPipeline>,
+    /// Fading chunks: every variant of the ground shading in one, with the screen door.
+    fade_pipeline: wgpu::RenderPipeline,
     far_pipeline: wgpu::RenderPipeline,
     gtao: GtaoPass,
     hdr_format: wgpu::TextureFormat,
@@ -1407,13 +1497,13 @@ impl SmoothRenderer {
             cache: None,
         });
         // The voxel terrain in one variant per subset of the ground shading (`GroundFx`).
-        let make_terrain = |label: &str, constants: &[(&str, f64)]| {
+        let make_terrain = |label: &str, entry: [&str; 2], constants: &[(&str, f64)]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&main_layout),
                 vertex: wgpu::VertexState {
                     module: &terrain_module,
-                    entry_point: Some("vs_main"),
+                    entry_point: Some(entry[0]),
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     buffers: &[vertex_layout()],
                 },
@@ -1432,7 +1522,7 @@ impl SmoothRenderer {
                 multisample,
                 fragment: Some(wgpu::FragmentState {
                     module: &terrain_module,
-                    entry_point: Some("fs_chunk"),
+                    entry_point: Some(entry[1]),
                     compilation_options: wgpu::PipelineCompilationOptions {
                         constants,
                         ..Default::default()
@@ -1444,8 +1534,20 @@ impl SmoothRenderer {
             })
         };
         let terrain_pipelines: Vec<wgpu::RenderPipeline> = (0..GroundFx::COUNT)
-            .map(|i| make_terrain("smooth terrain", &GroundFx::from_index(i).constants()))
+            .map(|i| {
+                make_terrain(
+                    "smooth terrain",
+                    ["vs_main", "fs_chunk"],
+                    &GroundFx::from_index(i).constants(),
+                )
+            })
             .collect();
+        // Few pixels for a moment: one variant with everything.
+        let fade_pipeline = make_terrain(
+            "smooth terrain fade",
+            ["vs_fade", "fs_fade"],
+            &GroundFx::from_index(GroundFx::COUNT - 1).constants(),
+        );
         let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smooth far terrain"),
             layout: Some(&main_layout),
@@ -1663,6 +1765,8 @@ impl SmoothRenderer {
             terrain_chunks: 0,
             known: BTreeMap::new(),
             dirty: DirtyQueue::default(),
+            paced: EditPacer::default(),
+            started: Instant::now(),
             mirror: ChunkMirror::new(world.bounds()),
             mesh_worker: MeshWorker::spawn(crate::mesh_worker::default_threads())
                 .map_err(|e| tracing::warn!(%e, "no meshing threads; meshing in place"))
@@ -1679,6 +1783,11 @@ impl SmoothRenderer {
             offsets: vec![[0.0; 4]; INITIAL_SLOTS],
             mask_cols: cols,
             seam_field: None,
+            seam_target: None,
+            fades: LodFades::default(),
+            fade_clock_s: 0.0,
+            arrived: BTreeSet::new(),
+            departed: BTreeSet::new(),
             seam_dirty: true,
             mask_words,
             column_counts: vec![0; (cols.0 * cols.1) as usize],
@@ -1753,6 +1862,7 @@ impl SmoothRenderer {
             shadow_pipeline,
             sky_pipeline,
             terrain_pipelines,
+            fade_pipeline,
             far_pipeline,
             gtao,
             hdr_format,
@@ -2580,6 +2690,11 @@ impl SmoothRenderer {
         self.dirty
             .positions()
             .chain(in_flight.filter(|&p| !self.dirty.contains(p)))
+            .chain(
+                self.paced
+                    .positions()
+                    .filter(|p| !self.dirty.contains(*p) && !self.in_flight.contains_key(p)),
+            )
     }
 
     /// Statistics for the debug panel.
@@ -3046,6 +3161,10 @@ impl SmoothRenderer {
         let queue_started = Instant::now();
         let over = |share: u32| budget.is_some_and(|b| started.elapsed() >= b / share);
         let cam = self.lod_camera();
+        let now_ms = budget.map(|_| self.clock_ms());
+        while let Some(pos) = self.paced.pop_due(now_ms) {
+            self.dirty.insert(pos, DIRTY_DATA);
+        }
         self.dirty.set_camera(cam, self.last_camera_forward);
         while self.dirty.rebucketing() && !over(REBUCKET_BUDGET_SHARE) {
             self.dirty.rebucket_some(REBUCKET_SLICE);
@@ -3072,7 +3191,7 @@ impl SmoothRenderer {
         let flush_started = Instant::now();
         let regions = self.dirty_regions.len();
         self.flush_regions(budget.map(|b| started + b));
-        self.flush_mask(queue);
+        self.flush_mask(queue, budget.is_some());
         self.profile.regions += (regions - self.dirty_regions.len()) as u64;
         self.profile.add(5, flush_started);
         let flush_ms = flush_started.elapsed().as_secs_f32() * 1000.0;
@@ -3174,6 +3293,8 @@ impl SmoothRenderer {
                 break;
             };
             popped += 1;
+            // The job sees every edit up to now.
+            self.paced.remove(pos);
             if self.mirror.slot(pos).is_none() {
                 stats.chunks_examined += 1;
                 self.forget_chunk(pos);
@@ -3252,7 +3373,12 @@ impl SmoothRenderer {
         self.cover.set_chunk(pos, out.cover);
         self.scatter.set_chunk(pos, out.scatter);
         self.scatter_stale.remove(&pos);
-        self.known.insert(pos, lod);
+        if self.known.insert(pos, lod).is_none() {
+            self.departed.remove(&pos);
+            if !out.terrain.is_empty() {
+                self.arrived.insert(pos);
+            }
+        }
         self.store_chunk(pos, out.terrain, out.water, lod);
     }
 
@@ -3305,6 +3431,8 @@ impl SmoothRenderer {
     /// cover and takes it out of the queue.
     fn forget_chunk(&mut self, pos: ChunkPos) {
         self.dirty.remove(pos);
+        self.paced.remove(pos);
+        self.arrived.remove(&pos);
         self.in_flight.remove(&pos);
         self.coarse.remove(&pos);
         self.scatter_stale.remove(&pos);
@@ -3380,13 +3508,16 @@ impl SmoothRenderer {
         // Its neighbours keep the meshes they have (built with its halo): they are at the edge
         // of the loaded area and leave next.
         if world.slot(delta.pos).is_none() {
+            if self.cpu.contains_key(&delta.pos) {
+                self.departed.insert(delta.pos);
+            }
             self.forget_chunk(delta.pos);
             return;
         }
         if self.is_trivial(world, delta.pos) {
             self.forget_chunk(delta.pos);
         } else {
-            self.dirty.insert(delta.pos, DIRTY_DATA);
+            self.queue_changed(delta.pos, delta.structural);
         }
         let mut dirs = [[false; 3]; 3];
         for axis in &mut dirs {
@@ -3419,11 +3550,31 @@ impl SmoothRenderer {
                         && !self.same_uniform(world, delta.pos, p)
                         && (self.known.contains_key(&p) || !self.is_trivial(world, p))
                     {
-                        self.dirty.insert(p, DIRTY_DATA);
+                        self.queue_changed(p, delta.structural);
                     }
                 }
             }
         }
+    }
+
+    /// Queues a chunk whose voxels (or halo) changed: at once if it has no mesh yet, a chunk was
+    /// streamed or the camera is close, else for its next beat (see [`crate::edit_pacing`]).
+    fn queue_changed(&mut self, pos: ChunkPos, structural: bool) {
+        let beat = match self.known.get(&pos) {
+            Some(&lod) if !structural => beat_ms(lod, chunk_distance_m(pos, self.lod_camera())),
+            _ => 0,
+        };
+        if beat == 0 {
+            self.dirty.insert(pos, DIRTY_DATA);
+        } else if !self.dirty.contains(pos) {
+            let now_ms = self.clock_ms();
+            self.paced.hold(pos, region_of(pos), beat, now_ms);
+        }
+    }
+
+    /// Milliseconds since the renderer was made.
+    fn clock_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
     }
 
     fn column_index(&self, pos: ChunkPos) -> Option<usize> {
@@ -3452,12 +3603,12 @@ impl SmoothRenderer {
         self.mask_dirty |= was != self.mask_words[word];
     }
 
-    fn flush_mask(&mut self, queue: &wgpu::Queue) {
+    fn flush_mask(&mut self, queue: &wgpu::Queue, live: bool) {
         if std::mem::take(&mut self.mask_dirty) {
             queue.write_buffer(&self.mask_buffer, 0, bytemuck::cast_slice(&self.mask_words));
             self.seam_dirty = true;
         }
-        self.flush_seam(queue);
+        self.flush_seam(queue, live);
     }
 
     /// Whether chunk column `(x, z)` holds loaded chunks.
@@ -3467,10 +3618,12 @@ impl SmoothRenderer {
     }
 
     /// Rebuilds and uploads the seam distance field around the streaming centre when the loaded
-    /// columns changed (or the centre moved a quarter of the window).
-    fn flush_seam(&mut self, queue: &wgpu::Queue) {
+    /// columns changed (or the centre moved a quarter of the window). In `live` play the drawn
+    /// field follows from frame to frame ([`SmoothRenderer::advance_seam`]).
+    fn flush_seam(&mut self, queue: &wgpu::Queue, live: bool) {
         let centre = (self.centre.0.x, self.centre.0.z);
-        let recentre = self.seam_field.as_ref().is_none_or(|f| {
+        let newest = self.seam_target.as_ref().or(self.seam_field.as_ref());
+        let recentre = newest.is_none_or(|f| {
             let half = (seam_field::FIELD_COLS / 2) as i32;
             let (cx, cz) = (f.origin.0 + half, f.origin.1 + half);
             (centre.0 - cx).abs().max((centre.1 - cz).abs()) > half / 2
@@ -3479,6 +3632,29 @@ impl SmoothRenderer {
             return;
         }
         let field = SeamField::build(centre, |x, z| self.column_loaded(x, z));
+        if live && self.seam_field.is_some() {
+            self.seam_target = Some(field);
+        } else {
+            self.seam_target = None;
+            self.draw_seam(queue, field);
+        }
+    }
+
+    /// Brings the drawn seam field closer to the loaded columns, `dt_s` after the last frame: a
+    /// chunk that arrives rises out of the far terrain instead of reshaping the hills at once.
+    fn advance_seam(&mut self, queue: &wgpu::Queue, dt_s: f32) {
+        let (Some(drawn), Some(target)) = (&self.seam_field, &self.seam_target) else {
+            return;
+        };
+        let (field, arrived) = drawn.towards(target, dt_s);
+        if arrived {
+            self.seam_target = None;
+        }
+        self.draw_seam(queue, field);
+    }
+
+    /// Uploads the seam field to draw with.
+    fn draw_seam(&mut self, queue: &wgpu::Queue, field: SeamField) {
         queue.write_buffer(
             &self.seam_buffer,
             (seam_field::field_offset(SURFACE_SETS) * 4) as u64,
@@ -3626,7 +3802,7 @@ impl SmoothRenderer {
                 break;
             }
             let built = Self::build_region(&self.device, &self.cpu, rp);
-            self.install_region(rp, built);
+            self.install_region(rp, built, deadline.is_some());
         }
         // A shadow change only counts for a region that is rebuilt.
         let dirty = &self.dirty_regions;
@@ -3639,7 +3815,7 @@ impl SmoothRenderer {
         cpu: &BTreeMap<ChunkPos, CpuChunk>,
         rp: RegionPos,
     ) -> BuiltRegion {
-        let (terrain, water, terrain_chunks) = merge_region(cpu, rp);
+        let (terrain, water, chunks) = merge_region(cpu, rp);
         let terrain = (!terrain.is_empty()).then(|| {
             let (vertex, index) = Self::upload_mesh(device, &terrain, "smooth region");
             GpuBuf {
@@ -3661,12 +3837,48 @@ impl SmoothRenderer {
         BuiltRegion {
             terrain,
             water,
-            terrain_chunks,
+            chunks,
         }
     }
 
-    /// Replaces the GPU buffers of a rebuilt region (dropping a region that became empty).
-    fn install_region(&mut self, rp: RegionPos, b: BuiltRegion) {
+    /// Notes which chunks of a rebuilt region fade: those that now show another level of detail,
+    /// and those that were loaded or unloaded. Everything else (edits) changes at once, and so
+    /// does all of it outside `live` play.
+    fn start_fades(
+        &mut self,
+        rp: RegionPos,
+        old: Option<&GpuRegion>,
+        new: &[ChunkRange],
+        live: bool,
+    ) {
+        let now_s = self.fade_clock_s;
+        let old_chunks = old.map_or(&[][..], |r| &r.chunks);
+        for was in old_chunks {
+            let is = new.iter().find(|c| c.pos == was.pos);
+            let departed = self.departed.remove(&was.pos);
+            let part = old.and_then(|r| r.part(was)).filter(|_| live);
+            match (is, part) {
+                (Some(is), Some(part)) if is.lod != was.lod => {
+                    self.fades.swap(was.pos, part, now_s);
+                }
+                (Some(_), Some(_)) => {}
+                (None, Some(part)) if departed => self.fades.vanish(was.pos, part, now_s),
+                _ => self.fades.forget(was.pos),
+            }
+        }
+        for is in new {
+            if self.arrived.remove(&is.pos) && live && !old_chunks.iter().any(|c| c.pos == is.pos) {
+                self.fades.appear(is.pos, now_s);
+            }
+        }
+        // What had no surface to fade.
+        self.arrived.retain(|&p| region_of(p) != rp);
+        self.departed.retain(|&p| region_of(p) != rp);
+    }
+
+    /// Replaces the GPU buffers of a rebuilt region (dropping a region that became empty). `live`:
+    /// chunks that change their level of detail are cross-faded.
+    fn install_region(&mut self, rp: RegionPos, b: BuiltRegion, live: bool) {
         self.dirty_regions.remove(&rp);
         let origin = region_origin(rp);
         if let Some(change) = self.shadow_dirty_regions.remove(&rp) {
@@ -3674,6 +3886,7 @@ impl SmoothRenderer {
                 .push((origin, origin + DVec3::splat(f64::from(REGION_M)), change));
         }
         let old = self.regions.remove(&rp);
+        self.start_fades(rp, old.as_ref(), &b.chunks, live);
         let slot = old.as_ref().map(|r| r.slot);
         if let Some(old) = &old {
             self.mesh_bytes -= old.terrain.as_ref().map_or(0, |b| b.bytes);
@@ -3702,9 +3915,48 @@ impl SmoothRenderer {
                 terrain: b.terrain,
                 water: b.water,
                 slot,
-                terrain_chunks: b.terrain_chunks,
+                chunks: b.chunks,
             },
         );
+    }
+
+    /// The draws of the fading chunks in view, with their offsets in slots behind those of the
+    /// regions.
+    fn place_fades(&mut self, cam: DVec3, frustum: &Frustum) -> Vec<FadeDraw> {
+        if self.fades.is_empty() {
+            return Vec::new();
+        }
+        let margin = Vec3::splat(REGION_MARGIN_M);
+        let chunk_m = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+        let mut placed: Vec<(MeshPart, [f32; 4])> = Vec::new();
+        for (pos, progress, outgoing) in self.fades.iter(self.fade_clock_s) {
+            let rp = region_of(pos);
+            let origin = (region_origin(rp) - cam).as_vec3();
+            let min = (pos.0.as_dvec3() * f64::from(chunk_m) - cam).as_vec3();
+            if !frustum.intersects_aabb(min - margin, min + Vec3::splat(chunk_m) + margin) {
+                continue;
+            }
+            let seam = self.region_seam_flag(rp);
+            let incoming = self.regions.get(&rp).and_then(|r| {
+                let chunk = r.chunks.iter().find(|c| c.pos == pos)?;
+                r.part(chunk)
+            });
+            for (part, out) in [(incoming, false), (outgoing.cloned(), true)] {
+                if let Some(part) = part {
+                    let flag = fade_flag(progress, out, seam);
+                    placed.push((part, [origin.x, origin.y, origin.z, flag]));
+                }
+            }
+        }
+        if let Some(last) = placed.len().checked_sub(1) {
+            self.ensure_slot_capacity(self.next_slot as usize + last);
+        }
+        let mut draws = Vec::with_capacity(placed.len());
+        for (slot, (part, offset)) in (self.next_slot..).zip(placed) {
+            self.offsets[slot as usize] = offset;
+            draws.push(FadeDraw { part, slot });
+        }
+        draws
     }
 
     fn ensure_slot_capacity(&mut self, slot: usize) {
@@ -3986,6 +4238,11 @@ impl SmoothRenderer {
             .last_frame_at
             .map_or(0.0, |t| now.duration_since(t).as_secs_f32().min(0.25));
         self.last_frame_at = Some(now);
+        // A long frame does not skip a fade.
+        let fade_dt_s = frame_dt_s.min(MAX_FADE_STEP_S);
+        self.fade_clock_s += f64::from(fade_dt_s);
+        self.fades.expire(self.fade_clock_s);
+        self.advance_seam(queue, fade_dt_s);
         self.exposure.write(
             queue,
             &ExposureUniform {
@@ -4029,9 +4286,10 @@ impl SmoothRenderer {
             self.offsets[region.slot as usize] = [o.x, o.y, o.z, self.region_seam_flag(*rp)];
             rel.push((*rp, o));
         }
+        let main_frustum = Frustum::from_view_proj(view_proj);
+        let fades = self.place_fades(cam, &main_frustum);
         queue.write_buffer(&self.offsets_buffer, 0, bytemuck::cast_slice(&self.offsets));
 
-        let main_frustum = Frustum::from_view_proj(view_proj);
         let live_frustums = live.map(|c| Frustum::from_view_proj(c.view_proj));
         self.trees
             .prepare(&self.device, queue, cam, &main_frustum, &live_frustums);
@@ -4193,6 +4451,7 @@ impl SmoothRenderer {
         let mut draw = FrameDraw {
             render_cascade,
             overlay_plans,
+            fades,
             ..FrameDraw::default()
         };
         let (mut drawn_chunks, mut drawn_triangles) = (0usize, 0u64);
@@ -4206,7 +4465,11 @@ impl SmoothRenderer {
             if let Some(t) = &region.terrain {
                 if main_frustum.intersects_aabb(min, max) {
                     draw.main.push(rp);
-                    drawn_chunks += region.terrain_chunks as usize;
+                    if region.chunks.iter().any(|c| self.fades.contains(c.pos)) {
+                        let steady = steady_ranges(&region.chunks, |p| self.fades.contains(p));
+                        draw.steady.insert(rp, steady);
+                    }
+                    drawn_chunks += region.chunks.len();
                     drawn_triangles += u64::from(t.index_count / 3);
                 }
                 for i in 0..CASCADES {
@@ -4695,8 +4958,24 @@ impl SmoothRenderer {
                     }
                     pass.set_vertex_buffer(0, t.vertex.slice(..));
                     pass.set_index_buffer(t.index.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..t.index_count, 0, region.slot..region.slot + 1);
+                    let slot = region.slot..region.slot + 1;
+                    match self.draw.steady.get(rp) {
+                        None => pass.draw_indexed(0..t.index_count, 0, slot),
+                        Some(ranges) => {
+                            for r in ranges {
+                                pass.draw_indexed(r.clone(), 0, slot.clone());
+                            }
+                        }
+                    }
                 }
+            }
+            if !self.draw.fades.is_empty() {
+                pass.set_pipeline(&self.fade_pipeline);
+            }
+            for FadeDraw { part, slot } in &self.draw.fades {
+                pass.set_vertex_buffer(0, part.vertex.slice(..));
+                pass.set_index_buffer(part.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(part.indices.clone(), 0, *slot..*slot + 1);
             }
         }
         if !self.skip("far") {
@@ -5394,7 +5673,14 @@ mod tests {
         cpu.insert(ChunkPos::new(6, 2, -3), cpu_chunk([1.0, 2.0, 3.0]));
         cpu.insert(ChunkPos::new(0, 0, 0), cpu_chunk([9.0, 9.0, 9.0]));
         let (terrain, water, chunks) = merge_region(&cpu, (1, 0, -1));
-        assert_eq!(chunks, 2);
+        let ranges: Vec<_> = chunks.iter().map(|c| (c.pos, c.indices.clone())).collect();
+        assert_eq!(
+            ranges,
+            [
+                (ChunkPos::new(4, 0, -4), 0..3),
+                (ChunkPos::new(6, 2, -3), 3..6)
+            ]
+        );
         assert!(water.is_empty());
         assert!(terrain.is_valid());
         assert_eq!(terrain.triangle_count(), 2);
@@ -5411,7 +5697,7 @@ mod tests {
         // Dropping a chunk removes exactly its triangles.
         cpu.remove(&ChunkPos::new(6, 2, -3));
         let (terrain, _, chunks) = merge_region(&cpu, (1, 0, -1));
-        assert_eq!((chunks, terrain.triangle_count()), (1, 1));
+        assert_eq!((chunks.len(), terrain.triangle_count()), (1, 1));
         cpu.remove(&ChunkPos::new(4, 0, -4));
         assert!(merge_region(&cpu, (1, 0, -1)).0.is_empty());
     }
@@ -5818,6 +6104,8 @@ mod tests {
         let mut r = hills_renderer(&gpu, &registry, &mut world);
         r.sync_world(&gpu.queue, &mut world);
         let (edited, unloaded) = (ChunkPos::new(1, 1, 1), ChunkPos::new(6, 1, 6));
+        // Close to both: their edits do not wait for a beat.
+        r.last_camera_pos = Some(DVec3::new(12.0, 8.0, 12.0));
         assert!(r.cpu.contains_key(&edited) && r.cpu.contains_key(&unloaded));
         // Dig into both; a budgeted sync sends their jobs.
         for c in [edited, unloaded] {
@@ -5845,6 +6133,145 @@ mod tests {
         let lod = r.known[&edited];
         let want = mesh_chunk_lod(&world, &r.table, edited, r.mesher, lod);
         assert!(r.cpu[&edited].terrain == want, "the mesh of the last edit");
+    }
+
+    /// Edits of a drawn chunk further away wait for their beat, and are then all there.
+    #[test]
+    fn edits_far_from_the_camera_are_meshed_a_beat_later() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let mut world = hills_world(&registry);
+        let mut r = hills_renderer(&gpu, &registry, &mut world);
+        r.last_camera_pos = Some(DVec3::new(70.0, 8.0, 12.0));
+        r.sync_world(&gpu.queue, &mut world);
+        let edited = ChunkPos::new(1, 1, 1);
+        assert_eq!(r.known[&edited], 2);
+        let o = edited.0 * CHUNK_SIZE;
+        for depth in 2..5 {
+            world.fill_box(
+                VoxelPos(o + IVec3::new(4, 32 - 8 * depth, 4)),
+                VoxelPos(o + IVec3::new(20, 32, 20)),
+                Voxel::AIR,
+            );
+            r.absorb_world_changes(&mut world);
+            assert!(!r.dirty.contains(edited), "held back");
+            assert!(r.stats().pending_chunks > 0, "but not forgotten");
+        }
+        settle_budgeted(&gpu, &mut r, &mut world);
+        let want = mesh_chunk_lod(&world, &r.table, edited, r.mesher, 2);
+        assert!(r.cpu[&edited].terrain == want, "the mesh of the last edit");
+        assert!(r.fades.is_empty(), "an edit is not a level change");
+    }
+
+    /// Chunks that change their level of detail in live play draw both meshes until the fade is
+    /// over, every index of a region exactly once besides, and then nothing is left of the old.
+    #[test]
+    fn level_changes_cross_fade_without_holes_and_clean_up() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let mut world = hills_world(&registry);
+        let mut r = hills_renderer(&gpu, &registry, &mut world);
+        clear_sky(&mut r, &gpu.queue);
+        r.sync_world(&gpu.queue, &mut world);
+        assert!(r.fades.is_empty(), "a full sync does not fade");
+        // Straight down on the hills: every pixel shows ground.
+        let camera = CameraView {
+            position_m: DVec3::new(12.8, 14.0, 12.8),
+            forward: Vec3::new(0.02, -1.0, 0.01).normalize(),
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test target"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let settings = RenderSettings {
+            taa: false,
+            ..RenderSettings::default()
+        };
+        let frame = |r: &mut SmoothRenderer| {
+            r.last_frame_at = None;
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            r.render(&gpu.queue, &mut encoder, &view, &camera, &settings);
+            gpu.queue.submit(Some(encoder.finish()));
+            r.end_frame(&gpu.device);
+            r.read_lit_image_srgb8(&gpu.device, &gpu.queue).2
+        };
+        for _ in 0..30 {
+            frame(&mut r); // the exposure settles
+        }
+        let fine = frame(&mut r);
+        // The level is chosen as if from far away.
+        r.last_camera_pos = Some(DVec3::new(100.0, 8.0, 12.0));
+        settle_budgeted(&gpu, &mut r, &mut world);
+        let fading = r.fades.iter(r.fade_clock_s).count();
+        assert_eq!(fading, r.cpu.len(), "every chunk changed its level");
+        for region in r.regions.values() {
+            assert!(steady_ranges(&region.chunks, |p| r.fades.contains(p)).is_empty());
+            let all = steady_ranges(&region.chunks, |_| false);
+            let count = region.terrain.as_ref().map_or(0, |t| t.index_count);
+            assert_eq!(all, vec![0..count], "steady regions draw in one piece");
+        }
+        // The frame of the change looks like the one before it: nothing pops.
+        let first = frame(&mut r);
+        r.fade_clock_s += 0.5 * crate::lod_fade::FADE_S;
+        let half = frame(&mut r);
+        assert_eq!(r.draw.fades.len() % 2, 0);
+        let drawn = r.draw.fades.len() / 2;
+        assert!(drawn > 8, "{drawn} chunks fade in view");
+        assert!(r.draw.steady.values().all(Vec::is_empty));
+        r.fade_clock_s += crate::lod_fade::FADE_S;
+        let coarse = frame(&mut r);
+        assert!(r.fades.is_empty() && r.draw.fades.is_empty() && r.draw.steady.is_empty());
+        // Half way every pixel shows one of the two surfaces: its brightness lies between them (a
+        // hole would show the sky or black).
+        let luma = |i: &[u8], k: usize| {
+            i[k * 4..k * 4 + 3]
+                .iter()
+                .map(|&c| i32::from(c))
+                .sum::<i32>()
+        };
+        let changed = |a: &[u8], b: &[u8]| {
+            (0..64 * 64)
+                .filter(|&k| (luma(a, k) - luma(b, k)).abs() > 12)
+                .count()
+        };
+        let (popped, swapped) = (changed(&fine, &first), changed(&fine, &coarse));
+        assert!(popped * 10 < swapped, "{popped} of {swapped} pixels pop");
+        let holes = (0..64 * 64)
+            .filter(|&k| {
+                let (a, b, h) = (luma(&fine, k), luma(&coarse, k), luma(&half, k));
+                h < a.min(b) - 90 || h > a.max(b) + 90
+            })
+            .count();
+        assert!(holes < 20, "{holes} pixels show neither surface");
+        // An unloaded chunk leaves the same way, and its region with it.
+        let gone = ChunkPos::new(2, 1, 2);
+        world.remove_chunk(gone);
+        r.last_camera_pos = Some(DVec3::new(100.0, 8.0, 12.0));
+        settle_budgeted(&gpu, &mut r, &mut world);
+        assert_eq!(r.fades.iter(r.fade_clock_s).count(), 1);
+        assert!(r.fades.contains(gone));
+        r.fades.expire(r.fade_clock_s + crate::lod_fade::FADE_S);
+        assert!(r.fades.is_empty() && r.departed.is_empty() && r.arrived.is_empty());
     }
 
     /// A 200k-chunk backlog with the camera moving: the budgeted sync stays within its budget
