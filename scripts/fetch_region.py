@@ -6,7 +6,9 @@
 
     uv run scripts/fetch_region.py --lat 42.422 --lon 11.115 --size-km 4.0 --out packs/tuscany_2100
 
-Writes heightmap.png, terrain_dem.ron and structures.ron; other files of the pack are left alone.
+Writes heightmap.png, terrain_dem.ron, structures.ron and map.png (the real map of the same square,
+for the minimap; alone with --map-only); other files of the pack are left alone. The map must be
+credited: set `map_credit` in pack.ron.
 World axes: x runs east, z runs south, the origin is the north-west corner of the region.
 """
 
@@ -24,8 +26,11 @@ from PIL import Image
 from scipy import ndimage
 
 TILES = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+MAP_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"  # (c) OpenStreetMap contributors
 OVERPASS = "https://overpass-api.de/api/interpreter"
 ZOOM = 13
+MAP_PIXELS = 1024  # edge of map.png
+MAX_MAP_TILES = 100  # the tile server is run on donations: no bulk downloads
 PIXEL_M = 10.0  # of the heightmap
 SEA_BELOW_M = 0.5
 SEA_PIXELS = 50  # smallest patch that is sea and not a flat spot
@@ -46,15 +51,15 @@ def get(url, data=None):
         return response.read()
 
 
-def tile_xy(lat, lon):
+def tile_xy(lat, lon, zoom=ZOOM):
     """Continuous Web Mercator tile coordinates."""
-    n = 2**ZOOM
+    n = 2**zoom
     return (lon + 180) / 360 * n, (1 - np.arcsinh(np.tan(np.radians(lat))) / math.pi) / 2 * n
 
 
-def sample(grid, x, y):
-    """Bilinear samples of `grid`, where whole numbers are pixel centres."""
-    return ndimage.map_coordinates(grid, [y, x], order=1, mode="nearest")
+def sample(grid, x, y, order=1):
+    """Samples of `grid` (bilinear by default), where whole numbers are pixel centres."""
+    return ndimage.map_coordinates(grid, [y, x], order=order, mode="nearest")
 
 
 def with_sea_bed(elevation):
@@ -67,19 +72,45 @@ def with_sea_bed(elevation):
     return np.where(sea, bed, np.maximum(elevation, SEA_BELOW_M))
 
 
-def fetch_elevation(to_latlon, size_m):
-    """Elevation in metres at the pixel centres of the heightmap."""
-    n = round(size_m / PIXEL_M)
+def pixel_centres(to_latlon, size_m, n):
+    """Latitude and longitude of the pixel centres of an image of the region, `n` pixels wide."""
     centres = (np.arange(n) + 0.5) * size_m / n
-    lat, lon = to_latlon(*np.meshgrid(centres, centres))
-    tx, ty = tile_xy(lat, lon)
+    return to_latlon(*np.meshgrid(centres, centres))
+
+
+def fetch_mosaic(url, zoom, tx, ty):
+    """The tiles around the tile coordinates as one RGB array, and the coordinates in its pixels."""
     x0, x1, y0, y1 = int(tx.min()), int(tx.max()), int(ty.min()), int(ty.max())
     rows = []
     for y in range(y0, y1 + 1):
-        tiles = [get(TILES.format(z=ZOOM, x=x, y=y)) for x in range(x0, x1 + 1)]
+        tiles = [get(url.format(z=zoom, x=x, y=y)) for x in range(x0, x1 + 1)]
         rows.append(np.hstack([np.asarray(Image.open(io.BytesIO(t)).convert("RGB")) for t in tiles]))
-    r, g, b = np.moveaxis(np.vstack(rows).astype(float), -1, 0)
-    return with_sea_bed(sample(r * 256 + g + b / 256 - 32768, (tx - x0) * 256 - 0.5, (ty - y0) * 256 - 0.5))
+    return np.vstack(rows).astype(float), (tx - x0) * 256 - 0.5, (ty - y0) * 256 - 0.5
+
+
+def fetch_elevation(to_latlon, size_m):
+    """Elevation in metres at the pixel centres of the heightmap."""
+    tx, ty = tile_xy(*pixel_centres(to_latlon, size_m, round(size_m / PIXEL_M)))
+    rgb, px, py = fetch_mosaic(TILES, ZOOM, tx, ty)
+    r, g, b = np.moveaxis(rgb, -1, 0)
+    return with_sea_bed(sample(r * 256 + g + b / 256 - 32768, px, py))
+
+
+def fetch_map(to_latlon, size_m):
+    """The street map of exactly the square of the heightmap, north up."""
+    lat, lon = pixel_centres(to_latlon, size_m, MAP_PIXELS)
+    # The first zoom level at least as fine as the image.
+    zoom = 1
+    while zoom < 19 and np.ptp(tile_xy(lat, lon, zoom)[0]) * 256 < MAP_PIXELS:
+        zoom += 1
+    tx, ty = tile_xy(lat, lon, zoom)
+    count = (int(tx.max()) - int(tx.min()) + 1) * (int(ty.max()) - int(ty.min()) + 1)
+    if count > MAX_MAP_TILES:
+        raise SystemExit(f"the map needs {count} tiles, more than {MAX_MAP_TILES}")
+    rgb, px, py = fetch_mosaic(MAP_TILES, zoom, tx, ty)
+    channels = [sample(channel, px, py, order=3) for channel in np.moveaxis(rgb, -1, 0)]
+    print(f"map: {count} tiles of zoom {zoom}, {size_m / MAP_PIXELS:.2f} m per pixel")
+    return Image.fromarray(np.clip(np.round(np.stack(channels, -1)), 0, 255).astype(np.uint8))
 
 
 def number(text):
@@ -143,6 +174,7 @@ def main():
     parser.add_argument("--size-km", type=float, default=4.0)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--max-buildings", type=int, default=220)
+    parser.add_argument("--map-only", action="store_true", help="write map.png and nothing else")
     args = parser.parse_args()
 
     size_m = args.size_km * 1000
@@ -151,6 +183,10 @@ def main():
     to_latlon = lambda x, z: (args.lat - (z - size_m / 2) / lat_m, args.lon + (x - size_m / 2) / lon_m)
     to_xz = lambda lat, lon: (size_m / 2 + (lon - args.lon) * lon_m, size_m / 2 - (lat - args.lat) * lat_m)
     args.out.mkdir(parents=True, exist_ok=True)
+
+    fetch_map(to_latlon, size_m).save(args.out / "map.png", optimize=True)
+    if args.map_only:
+        return
 
     elevation = fetch_elevation(to_latlon, size_m)
     lo, hi = math.floor(elevation.min()), math.ceil(elevation.max())

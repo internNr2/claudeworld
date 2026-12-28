@@ -4,8 +4,11 @@
 // The terrain (heightmap.png, terrain_dem.ron) and the ruins (structures.ron) are real and come from
 //     uv run scripts/fetch_region.py --lat 42.422 --lon 11.115 --size-km 4.0 --out packs/tuscany_2100
 // Buildings (c) OpenStreetMap contributors (ODbL 1.0); elevation from the AWS Terrain Tiles.
+// The minimap (map.png) is the standard map of openstreetmap.org, (c) OpenStreetMap contributors, data
+// under the ODbL 1.0, https://www.openstreetmap.org/copyright; made by the same script (--map-only).
 (
     name: "tuscany_2100",
     display_name: "Tuscany 2100",
     description: "Monte Argentario on the coast of Tuscany at the end of a century of warming: the real mountain and coves, Porto Santo Stefano in ruins, and the machines that still guard its houses.",
+    map_credit: "© OpenStreetMap contributors",
 )

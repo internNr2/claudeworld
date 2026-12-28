@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–15 complete, Round 16 (real terrain and ruins) on `feat/r16-real-dem-tuscany-ruins` · **1,528 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–16 complete, Round 17 (minimap and open sea) on `feat/r17-real-minimap-horizon` · **1,540 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -20,7 +20,7 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 # Survive on the real Monte Argentario: its terrain, coves and ruined buildings
 cargo run --release -p cw_app -- --renderer smooth --pack packs/tuscany_2100 --world worlds/tuscany --survival
 
-# Make a pack of any other place (needs uv; writes the heightmap, terrain_dem.ron and structures.ron)
+# Make a pack of any other place (needs uv; writes the heightmap, terrain_dem.ron, structures.ron and map.png)
 uv run scripts/fetch_region.py --lat 42.422 --lon 11.115 --size-km 4.0 --out packs/tuscany_2100
 
 # Run the full quality gate (fmt, clippy -D warnings, nextest, doc tests)
@@ -42,6 +42,7 @@ uv run scripts/fetch_region.py --lat 42.422 --lon 11.115 --size-km 4.0 --out pac
 | `C` / `X` | Roast raw food at the aimed fire or hot machine / eat the richest food |
 | `T` / `Shift+T` | Shoot or throw the projectile in hand (hold to repeat; costs its ammunition on foot, free in fly mode) / next projectile |
 | `L` / `M` | Toggle handheld lantern / open Micro-Voxel Workbench window |
+| `F2` | Minimap: 600 m around the player / whole world / off |
 | `Tab` / `F1` / `Esc` / `F3` | Inventory / Controls & Audio Volume / Pause & Save / Debug windows |
 
 ---
@@ -172,10 +173,28 @@ GPU frame, p50 in ms (3200x1800 output, `--bench-gpu-headless`, interleaved pair
 - **`packs/tuscany_2100`:** 4 x 4 km of Monte Argentario with a summit of 364 m. Of the 220 most notable buildings of Porto Santo Stefano and its hills 216 stand (the others would be in water), 18 of them around the start, guarded by 11 machines. The pack has its own Mediterranean climate, scrub and rivers.
 - **Screenshots and `--bench-gpu-headless` open no visible window** and never become the active app.
 
+### Minimap & Open Sea (Round 17)
+- **A minimap with the real map:** in `tuscany_2100` the top right corner shows the OpenStreetMap map of Monte Argentario with the player's arrow, `N`, the place and the height above the sea. `F2` cycles 600 m around the player, the whole world and off (`--set minimap=0|1|2`). It makes way for the machine panel while the inventory is open.
+- **It lies exactly on the terrain:** `map.png` covers the square of `heightmap.png`, north (`-z`) up. Sea and land of the two agree on 98 % of the pixels (86 % and 89 % with either axis mirrored); a test keeps it so. `fetch_region.py --map-only` makes the map alone (30 tiles for 4 km), and `map_credit` in `pack.ron` is shown below it.
+- **Every other world** gets a shaded relief with its waters, drawn from the world plan.
+- **The sea goes on to the horizon** wherever it reaches the edge of a world: the lower half of the sky is an endless sea plane with the optics, reflections and haze of the far water. No geometry and no extra pass.
+- `--set debug_ui=0` closes the debug panel for screenshots with a free camera.
+
+GPU frame, p50 in ms (AC power, 3200x1800 output, `--bench-gpu-headless`, 3 interleaved pairs; "change" is the median of the paired differences):
+
+| Scene | Main pass before | After | Change | Whole frame |
+|---|---|---|---|---|
+| Hillside above Porto Santo Stefano | 8.55 | 8.50 | -0.12 (pairs -0.21 to +0.15: noise) | -0.21 (noise) |
+| Sky only | 0.263 | 0.273 | **+0.01** | -0.05 (noise) |
+| 300 m above the coast, open sea over most of the picture | 0.263 | 0.371 | **+0.11** | +0.09 |
+
+- **The last scene misses the budget of 0.05 ms.** The first version cost +0.26 ms there and +0.07 ms on a plain sky, because the longer shader slowed every pixel of the sky; hence the two half domes with a pipeline each.
+
 ---
 
 ## Known Open Loops & Future Candidates
-- **Nothing is drawn beyond the edge of a world:** looking out over the sea of `tuscany_2100` a beige band lies between the water and the horizon, and where the real land goes on it ends in a straight cut. An endless sea around every world would fix the first.
+- **Land still ends in a straight cut at the edge of a world**, and so does shallow water: the sea beyond is deep, so off a coast that crosses the edge the turquoise stops at a line. The sea beyond the edge has no ripples close by either. A real map also ends there.
+- The map has 3.9 m per pixel (1024 pixels for 4 km), so street names look a little soft in the near view of the minimap.
 - The sea bed of a fetched region is made up (the elevation tiles are flat at 0 m there), and so are most building heights. Footprints are the bounding boxes of the real ones, turned to the axes of the world.
 - The frames of `--bench-gpu-headless` in the Lab hold only about 22 GPU timings out of 120; the build before Round 16 does the same.
 - **Rock slopes in the nearest far ring cost +0.73 ms** when they fill the view (Round 15). Tuning the arithmetic did not help; the next design to try is baking the tilted normal and the tones of ring 0 into its textures. The Round 15 numbers should also be repeated on AC power.

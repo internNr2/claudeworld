@@ -234,6 +234,7 @@ pub const CONTROLS: [(&str, &[(&str, &str)]); 4] = [
         &[
             ("L", "Lantern"),
             ("F1", "This card"),
+            ("F2", "Minimap: near, whole world, off"),
             ("Esc", "Menu, free the mouse"),
             ("F3", "Debug panel"),
         ],

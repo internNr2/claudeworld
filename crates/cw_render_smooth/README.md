@@ -169,6 +169,10 @@ the head hangs, the idle motion stops and the visor goes dark but for a flicker.
 
 - Chunk meshes are batched per 4 x 4 x 4 chunk region (CPU meshes stay per chunk; a region is
   re-merged and re-uploaded when any of its chunks changes), so a frame draws ~100-200 regions.
+- The open sea (R17): `set_open_sea(Some(level_m))` lets the sea go on beyond the edge of the world to
+  the horizon. The sky is then drawn as two half domes that share the horizon, and the lower one runs
+  `fs_open_sea`: the far limit of `fs_water` on an endless plane (no ripples), without geometry,
+  depth or an extra pass. Only the pixels nothing covers are shaded.
 - The far terrain is a 4-ring clipmap (`far_mesh`: 4/8/16/32 m cells out to 384/640/1536 m/world
   edge) in 4 quadrant tiles per ring (ring 0: tiles of 96 m), rebuilt when the camera moves 32 m; ring borders are stitched.
   Each rebuild also bakes per-ring 256 x 256 surface textures (`far_surface`: baked normals with

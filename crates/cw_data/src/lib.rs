@@ -8,6 +8,7 @@ pub mod dem;
 pub mod error;
 pub mod gas;
 pub mod machine;
+pub mod map;
 pub mod material;
 pub mod needs;
 pub mod pack;
@@ -35,6 +36,7 @@ pub use gas::{
     GasValidation, MAX_GAS_SPECIES, MAX_MASS_EXTINCTION_M2_KG, Particle, atomic_mass_g_mol,
 };
 pub use machine::{MachineDef, MachineError, MachineRegistry, MachineRole};
+pub use map::{MAP_FILE, MapError, MapImage};
 pub use material::{
     DEFAULT_EMISSIVITY, DetailPattern, ElectricalProps, Granular, Hydraulic,
     MAX_LUMINOUS_EFFICACY_LM_PER_W, Magnus, Material, MicroShape, Optics, Phase, Roasting,

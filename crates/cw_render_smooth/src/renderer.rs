@@ -717,7 +717,8 @@ struct EnvUniform {
     season: [f32; 4],
     /// `wind` of the previous frame.
     wind_prev: [f32; 4],
-    /// World height (m) the water levels of the hydro surface texture count from.
+    /// World height (m) the water levels of the hydro surface texture count from, height (m) of
+    /// the camera above the open sea (0: under it, or no sea).
     water: [f32; 4],
     /// Camera-relative place (m) and strength (0..1) of a lightning flash.
     lightning: [f32; 4],
@@ -879,6 +880,10 @@ pub struct SmoothRenderer {
     loaded_box: Option<[(i32, i32); 2]>,
     // Far clipmap: the plan data (kept for rebuilding), the camera it was built for, its tiles.
     far_data: Option<Arc<FarTerrainData>>,
+    /// Level (m) of the sea around the world, if it lies by the sea.
+    open_sea_m: Option<f32>,
+    /// Height (m) of the camera of this frame above that sea; 0 under it and without one.
+    above_sea_m: f32,
     /// The generator surface ring 0 of the far clipmap follows.
     far_sampler: Option<Arc<dyn SurfaceSampler>>,
     /// Camera `(x, z)` the drawn clipmap was built for, and its centre.
@@ -985,6 +990,8 @@ pub struct SmoothRenderer {
     offsets_bind: wgpu::BindGroup,
     shadow_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
+    /// The open sea below the horizon, in place of the lower half of the sky.
+    sea_pipeline: wgpu::RenderPipeline,
     /// The voxel terrain, one pipeline per [`GroundFx`] variant (by `GroundFx::index`): each frame
     /// draws the one with only the weather shading that can show.
     terrain_pipelines: Vec<wgpu::RenderPipeline>,
@@ -1508,34 +1515,38 @@ impl SmoothRenderer {
             alpha_to_coverage_enabled: false,
         };
         let color_target = opaque_targets(hdr_format);
-        let sky_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("smooth sky"),
-            layout: Some(&main_layout),
-            vertex: wgpu::VertexState {
-                module: &terrain_module,
-                entry_point: Some("vs_sky"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                // At the far plane: passes only where nothing opaque was drawn (cleared to 0).
-                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &terrain_module,
-                entry_point: Some("fs_sky"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_sky = |label: &str, entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&main_layout),
+                vertex: wgpu::VertexState {
+                    module: &terrain_module,
+                    entry_point: Some("vs_sky"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    // At the far plane: passes only where nothing opaque was drawn (cleared to 0).
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample,
+                fragment: Some(wgpu::FragmentState {
+                    module: &terrain_module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &color_target,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let sky_pipeline = make_sky("smooth sky", "fs_sky");
+        let sea_pipeline = make_sky("smooth open sea", "fs_open_sea");
         // The voxel terrain in one variant per subset of the ground shading (`GroundFx`).
         let make_terrain = |label: &str, entry: [&str; 2], constants: &[(&str, f64)]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1850,6 +1861,8 @@ impl SmoothRenderer {
             loaded_box: None,
             smoke,
             far_data: None,
+            open_sea_m: None,
+            above_sea_m: 0.0,
             far_sampler: None,
             far_built_at: None,
             far_centre: None,
@@ -1918,6 +1931,7 @@ impl SmoothRenderer {
             offsets_bind,
             shadow_pipeline,
             sky_pipeline,
+            sea_pipeline,
             terrain_pipelines,
             fade_pipeline,
             far_pipelines,
@@ -2858,6 +2872,12 @@ impl SmoothRenderer {
     /// [`crate::far_relief`]). Takes effect with the next [`Self::set_far_terrain`].
     pub fn set_far_surface_sampler(&mut self, sampler: Option<Arc<dyn SurfaceSampler>>) {
         self.far_sampler = sampler;
+    }
+
+    /// Sets the level (m) of the sea that goes on beyond the edge of the world to the horizon;
+    /// `None` for a world that does not lie by the sea.
+    pub fn set_open_sea(&mut self, level_m: Option<f32>) {
+        self.open_sea_m = level_m;
     }
 
     /// Keeps the plan height field and builds the far terrain and water clipmap from it around
@@ -4744,6 +4764,8 @@ impl SmoothRenderer {
         self.precip
             .prepare_roof(queue, &self.mirror, &self.table, cam);
         let weather_u = weather.uniform();
+        self.above_sea_m =
+            (self.open_sea_m).map_or(0.0, |sea| (cam.y - f64::from(sea)).max(0.0) as f32);
         let env = EnvUniform {
             cloud_map: shadow.map,
             cloud_drift: shadow.drift,
@@ -4757,7 +4779,7 @@ impl SmoothRenderer {
             weather: weather_u.weather,
             season: weather_u.season,
             wind_prev: wind.prev,
-            water: [surface.reference_m, 0.0, 0.0, 0.0],
+            water: [surface.reference_m, self.above_sea_m, 0.0, 0.0],
             lightning: lightning_flash,
         };
         queue.write_buffer(&self.env_buffer, 0, bytemuck::bytes_of(&env));
@@ -5108,7 +5130,14 @@ impl SmoothRenderer {
         if !self.skip("sky") {
             pass.set_pipeline(&self.sky_pipeline);
             pass.set_bind_group(0, &self.frame_bind, &[]);
-            pass.draw(0..3, 0..1);
+            // Vertex ranges of `vs_sky`: the screen, or the halves above and below the horizon.
+            if self.above_sea_m > 0.0 {
+                pass.draw(3..15, 0..1);
+                pass.set_pipeline(&self.sea_pipeline);
+                pass.draw(15..27, 0..1);
+            } else {
+                pass.draw(0..3, 0..1);
+            }
         }
         drop(pass);
         // Half-resolution GTAO of the ambient light, then the full-resolution composite: contact
@@ -6805,6 +6834,84 @@ mod tests {
             // The first frame after a resize redraws every cascade.
             assert!(timings.iter().any(|t| t.shadow_ms > 0.0), "{timings:?}");
         }
+    }
+
+    /// Looks out of an empty world with and without a sea around it: the sea is there below the
+    /// horizon only, and only for a camera above it (skipped without a GPU).
+    #[test]
+    fn the_open_sea_fills_the_view_below_the_horizon() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU adapter, skipping");
+            return;
+        };
+        let registry = MaterialRegistry::load_bundled().expect("materials");
+        let mut world = VoxelWorld::new(VoxelBounds::new(
+            VoxelPos::new(0, 0, 0),
+            VoxelPos::new(32, 32, 32),
+        ));
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let size = (160, 100);
+        let view = (gpu.device)
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("test target"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        // Level, so the horizon is in the middle of the picture.
+        let camera = CameraView {
+            position_m: DVec3::new(1.6, 100.0, 1.6),
+            forward: Vec3::new(0.6, 0.0, 0.8),
+        };
+        let mut renderer = SmoothRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            format,
+            &mut world,
+            &registry,
+            size,
+            size,
+            MesherKind::SurfaceNets,
+        );
+        // Mean colour of the rows from..to with the sea at `level_m`.
+        let mut rows = |level_m: Option<f32>| {
+            renderer.set_open_sea(level_m);
+            renderer.reset_history();
+            let mut encoder = gpu
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            let settings = RenderSettings::default();
+            renderer.render(&gpu.queue, &mut encoder, &view, &camera, &settings);
+            gpu.queue.submit(Some(encoder.finish()));
+            renderer.end_frame(&gpu.device);
+            let rgba = renderer.read_lit_image_srgb8(&gpu.device, &gpu.queue).2;
+            [(0, 45), (55, 100)].map(|(from, to)| {
+                let part = &rgba[(from * size.0 * 4) as usize..(to * size.0 * 4) as usize];
+                [0, 1, 2].map(|c| {
+                    let sum: u32 = part.chunks_exact(4).map(|p| u32::from(p[c])).sum();
+                    sum as f32 / (part.len() / 4) as f32
+                })
+            })
+        };
+        let diff = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).abs()).sum::<f32>();
+        let [none, sea, below] = [None, Some(80.0), Some(120.0)].map(&mut rows);
+        // The exposure follows the darker picture, so the sky may change, but alike in all colours.
+        let sky = [0, 1, 2].map(|c| sea[0][c] - none[0][c]);
+        let spread = sky.iter().fold(f32::MIN, |a, &b| a.max(b))
+            - sky.iter().fold(f32::MAX, |a, &b| a.min(b));
+        assert!(spread < 6.0, "sky {none:?} {sea:?}");
+        assert!(diff(none[1], sea[1]) > 30.0, "sea {none:?} {sea:?}");
+        assert!(sea[1][2] > sea[1][0] + 20.0, "the sea is blue: {sea:?}");
+        assert!(diff(none[1], below[1]) < 1.0, "under it {none:?} {below:?}");
     }
 
     /// Renders a rock slab with a pool, a box and a point light and checks that every Stage 3A

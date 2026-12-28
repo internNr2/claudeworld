@@ -3,6 +3,7 @@
 mod animals_panel;
 mod industry_panel;
 mod lab_panel;
+mod minimap;
 mod player_hud;
 mod sculpt_hud;
 mod widgets;
@@ -15,6 +16,9 @@ pub use industry_panel::{
     IndustryMachineRow, IndustryPanelData, IndustryPanelOutput, industry_section,
 };
 pub use lab_panel::{LabPanelOutput, LabPanelState};
+pub use minimap::{
+    LOCAL_VIEW_M, MINIMAP_PT, MapWindow, MinimapData, MinimapMode, bearing_rad, map_uv, minimap,
+};
 pub use player_hud::{
     CONTROLS, ControlsOutput, HandTool, PlaceSlot, PlayerHudData, PlayerVitals, SoundSettings,
     WeatherAlert, WeatherEvent, controls_card, controls_hint, crosshair_prompt, crosshair_toast,

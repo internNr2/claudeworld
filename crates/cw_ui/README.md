@@ -23,4 +23,6 @@ New panels (animals, industry) go here as a state struct, an output struct and a
 
 **Comforts (R11 stage 3).** `PlayerVitals::{sheltered, warmed}` show the pills `Sheltered` and `Warm` above the vitals; out in the open there are none.
 
+**Minimap (R17).** `minimap(ctx, &MinimapData)`: a 220 pt square in the top right corner with a picture of the world (a texture of the caller, north up), the player's arrow, `N`, the place and height above the sea, and the credit of the picture. `MinimapMode` is `Local` (600 m around the player, stopping at the edges of the world), `Full` or `Hidden`; `next()` cycles. The geometry is pure and tested: `map_uv` (world `(x, z)` to picture), `bearing_rad` (camera yaw to compass bearing), `MapWindow` (what part of the world shows).
+
 **Extreme weather (R14 stage 4).** `PlayerVitals::weather` (`WeatherAlert { event, intensity }`) adds a `Heatwave`, `Superstorm` or `Drought` pill while the intensity is above 0.1; `weather_badge` shows it without the vitals.
