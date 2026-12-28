@@ -75,11 +75,14 @@ pub fn pack_bend_actors(cam: DVec3, actors: &[BendActor]) -> ([[f32; 4]; MAX_BEN
 }
 
 /// What the shaders get: `wind` = (direction x, z, speed m/s, gust travel m) and
-/// `clock` = (wind clock s, step since the previous frame s, bend actor count, 0).
+/// `clock` = (wind clock s, step since the previous frame s, bend actor count, wind clock of the
+/// previous frame s). `prev` is the `wind` of the previous frame: the vegetation passes place each
+/// vertex in it too, for the motion vectors of the temporal upscaler.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WindUniform {
     pub wind: [f32; 4],
     pub clock: [f32; 4],
+    pub prev: [f32; 4],
 }
 
 /// The smoothed wind and the phase of the gust pattern.
@@ -92,6 +95,9 @@ pub(crate) struct WindState {
     travel_m: f64,
     /// Wind clock of the last [`WindState::advance`].
     last_s: Option<f64>,
+    /// `wind` and wrapped clock the last [`WindState::advance`] returned: exactly what the previous
+    /// frame was drawn with.
+    drawn: Option<([f32; 4], f32)>,
 }
 
 impl Default for WindState {
@@ -104,6 +110,7 @@ impl Default for WindState {
             wind: CALM_DIRECTION * MIN_BREEZE_M_S,
             travel_m: 0.0,
             last_s: None,
+            drawn: None,
         }
     }
 }
@@ -160,9 +167,16 @@ impl WindState {
         let speed = self.wind.length();
         let dir = self.wind / speed.max(1.0e-6);
         self.travel_m = (self.travel_m + f64::from(speed * dt)).rem_euclid(GUST_PERIOD_M);
+        let wind = [dir.x, dir.y, speed, self.travel_m as f32];
+        let clock_s = now.rem_euclid(CLOCK_WRAP_S) as f32;
+        let (prev, prev_clock_s) = self
+            .drawn
+            .replace((wind, clock_s))
+            .unwrap_or((wind, clock_s));
         WindUniform {
-            wind: [dir.x, dir.y, speed, self.travel_m as f32],
-            clock: [now.rem_euclid(CLOCK_WRAP_S) as f32, dt, actors as f32, 0.0],
+            wind,
+            clock: [clock_s, dt, actors as f32, prev_clock_s],
+            prev,
         }
     }
 }
@@ -265,6 +279,36 @@ mod tests {
         let back = w.advance(0);
         assert_eq!(back.clock[1], 0.0);
         assert_eq!(back.wind[3], u.wind[3]);
+    }
+
+    #[test]
+    fn the_previous_wind_is_exactly_what_the_last_frame_was_drawn_with() {
+        // A gale that turns and grows, past the wrap of the clock and of the gust pattern.
+        let run = || {
+            let mut w = WindState::default();
+            (0..400)
+                .map(|i| {
+                    let a = i as f32 * 0.02;
+                    w.set(SurfaceWind {
+                        wind_m_s: [30.0 * a.cos(), 30.0 * a.sin()],
+                        time_s: CLOCK_WRAP_S - 3.0 + f64::from(i) / 60.0,
+                    });
+                    w.advance(2)
+                })
+                .collect::<Vec<_>>()
+        };
+        let frames = run();
+        // The first frame has no history: it reports no motion.
+        assert_eq!(frames[0].prev, frames[0].wind);
+        assert_eq!(frames[0].clock[3], frames[0].clock[0]);
+        for f in frames.windows(2) {
+            assert_eq!(f[1].prev, f[0].wind);
+            assert_eq!(f[1].clock[3], f[0].clock[0]);
+            assert!(f[1].prev.iter().chain(&f[1].clock).all(|x| x.is_finite()));
+        }
+        assert!(frames.iter().any(|f| f.clock[0] < f.clock[3]), "wraps");
+        assert!(frames.iter().any(|f| f.wind[3] < f.prev[3]), "wraps");
+        assert_eq!(frames, run());
     }
 
     #[test]

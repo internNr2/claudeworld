@@ -80,6 +80,8 @@ pub const PART_LEAF: f32 = 2.0;
 pub const PART_CUT: f32 = 3.0;
 /// Vertex part: soft organic surface (moss, fungi) in the tint or the accent colour.
 pub const PART_SOFT: f32 = 4.0;
+/// Vertex part: an untextured solid leaf blade (sedge) with foliage lighting.
+pub const PART_BLADE: f32 = 5.0;
 
 /// How the items of a kind are drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -193,7 +195,8 @@ pub struct ScatterVertex {
     pub uv: [f32; 2],
     /// x: part (`PART_*`), y: ambient factor (crevice AO of rock, tint of leaves), z: leaf style
     /// layer (bark: the bark style layer), w: accent share of a soft part (0 the rule's tint, 1 its accent colour), or 1 on the
-    /// bark of living stems (twig bark colour instead of the tint).
+    /// bark of living stems (twig bark colour instead of the tint), or the pigment of a leaf card
+    /// or blade: -1 a young lime shoot, 0 mature (the rule's own tint), 1 dry golden brown.
     pub data: [f32; 4],
 }
 
@@ -328,7 +331,11 @@ impl ScatterMesh {
                     if leaf { PART_LEAF } else { PART_BARK },
                     f32::from(v.extra[2]) / 255.0 * 1.25,
                     f32::from(layer),
-                    if twig_bark && !leaf { 1.0 } else { 0.0 },
+                    match (leaf, twig_bark) {
+                        (true, _) => (f32::from(v.normal[3]) / 127.0).max(-1.0),
+                        (false, true) => 1.0,
+                        (false, false) => 0.0,
+                    },
                 ],
             });
         }

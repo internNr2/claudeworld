@@ -101,7 +101,7 @@ fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>, snow: f32) -> vec3<f32> {
 fn vs_cover(v: CoverIn) -> CoverVs {
     let push = bend_push(v.ip.xyz - frame.cam_pos.xyz);
     let snow = cover_snow(v);
-    let rel = cover_place(v, frame_wind(0.0), push, snow);
+    let rel = cover_place(v, frame_wind(), push, snow);
     var out: CoverVs;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
@@ -110,8 +110,8 @@ fn vs_cover(v: CoverIn) -> CoverVs {
     out.id = bitcast<u32>(v.ip.x * 13.0 + v.ip.z * 7.0);
     out.color = season_foliage(v.ic.xyz, SEASON_GRASS, tree_hash(out.id));
     out.snow = snow;
-    // Exact sway motion: the same vertex one wind step ago, in this frame's camera space.
-    out.prev_clip = frame.prev_view_proj * vec4<f32>(cover_place(v, frame_wind(wind_step_s()), push, snow), 1.0);
+    // Exact sway motion: the same vertex in the previous frame's wind, in this frame's camera space.
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(cover_place(v, prev_frame_wind(), push, snow), 1.0);
     return out;
 }
 

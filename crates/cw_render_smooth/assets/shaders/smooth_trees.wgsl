@@ -138,14 +138,16 @@ fn blossom_mask(uv: vec2<f32>, amount: f32) -> f32 {
 
 // ---- Wind and bend actors (vertex stage) ----
 
-// The wind of this frame (`env`), as it was `back_s` seconds earlier (previous vertex positions).
-fn frame_wind(back_s: f32) -> Wind {
-    return Wind(env.wind.xy, env.wind.z, env.wind.w - env.wind.z * back_s, env.wind_clock.x - back_s, frame.cam_pos.xz);
+// The wind of this frame.
+fn frame_wind() -> Wind {
+    return Wind(env.wind.xy, env.wind.z, env.wind.w, env.wind_clock.x, frame.cam_pos.xz);
 }
 
-// Time step of the wind since the previous frame, s.
-fn wind_step_s() -> f32 {
-    return env.wind_clock.y;
+// The wind the previous frame was drawn with, for the previous vertex positions: its own
+// direction and speed too, since a gale that veers or freshens moves the gust phase far from the
+// world origin much more than its travel does.
+fn prev_frame_wind() -> Wind {
+    return Wind(env.wind_prev.xy, env.wind_prev.z, env.wind_prev.w, env.wind_clock.w, frame.cam_pos.xz);
 }
 
 // Beyond its radius a bend actor's push fades out over this margin, m.
@@ -189,6 +191,38 @@ fn bend_offset(push: vec2<f32>, h_m: f32, flex: f32) -> vec3<f32> {
 
 // ---- Lighting ----
 
+// Waxy cuticle of a leaf: normal reflectance of plant wax (n = 1.45) and the roughness of its
+// highlight close up; far away the unresolved leaf tilts widen the lobe to the second value.
+const LEAF_F0: f32 = 0.035;
+const LEAF_ROUGHNESS: vec2<f32> = vec2<f32>(0.40, 0.62);
+const LEAF_ROUGH_FADE_M: vec2<f32> = vec2<f32>(12.0, 90.0);
+// Share of the sky a leaf mirrors at grazing angles (its rough lobe blurs and dims the mirror).
+const LEAF_SHEEN: f32 = 0.30;
+// How waxy the fragment being shaded is (0 matte: twigs, petals, dry or snowed-on leaves .. 1).
+// Set by the foliage fragments before `tree_out`.
+var<private> g_leaf_wax: f32 = 1.0;
+// Factor of the direct sunlight on the fragment being shaded (caustics on submerged boulders).
+var<private> g_sun_gain: vec3<f32> = vec3<f32>(1.0);
+
+fn leaf_fresnel(c: f32) -> f32 {
+    let k = 1.0 - clamp(c, 0.0, 1.0);
+    let k2 = k * k;
+    return LEAF_F0 + (1.0 - LEAF_F0) * k2 * k2 * k;
+}
+
+// GGX highlight of the cuticle (what sunlight times n.l multiplies): `n` faces the unit view
+// direction `v`, `l` points to the sun. Kelemen's visibility term.
+fn leaf_specular(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, dist: f32) -> f32 {
+    let r = mix(LEAF_ROUGHNESS.x, LEAF_ROUGHNESS.y, smoothstep(LEAF_ROUGH_FADE_M.x, LEAF_ROUGH_FADE_M.y, dist));
+    let a2 = r * r * r * r;
+    let hv = l + v;
+    let h = hv * inverseSqrt(max(dot(hv, hv), 1.0e-6));
+    let ndh = max(dot(n, h), 0.0);
+    let ldh = max(dot(l, h), 0.0);
+    let dd = ndh * ndh * (a2 - 1.0) + 1.0;
+    return min(a2 / (3.14159 * dd * dd) * leaf_fresnel(ldh) * 0.25 / max(ldh * ldh, 0.15), 1.0);
+}
+
 // Colour of sunlight and skylight after passing through a leaf (relative to its albedo): thin
 // leaves let through mostly green and yellow.
 const LEAF_TRANSMIT_TINT: vec3<f32> = vec3<f32>(1.15, 1.25, 0.55);
@@ -208,8 +242,7 @@ fn contact_shade(h_m: f32, band_m: f32) -> f32 {
 // Ambient light through the back of a leaf card facing `n`: the hemisphere behind it, blended
 // between the sky overhead and the light bounced off the ground (no directional sky detail; a
 // second evaluation of the sky harmonics costs too much under heavy alpha-tested overdraw).
-fn ambient_behind(n: vec3<f32>) -> vec3<f32> {
-    let up = sky_irr_up();
+fn ambient_behind(n: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
     let sun_horizontal = sun_color() * (max(frame.sun.y, 0.0) * frame.sun.w);
     let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + up);
     return mix(ground_bounce, up, 0.5 - 0.5 * n.y);
@@ -246,12 +279,13 @@ fn weather_plant(albedo: vec3<f32>, wp: vec3<f32>, n0: vec3<f32>, n: ptr<functio
         let up = smoothstep(0.25, 0.75, n0.y);
         let k = env.weather.z * select(up, mix(0.35, 1.0, up), bark) * (1.0 - snow);
         a *= mix(1.0, WET_DARKEN, k);
-        g_wet_gloss = k;
+        g_wet_gloss = max(g_wet_gloss, k);
     }
     if (snow > 0.0) {
         a = mix(a, SNOW_ALBEDO, snow);
         *n = normalize(mix(*n, n0, snow * 0.6));
         *trans = *trans * (1.0 - 0.6 * snow);
+        g_leaf_wax *= 1.0 - snow;
     }
     return a;
 }
@@ -281,26 +315,29 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tr
         vis = sun_visibility(rel, ns, dot(rel, frame.cam_fwd.xyz), abs(ndl)) * cloud_sun_shadow(rel);
     }
     let sun_col = sun_color();
-    var ambient = ambient_light(n);
+    // Evaluated once: every use below shares it (foliage is drawn many layers deep).
+    let up = sky_irr_up();
+    var ambient = ambient_light_up(n, up);
     if (foliage) {
         // A leaf is lit from both faces: the sky and ground behind the card shine through it.
-        ambient += ambient_behind(n) * LEAF_TRANSMIT_TINT * (0.5 * trans);
+        ambient += ambient_behind(n, up) * LEAF_TRANSMIT_TINT * (0.5 * trans);
     }
     let shade = clamp(tint, 0.0, 1.2);
-    let sunlit = sun_col * (diffuse * sun_i * vis);
+    let sunlit = sun_col * g_sun_gain * (diffuse * sun_i * vis);
     var direct = albedo * (sunlit * mix(1.0, shade, 0.4));
 
     if (foliage && sun_i > 0.0) {
         // Sunlight transmitted through thin leaves to a viewer on the other side: a diffuse share
         // wherever the sun is behind the card, and a forward-scattering glow looking towards the
-        // sun; plus a faint waxy cuticle highlight on the lit face.
+        // sun; plus the highlight of the waxy cuticle on the lit face. It takes the ambient shade
+        // squared, so the inside of a crown stays rich and dark instead of glinting like plastic.
         let back = max(-ndl, 0.0);
         let forward = pow(max(dot(d, sun), 0.0), 3.0);
         let through = trans * back * (0.45 + 1.1 * forward);
         direct += albedo * LEAF_TRANSMIT_TINT * sun_col * (through * sun_i * vis * shade);
-        let hv = normalize(sun - d);
-        let ndh = max(dot(n, hv), 0.0);
-        direct += sun_col * (pow(ndh, 36.0) * 0.10 * max(ndl, 0.0) * sun_i * vis * shade);
+        if (ndl > 0.0 && vis > 0.0) {
+            direct += sun_col * (leaf_specular(n, -d, sun, dist) * g_leaf_wax * ndl * sun_i * vis * shade * shade);
+        }
     }
 
     // Local point lights (lanterns, fires, furnaces): foliage wraps the light around its edges and
@@ -314,8 +351,13 @@ fn tree_shade(rel: vec3<f32>, n: vec3<f32>, albedo: vec3<f32>, foliage: bool, tr
         pl = point_lights(rel, n, -d, mix(0.75, 0.2, g_wet_gloss));
         pl.spec *= 0.5;
     }
-    let pl_k = daylight_scale(sunlit, 1.0);
+    let pl_k = daylight_scale_up(sunlit, 1.0, up);
     var ambient_lit = albedo * ambient * shade + (albedo * pl.diffuse + pl.spec) * (shade * pl_k);
+    if (foliage) {
+        // Grazing sheen: the cuticle mirrors the sky above, never the ground or a shaded crown.
+        let graze = leaf_fresnel(dot(n, -d)) * (0.5 + 0.5 * n.y);
+        ambient_lit += up * (graze * LEAF_SHEEN * g_leaf_wax * shade * shade);
+    }
     if (g_wet_gloss > 0.0) {
         // A water film: a tight sun highlight and the sky mirrored at grazing angles.
         let r = reflect(d, n);
@@ -379,7 +421,7 @@ struct BotVs {
 
 @vertex
 fn vs_bot(v: BotIn) -> BotVs {
-    let rel = bot_place(v, frame_wind(0.0));
+    let rel = bot_place(v, frame_wind());
     let seed = bitcast<u32>(v.id.w);
     let bright = 0.82 + 0.36 * tree_hash(seed);
     let hue = (tree_hash(seed ^ 0x68E31DA4u) - 0.5) * 0.22;
@@ -397,8 +439,8 @@ fn vs_bot(v: BotIn) -> BotVs {
     out.foot_h = v.pos.y * v.ib.x;
     out.trunk_h = out.foot_h;
     out.trans = leaf_translucency(out.kind.y);
-    // Exact wind motion: the same vertex one wind step ago, in this frame's camera space.
-    let prev = bot_place(v, frame_wind(wind_step_s()));
+    // Exact wind motion: the same vertex in the previous frame's wind, in this frame's camera space.
+    let prev = bot_place(v, prev_frame_wind());
     out.prev_clip = frame.prev_view_proj * vec4<f32>(prev, 1.0);
     return out;
 }
@@ -430,8 +472,11 @@ fn bot_frag(in: BotVs, clipped: bool) -> Opaque {
         // Neutral texels take the foliage colour; brown twig texels take the bark colour.
         let woody = clamp((t.r - t.b - 0.05) * 8.0, 0.0, 1.0);
         albedo = mix(in.leaf * t.rgb, in.bark * (t.r * 3.0), woody);
+        g_leaf_wax = 1.0 - woody;
         if (in.blossom.a > 0.0) {
-            albedo = mix(albedo, in.blossom.rgb * (0.7 + 0.3 * t.g), blossom_mask(in.uv, in.blossom.a));
+            let petal = blossom_mask(in.uv, in.blossom.a);
+            albedo = mix(albedo, in.blossom.rgb * (0.7 + 0.3 * t.g), petal);
+            g_leaf_wax *= 1.0 - petal;
         }
         // Per-leaf tilt, midrib fold and veins, blended softly into the cohesive crown normal.
         let nm = textureSampleGrad(foliage_normal, leaf_samp, in.uv, i32(in.kind.y), duv1, duv2).xyz * 2.0 - 1.0;

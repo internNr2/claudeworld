@@ -7,6 +7,7 @@ use crate::ambient_particles::{AmbientAnchors, AmbientConditions, AmbientParticl
 use crate::atmos::{AERIAL_FAR_M, AtmosGpu, AtmosUniform, SKY_SH_BYTES, altitude_km};
 use crate::bodies::{BodiesGpu, BodyFrame, BodyInstance};
 use crate::cascade_cache::{self, CachedCascade, ShadowChange};
+use crate::caustics::CausticTile;
 use crate::chunk_mirror::ChunkMirror;
 use crate::clouds::{CloudFrame, CloudWeather, CloudsGpu};
 use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m, priority_m};
@@ -509,6 +510,10 @@ struct FrameDraw {
     far: Vec<usize>,
     far_shadow: Vec<usize>,
     far_water: Vec<usize>,
+    /// Regions of `main` at the water: their terrain draws with the waterline shading.
+    shore: BTreeSet<RegionPos>,
+    /// There is water near: boulders draw with the waterline shading, the caustic tile is baked.
+    caustics: bool,
     /// Cascades re-rendered this frame (the others keep their cached depth map).
     render_cascade: [bool; CASCADES],
     /// Cascade 1: copy the static map over the live layer, and draw the dynamic casters on top.
@@ -592,7 +597,7 @@ struct EnvUniform {
     w_suspended: [f32; 4],
     /// Wind direction (x, z), speed (m/s), gust travel (m).
     wind: [f32; 4],
-    /// Wind clock (s), its step (s), bend actor count.
+    /// Wind clock (s), its step (s), bend actor count, wind clock of the previous frame (s).
     wind_clock: [f32; 4],
     /// Bend actors: camera-relative feet position and radius (m).
     bend: [[f32; 4]; crate::wind::MAX_BEND_ACTORS],
@@ -600,6 +605,10 @@ struct EnvUniform {
     weather: [f32; 4],
     /// Snow line (m), spring, autumn and winter weights.
     season: [f32; 4],
+    /// `wind` of the previous frame.
+    wind_prev: [f32; 4],
+    /// World height (m) the water levels of the hydro surface texture count from.
+    water: [f32; 4],
 }
 
 /// The environment resources of the frame bind group (bindings 21 to 23).
@@ -607,6 +616,7 @@ struct EnvViews<'a> {
     cloud_shadow: &'a wgpu::TextureView,
     env: &'a wgpu::Buffer,
     hydro: &'a wgpu::TextureView,
+    caustics: &'a wgpu::TextureView,
     /// Far ring 0 heights and the seam distance field (see [`crate::seam_field`]).
     seam: &'a wgpu::Buffer,
 }
@@ -852,6 +862,7 @@ pub struct SmoothRenderer {
     clouds: CloudsGpu,
     /// Soil saturation and suspended sediment of the hydro window, for wet banks and turbidity.
     hydro_surface: HydroSurface,
+    caustics: CausticTile,
     /// Per-frame environment of the scene shaders (`Env` in smooth_terrain.wgsl).
     env_buffer: wgpu::Buffer,
     /// Water optics from the material registry: absorption rgb + backscatter ratio, scattering
@@ -1226,6 +1237,17 @@ impl SmoothRenderer {
                     count: None,
                 },
                 storage_entry(24, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                // The caustic tile.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 25,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let offsets_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1267,6 +1289,7 @@ impl SmoothRenderer {
         let atmos = AtmosGpu::new(device);
         let mut clouds = CloudsGpu::new(device, queue, hdr_format, &atmos);
         let hydro_surface = HydroSurface::new(device);
+        let caustics = CausticTile::new(device);
         let env_buffer = buffer(
             "smooth env",
             size_of::<EnvUniform>() as u64,
@@ -1312,6 +1335,7 @@ impl SmoothRenderer {
                 cloud_shadow: clouds.shadow_view(),
                 env: &env_buffer,
                 hydro: hydro_surface.view(),
+                caustics: caustics.view(),
                 seam: &seam_buffer,
             },
         );
@@ -1368,7 +1392,7 @@ impl SmoothRenderer {
             multiview_mask: None,
             cache: None,
         });
-        // The voxel terrain in one variant per subset of the weather shading (`GroundFx`).
+        // The voxel terrain in one variant per subset of the ground shading (`GroundFx`).
         let make_terrain = |label: &str, constants: &[(&str, f64)]| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -1707,6 +1731,7 @@ impl SmoothRenderer {
             atmos,
             clouds,
             hydro_surface,
+            caustics,
             env_buffer,
             water_optics,
             terrain_tex,
@@ -1881,6 +1906,10 @@ impl SmoothRenderer {
                 wgpu::BindGroupEntry {
                     binding: 24,
                     resource: env.seam.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 25,
+                    resource: wgpu::BindingResource::TextureView(env.caustics),
                 },
             ],
         })
@@ -3646,6 +3675,7 @@ impl SmoothRenderer {
                 cloud_shadow: self.clouds.shadow_view(),
                 env: &self.env_buffer,
                 hydro: self.hydro_surface.view(),
+                caustics: self.caustics.view(),
                 seam: &self.seam_buffer,
             },
         );
@@ -3661,6 +3691,7 @@ impl SmoothRenderer {
         let out_pixels = u64::from(self.targets.output.0) * u64::from(self.targets.output.1);
         let shadow = u64::from(SHADOW_SIZE) * u64::from(SHADOW_SIZE) * 4 * CASCADES as u64;
         self.mesh_bytes
+            + self.caustics.bytes()
             + self.water_bytes
             + self
                 .far_tiles
@@ -3716,6 +3747,7 @@ impl SmoothRenderer {
         if let Some(timer) = self.timer.as_mut() {
             timer.after_submit(device);
         }
+        self.hydro_surface.after_submit(device);
     }
 
     fn build_cascades(
@@ -4142,6 +4174,17 @@ impl SmoothRenderer {
         self.drawn_chunks = drawn_chunks;
         self.drawn_regions = draw.main.len();
         self.drawn_triangles = drawn_triangles;
+        // The shading makes the terrain pipeline dearer even on dry ground, so only the regions at
+        // the open water of the hydro grid (which knows its level) use it.
+        if let Some(tiles) = self.hydro_surface.water_tiles() {
+            draw.caustics = tiles.any();
+            let at_water = |rp: &&RegionPos| {
+                let min = region_origin(**rp);
+                tiles.touches([min.x, min.z], f64::from(REGION_M))
+            };
+            draw.shore = draw.main.iter().filter(at_water).copied().collect();
+        }
+        self.caustics.prepare(queue, anim_time_s);
         self.draw = draw;
         self.water.prepare(queue, cam);
         water_triangles += 2 * u64::from(self.water.patches());
@@ -4290,6 +4333,8 @@ impl SmoothRenderer {
             bend,
             weather: weather_u.weather,
             season: weather_u.season,
+            wind_prev: wind.prev,
+            water: [surface.reference_m, 0.0, 0.0, 0.0],
         };
         queue.write_buffer(&self.env_buffer, 0, bytemuck::bytes_of(&env));
         let uniform = FrameUniform {
@@ -4559,6 +4604,9 @@ impl SmoothRenderer {
         // dome, shadow map, march + reconstruction, and the sky SH of the cloudy dome.
         self.hydro_surface
             .encode(encoder, compute_stamps(smooth_slots::HYDRO_SURFACE));
+        if self.draw.caustics {
+            self.caustics.encode(encoder);
+        }
         self.clouds.encode(
             encoder,
             &self.atmos,
@@ -4598,16 +4646,23 @@ impl SmoothRenderer {
             .map(|rp| (rp.1 + 1) as f32 * REGION_M)
             .fold(f32::MIN, f32::max);
         let fx = self.weather.state().ground_fx(top_y_m);
-        if let Some(p) = self.terrain_pipelines.get(fx.index()) {
-            pass.set_pipeline(p);
-        }
+        let terrain_pipeline =
+            |shore: bool| self.terrain_pipelines.get(GroundFx { shore, ..fx }.index());
         // Voxel regions first: they hide most of the far terrain under them, which then fails
         // the depth test before it is shaded.
         if !self.skip("chunks") {
+            let mut bound = None;
             for rp in &self.draw.main {
                 if let Some(region) = self.regions.get(rp)
                     && let Some(t) = &region.terrain
                 {
+                    let shore = self.draw.shore.contains(rp);
+                    if bound != Some(shore)
+                        && let Some(p) = terrain_pipeline(shore)
+                    {
+                        pass.set_pipeline(p);
+                        bound = Some(shore);
+                    }
                     pass.set_vertex_buffer(0, t.vertex.slice(..));
                     pass.set_index_buffer(t.index.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..t.index_count, 0, region.slot..region.slot + 1);
@@ -4628,8 +4683,12 @@ impl SmoothRenderer {
             self.trees.draw_main(&mut pass, &self.frame_bind);
         }
         if !self.skip("scatter") {
-            self.scatter
-                .draw(&mut pass, &self.frame_bind, self.trees.leaf_group());
+            self.scatter.draw(
+                &mut pass,
+                &self.frame_bind,
+                self.trees.leaf_group(),
+                self.draw.caustics,
+            );
         }
         if !self.skip("cover") {
             self.cover.draw(&mut pass, &self.frame_bind);

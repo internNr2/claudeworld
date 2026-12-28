@@ -112,6 +112,8 @@ pub(crate) struct ScatterGpu {
     main: [Bucket; MESH_COUNT],
     shadow: [Bucket; MESH_COUNT],
     main_pipeline: wgpu::RenderPipeline,
+    /// The boulders near water: with the waterline shading (`SHORE_FX`).
+    shore_pipeline: wgpu::RenderPipeline,
     shadow_pipeline: wgpu::RenderPipeline,
     leafy_shadow_pipeline: wgpu::RenderPipeline,
     chunks: BTreeMap<ChunkPos, Vec<ScatterPoint>>,
@@ -162,37 +164,44 @@ impl ScatterGpu {
             immediate_size: 0,
         });
         let color_target = crate::renderer::opaque_targets(format);
-        let main_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("smooth scatter"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs_scatter"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &layouts,
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: depth_format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState {
-                count: samples,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs_scatter"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_main = |label: &str, shore: f64| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_scatter"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &layouts,
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: samples,
+                    mask: !0,
+                    alpha_to_coverage_enabled: false,
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_scatter"),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("SHORE_FX", shore)],
+                        ..Default::default()
+                    },
+                    targets: &color_target,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let main_pipeline = make_main("smooth scatter", 0.0);
+        let shore_pipeline = make_main("smooth scatter shore", 1.0);
         let shadow_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("smooth scatter shadow"),
             source: wgpu::ShaderSource::Wgsl(shadow_wgsl().into()),
@@ -235,6 +244,7 @@ impl ScatterGpu {
             main: Default::default(),
             shadow: Default::default(),
             main_pipeline,
+            shore_pipeline,
             shadow_pipeline,
             leafy_shadow_pipeline,
             chunks: BTreeMap::new(),
@@ -549,14 +559,20 @@ impl ScatterGpu {
         pass: &mut wgpu::RenderPass<'_>,
         frame_bind: &wgpu::BindGroup,
         leaf_group: &wgpu::BindGroup,
+        shore: bool,
     ) {
         if self.stats.instances == 0 {
             return;
         }
-        pass.set_pipeline(&self.main_pipeline);
         pass.set_bind_group(0, frame_bind, &[]);
         pass.set_bind_group(1, leaf_group, &[]);
         for (k, bucket) in self.main.iter().enumerate() {
+            // Rock comes first in the slots; only it has waterline shading.
+            if k == 0 && shore {
+                pass.set_pipeline(&self.shore_pipeline);
+            } else if k == 0 || k == 2 * BOULDER_VARIANTS {
+                pass.set_pipeline(&self.main_pipeline);
+            }
             draw_instanced(pass, &self.meshes[k], bucket, 0..bucket.len);
         }
     }

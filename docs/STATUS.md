@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-27 · `main` at Round 11 complete, Round 12 (Stages 1 to 4B) integrated on `feat/r12-integration` · **1,441 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Round 12 complete on `main`, Round 13 (ravine flora and water) on `feat/r13-ravine-flora-water` · **1,449 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -72,9 +72,19 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 - **Round 12, Stage 4B:** `HeaterCoil`, `BeaconStrobe` (flashes by itself) and `ProximitySensor` micro-blueprints.
 - **Round 12, integration:** projectiles take health from animals and machines (`hitboxes`, `apply_damage`; a machine rings of metal, a pulse only harms machines and stuns them); hounds hunt a walking player, their strikes hurt, and their salvage goes into the pack (`hostiles.rs`); placed proximity sensors react to animals and machines within 6 m, not to the player; `structures.ron` and `projectiles.ron` read through the data pack, and `earth_2100` has three times the ruins; `--set mech_demo=1`.
 
+### Ravine Flora & Water (Round 13)
+- **Folded fronds:** bracken, sedge and the sprays of hazel and saplings are folded along the midrib with separate normals per half, and range from young lime over mature green to dry golden brown (seeded vertex pigment; no new textures or draw calls).
+- **Waxy leaves:** GGX sheen with a Fresnel `F0` of 0.035 on tree and understory leaves, dimmed by the sun shadow and the sky occlusion.
+- **Waterline:** a wet band up to 0.35 m over the water, patchy algae and animated caustics on the bed and on boulders, from the water level of the hydro grid; a 256² caustic tile baked per frame, and a terrain variant drawn only in regions at open water.
+- **Wind motion vectors:** the plants' previous positions use exactly the wind the last frame was drawn with.
+- **GPU cost of the waterline** (primary pass): +0.09 ms in a wood with pools; +0.53 ms with a lake bed filling half the view, over the 0.1 ms target.
+
 ---
 
 ## Known Open Loops & Future Candidates
+- The waterline shading misses its 0.1 ms budget where a lake bed fills the view (+0.53 ms, see the `cw_render_smooth` README). Half of that is the larger terrain shader: a separate pass over the bed, or shading it in the water pass, would be the next design to try.
+- Waterline effects need the hydro grid: the Lab has none, so it shows no wet band, algae or caustics. Logs and plants in the water do not get them either.
+- Plants pushed aside by an actor use its current position for their previous one, so their motion vectors miss the actor's own movement.
 - Hostile machines only appear where a scene or the Lab spawns them: nothing places them at the ruins of a world yet. They notice the player by distance alone, also through walls.
 - Projectile craters remove their mass from the world, and a thrown stone is gone (`ImpactKind::Voxel::carved_voxels` lists what was carved, for rubble later); falling debris is not hit by projectiles.
 - The extreme events have no place in the HUD and no section of their own in `packs/earth_2100/climate.ron` (it runs on the defaults of `ExtremesConfig`).

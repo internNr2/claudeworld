@@ -5,7 +5,8 @@
 // leaf-card layer and their own fade distance. Parts: 0 rock (procedural strata, grain, lichen and
 // a noise bump in world space), 1 bark (tileable bark textures), 2 leaf card (alpha tested sprig;
 // fruit and floret texels take the accent colour), 3 broken wood end, 4 soft organic surface
-// (moss, fungi) in the tint or the accent colour. Items shrink away over the last 20 m (at most
+// (moss, fungi) in the tint or the accent colour, 5 solid leaf blade (sedge). Leaf cards and blades
+// carry a pigment per vertex (young lime .. mature .. dry golden brown). Items shrink away over the last 20 m (at most
 // 30 %) before their fade distance. Flexible items lean with the travelling wind gusts (growing
 // with the height above the foot), their leaf cards flutter, and bend actors push them aside; a
 // contact band darkens the foot of every item.
@@ -41,7 +42,7 @@ struct ScVs {
     @location(5) color: vec3<f32>,
     @location(6) prev_clip: vec4<f32>,
     @location(7) accent: vec3<f32>,
-    // accent share of a soft part
+    // accent share of a soft part, living bark, pigment of a leaf (-1 young .. 1 dry)
     @location(8) aux: f32,
     // x = height above the foot, y = contact band height (m of the nominal mesh)
     @location(9) foot: vec2<f32>,
@@ -60,6 +61,19 @@ const SC_STEM_SHADE: f32 = 0.45;
 const SC_SWAY_M: f32 = 0.16;
 // Flutter of leaf cards, m per metre of height above the foot.
 const SC_FLUTTER_M: f32 = 0.02;
+
+// Whether a part is a leaf: a card (2) or a solid blade (5).
+fn sc_is_leaf(part: f32) -> bool {
+    return part == 2.0 || part == 5.0;
+}
+
+// Leaf colour `c` at the pigment `p` (-1 a young lime shoot .. 0 mature .. 1 dry golden brown), at a
+// brightness relative to the leaf's own.
+fn leaf_pigment(c: vec3<f32>, p: f32) -> vec3<f32> {
+    let young = hue_like(vec3<f32>(0.36, 0.58, 0.09), c, 1.30);
+    let dry = hue_like(vec3<f32>(0.56, 0.34, 0.12), c, 1.30);
+    return mix(mix(c, young, 0.8 * clamp(-p, 0.0, 1.0)), dry, 0.9 * clamp(p, 0.0, 1.0));
+}
 
 fn sc_rotate(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
     let t = 2.0 * cross(q.xyz, v);
@@ -82,7 +96,7 @@ fn sc_place(v: ScIn, w: Wind, push: vec2<f32>) -> vec3<f32> {
         let root = w.origin_xz + v.ip.xz;
         let lean = wind_lean(w, root) * SC_SWAY_M * flex * pow(h, 1.5);
         var side = w.dir * lean;
-        if (v.data.x == 2.0) {
+        if (sc_is_leaf(v.data.x)) {
             let ph = dot(v.ip.xz, vec2<f32>(0.71, 0.43)) + dot(v.pos, vec3<f32>(9.1, 5.3, 7.7));
             let flutter = sin(w.time_s * 8.3 + ph) * SC_FLUTTER_M * h
                 * (0.3 + 0.7 * wind_gust(w, root)) * min(wind_load(w) + 0.25, 1.5);
@@ -111,32 +125,35 @@ fn vs_scatter(v: ScIn) -> ScVs {
     if (v.ifade.y > 0.0) {
         push = bend_push(v.ip.xyz);
     }
-    let rel = sc_place(v, frame_wind(0.0), push);
+    let rel = sc_place(v, frame_wind(), push);
     var out: ScVs;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
     out.normal = sc_rotate(v.iq, v.normal);
     out.uv = v.uv;
     var style = v.data.z;
-    if (v.data.x == 2.0 && v.ia.w >= 0.0) {
+    if (sc_is_leaf(v.data.x) && v.ia.w >= 0.0) {
         style = v.ia.w;
     }
     out.kind = vec3<f32>(v.data.x, style, v.ic.w);
     out.trans = leaf_translucency(style);
     out.ambient = v.data.y;
     out.color = v.ic.xyz;
-    if (v.data.x == 2.0) {
+    out.aux = v.data.w;
+    if (sc_is_leaf(v.data.x)) {
         // Leaf cards follow the season of their style; the instance's own orientation (fixed,
         // unlike its camera-relative position) picks the colour.
         let h = tree_hash(bitcast<u32>(v.iq.y) ^ (bitcast<u32>(v.iq.w) * 0x27D4EB2Fu));
         out.color = plant_foliage(out.color, leaf_season(style), v.iseason.x, h);
+        // Some plants carry more dry and young leaves than others.
+        out.aux *= 0.55 + 0.6 * fract(h * 13.7);
+        out.color = leaf_pigment(out.color, out.aux);
     }
     // In spring the fruit cards carry the flowers the fruit will come from.
     out.blossom = plant_blossom(v.iseason.y);
     out.accent = mix(v.ia.xyz, out.blossom.rgb, out.blossom.a);
-    out.aux = v.data.w;
     out.foot = vec2<f32>(v.pos.y, v.ifade.w);
-    out.prev_clip = frame.prev_view_proj * vec4<f32>(sc_place(v, frame_wind(wind_step_s()), push), 1.0);
+    out.prev_clip = frame.prev_view_proj * vec4<f32>(sc_place(v, prev_frame_wind(), push), 1.0);
     return out;
 }
 
@@ -153,7 +170,7 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
     var n0 = normalize(in.normal);
     // Solid parts face their winding; leaf cards keep their crown-outward normal from either
     // side (as the botanical trees do), since a card's winding does not follow that normal.
-    if (!front && (part < 1.5 || part > 2.5)) {
+    if (!front && (part < 1.5 || part > 2.5) && part < 4.5) {
         n0 = -n0;
     }
     var n = n0;
@@ -198,8 +215,10 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
         let woody = clamp((t.r - t.b - 0.05) * 8.0, 0.0, 1.0);
         let fruity = clamp((t.b - t.r - SC_ACCENT_BR_MIN) * 8.0, 0.0, 1.0);
         albedo = mix(in.color * t.rgb * 1.15, SC_BARK_COLOR * (t.r * 3.0), woody);
+        var petal = 0.0;
         if (in.blossom.a > 0.0) {
-            albedo = mix(albedo, in.blossom.rgb * (0.7 + 0.3 * t.g), blossom_mask(in.uv, in.blossom.a));
+            petal = blossom_mask(in.uv, in.blossom.a);
+            albedo = mix(albedo, in.blossom.rgb * (0.7 + 0.3 * t.g), petal);
         }
         albedo = mix(albedo, in.accent * (t.b * 1.6), fruity);
         let nm = textureSampleGrad(foliage_normal, leaf_samp, in.uv, i32(in.kind.y), duv1, duv2).xyz * 2.0 - 1.0;
@@ -207,12 +226,23 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
         n = normalize(mix(n0, detail, 0.4 * (1.0 - smoothstep(50.0, 110.0, dist))));
         foliage = true;
         trans = in.trans;
+        // Twigs, petals and dry leaves carry no wax; berries keep their gloss.
+        g_leaf_wax = (1.0 - woody) * (1.0 - petal) * (1.0 - 0.8 * clamp(in.aux, 0.0, 1.0));
     } else if (part < 3.5) {
         // Broken end: pale wood with growth rings, darker splinters towards the rim.
         let r = length(in.uv - vec2<f32>(0.5));
         let rings = 0.82 + 0.18 * sin(r * 70.0 + vnoise3(wp * 20.0) * 3.0);
         albedo = mix(vec3<f32>(0.46, 0.34, 0.20), in.color * 1.6, smoothstep(0.1, 0.5, r)) * rings;
         ambient = 0.9;
+    } else if (part > 4.5) {
+        // Solid blade: a pale midrib in the crease (u = 0.5) and faint parallel veins.
+        let x = abs(in.uv.x - 0.5) * 2.0;
+        let near = 1.0 - smoothstep(4.0, 12.0, dist);
+        let veins = 1.0 - 0.10 * near * (0.5 + 0.5 * cos(x * 31.4));
+        albedo = in.color * (veins * (1.0 + 0.22 * near * (1.0 - smoothstep(0.05, 0.22, x))));
+        foliage = true;
+        trans = in.trans;
+        g_leaf_wax = 1.0 - 0.8 * clamp(in.aux, 0.0, 1.0);
     } else {
         // Soft surface: fine velvety grain (moss fronds, fungus flesh) and a gentle noise bump.
         let fine = vnoise3(wp * 61.0) * 0.55 + vnoise3(wp * 17.0) * 0.45;
@@ -228,7 +258,17 @@ fn fs_scatter(in: ScVs, @builtin(front_facing) front: bool) -> Opaque {
     }
     albedo *= contact_shade(in.foot.x, in.foot.y);
     // Soft parts (moss, fungi) neither gloss nor hold much snow; bark wets on every face.
-    let snow_k = select(select(1.0, 0.85, foliage), 0.6, part > 3.5);
-    albedo = weather_plant(albedo, wp, n0, &n, &trans, foliage || part > 3.5, part > 0.5 && part < 1.5, snow_k);
+    let soft = part > 3.5 && part < 4.5;
+    let snow_k = select(select(1.0, 0.85, foliage), 0.6, soft);
+    if (part < 0.5) {
+        // Boulders at the water: a wet band above the waterline, algae and caustics below it.
+        let shore = shore_at(wp, hydro_at(wp.xz), 1.0);
+        albedo *= 1.0 - 0.45 * SHORE_MIN_POROSITY * shore.damp;
+        albedo = river_algae(albedo, shore, wp, n0.y);
+        // A thin film only: the flat facets would mirror the whole sun.
+        g_wet_gloss = 0.3 * shore.film;
+        g_sun_gain = caustic_light(bed_caustics(shore, wp, n0.y, dist));
+    }
+    albedo = weather_plant(albedo, wp, n0, &n, &trans, foliage || soft, part > 0.5 && part < 1.5, snow_k);
     return tree_out(in.rel, n, albedo, foliage, trans, ambient, motion_vector(in.pos, in.prev_clip));
 }
