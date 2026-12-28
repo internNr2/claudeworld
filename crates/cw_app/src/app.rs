@@ -259,6 +259,10 @@ struct Game {
     /// Building and working the machines (`N`, `E`, `O`, `J`), and how they look.
     build: crate::machine_build::BuildTool,
     machine_visuals: crate::machine_visuals::MachineVisuals,
+    /// Stamping building pieces (`Y`).
+    build_mode: crate::build_mode::BuildMode,
+    /// `--set build_demo=1`: the scripted cabin.
+    build_demo: Option<crate::build_demo::BuildDemo>,
     /// `--set industry_world_demo=1`: the scripted works.
     industry_demo: Option<crate::industry_demo::IndustryDemo>,
     /// `--set hearth_demo=1`: the scripted hut with a fire.
@@ -1011,6 +1015,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_animals::KEYS.contains(&key.as_str())
             || sim_industry::KEYS.contains(&key.as_str())
             || crate::industry_demo::KEYS.contains(&key.as_str())
+            || crate::build_demo::KEYS.contains(&key.as_str())
             || crate::hearth_demo::KEYS.contains(&key.as_str())
             || crate::ballistics_demo::KEYS.contains(&key.as_str())
             || crate::mech_demo::KEYS.contains(&key.as_str())
@@ -1474,6 +1479,11 @@ impl Game {
             nature: Some(nature),
             build: crate::machine_build::BuildTool::new(Arc::clone(&build_registry)),
             machine_visuals: Default::default(),
+            build_mode: crate::build_mode::BuildMode::new(
+                cw_data::BuildingPieceRegistry::load_bundled()
+                    .context("cannot load building_pieces.ron")?,
+            ),
+            build_demo: crate::build_demo::BuildDemo::from_overrides(&opts.overrides),
             industry_demo: crate::industry_demo::IndustryDemo::from_overrides(&opts.overrides),
             hearth_demo: crate::hearth_demo::HearthDemo::from_overrides(&opts.overrides),
             ballistics,
@@ -1790,6 +1800,11 @@ impl Game {
             nature: None,
             build: crate::machine_build::BuildTool::new(Arc::clone(&build_registry)),
             machine_visuals: Default::default(),
+            build_mode: crate::build_mode::BuildMode::new(
+                cw_data::BuildingPieceRegistry::load_bundled()
+                    .context("cannot load building_pieces.ron")?,
+            ),
+            build_demo: crate::build_demo::BuildDemo::from_overrides(&opts.overrides),
             industry_demo: crate::industry_demo::IndustryDemo::from_overrides(&opts.overrides),
             hearth_demo: crate::hearth_demo::HearthDemo::from_overrides(&opts.overrides),
             ballistics,
@@ -1992,6 +2007,7 @@ impl Game {
         cues.append(&mut self.brush_cues);
         cues.append(&mut self.micro.cues);
         cues.append(&mut self.build.cues);
+        cues.append(&mut self.build_mode.cues);
         cues.append(&mut self.understory.cues);
         cues.append(&mut self.ballistics.cues);
         cues.extend(self.lightning.cues(now_s, self.camera.position_m));
@@ -2074,6 +2090,35 @@ impl Game {
             self.player.save(&self.camera);
         } else {
             industry.frame(dt_s);
+        }
+    }
+
+    /// Build Mode at the crosshair with the loaded world, and the scripted cabin.
+    fn work_pieces(&mut self, lease: &mut Lease<'_>, dt_s: f64) {
+        let settled = self.session.as_ref().is_none_or(Session::settled);
+        if let Some(demo) = self.build_demo.as_mut().filter(|_| settled) {
+            let built = demo.frame(
+                lease.world(),
+                &self.registry,
+                &mut self.camera,
+                &mut self.build_mode,
+                !self.player.is_fly(),
+                dt_s,
+            );
+            if let Some(event) = built {
+                lease.emit(event);
+            }
+        }
+        if !self.build_mode.is_active() {
+            return;
+        }
+        let (free, unloaded) = (self.lab.is_some(), self.pick_policy());
+        let body = self.player.body_box();
+        let stamped = (self.player).with_hands(free, self.brush.material(), |hands| {
+            (self.build_mode).frame(lease.world(), &self.camera, hands, body, unloaded)
+        });
+        if let Some(event) = stamped {
+            lease.emit(event);
         }
     }
 
@@ -2433,8 +2478,14 @@ impl App {
             let (dx, dy) = std::mem::take(&mut self.input.mouse_delta);
             game.camera.look(dx, dy);
             let notches = std::mem::take(&mut self.input.wheel_notches);
+            let building = game.build_mode.is_active();
+            if building {
+                game.build_mode.scroll(notches);
+            }
             if game.player.is_fly() {
-                game.camera.scroll_speed(notches);
+                if !building {
+                    game.camera.scroll_speed(notches);
+                }
                 game.camera.update(move_input, dt_s);
             }
             if self.input.left_held
@@ -2951,6 +3002,7 @@ impl App {
         // (their glowing ones become point lights there).
         if let Some(l) = lease.as_mut() {
             game.work_machines(l, demo_dt_s);
+            game.work_pieces(l, demo_dt_s);
         }
         if let Some(nature) = game.nature.as_mut() {
             nature.frame(lease.as_ref(), demo_dt_s);
@@ -3081,6 +3133,7 @@ impl App {
             }
             smooth.set_micro_devices(&micro_instances);
             smooth.set_sculpt_overlay(game.sculpt.overlay());
+            smooth.set_piece_ghost(game.build_mode.ghost());
         }
         let bench_lumens = game
             .workbench
@@ -3303,6 +3356,7 @@ impl App {
             game.wiring.hud(&ctx);
             if !sculpting {
                 game.build.hud(&ctx);
+                game.build_mode.hud(&ctx, !game.player.is_fly());
                 let extreme = game.climate.as_ref().map(|c| c.handle.extreme());
                 let alert = extreme.and_then(crate::weather::alert);
                 let pack = self.pack_open;
@@ -3775,6 +3829,7 @@ impl App {
         let demo_ready = demo_ready
             && (game.industry_demo.as_ref())
                 .is_none_or(crate::industry_demo::IndustryDemo::shot_ready)
+            && (game.build_demo.as_ref()).is_none_or(crate::build_demo::BuildDemo::shot_ready)
             && (game.hearth_demo.as_ref()).is_none_or(crate::hearth_demo::HearthDemo::shot_ready)
             && (game.ballistics_demo.as_ref()).is_none_or(|d| d.shot_ready(&game.ballistics))
             && (game.mech_demo.as_ref()).is_none_or(crate::mech_demo::MechDemo::shot_ready)
@@ -4284,6 +4339,40 @@ impl App {
         true
     }
 
+    /// Keys of Build Mode while the mouse is grabbed. Returns whether it took the key.
+    fn build_mode_key(&mut self, key: KeyCode) -> bool {
+        use crate::build_mode::{BUILD_MODE_KEY, ROTATE_KEY};
+        let shift = [KeyCode::ShiftLeft, KeyCode::ShiftRight];
+        let shift = shift.iter().any(|k| self.input.keys.contains(k));
+        let Some(g) = self.game.as_mut().filter(|_| self.grabbed) else {
+            return false;
+        };
+        let open = g.build_mode.is_active();
+        match key {
+            BUILD_MODE_KEY if open && shift => g.build_mode.cycle(1),
+            BUILD_MODE_KEY => {
+                // One tool at a time has the mouse buttons.
+                g.wiring.cancel();
+                g.build.cancel();
+                g.build_mode.toggle();
+            }
+            KeyCode::Escape if open => {
+                g.build_mode.close();
+            }
+            ROTATE_KEY if open => g.build_mode.rotate(),
+            KeyCode::BracketLeft if open => g.build_mode.cycle(-1),
+            KeyCode::BracketRight if open => g.build_mode.cycle(1),
+            crate::machine_build::BUILD_KEY
+            | crate::micro_wiring::WIRE_KEY
+            | crate::micro_sculpt::SCULPT_KEY => {
+                g.build_mode.close();
+                return false;
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Drops the wire in hand, or closes the machine picker; returns whether there was one.
     fn drop_wire(&mut self) -> bool {
         self.game
@@ -4321,7 +4410,7 @@ impl App {
         if self.sculpt_key(key) {
             return;
         }
-        if self.lab_key(key) || self.machine_key(key) {
+        if self.build_mode_key(key) || self.lab_key(key) || self.machine_key(key) {
             return;
         }
         match key {
@@ -4575,6 +4664,13 @@ impl ApplicationHandler for App {
                     if pressed && button == MouseButton::Left && !egui_wants_pointer {
                         self.set_grab(true);
                     }
+                    return;
+                }
+                if pressed
+                    && button == MouseButton::Right
+                    && let Some(g) = self.game.as_mut().filter(|g| g.build_mode.is_active())
+                {
+                    g.build_mode.request_stamp();
                     return;
                 }
                 if pressed && button == MouseButton::Right && self.drop_wire() {

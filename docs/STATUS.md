@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–17 complete, Round 18 Stage 1 (sharp architecture) on `feat/r18-s1-sharp-arch-meshing` · **1,547 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–17 complete, Round 18 Stages 1 (sharp architecture) and 2 (Build Mode, on `feat/r18-s2-modular-building-tool`) · **1,568 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -39,6 +39,7 @@ uv run scripts/fetch_region.py --lat 42.422 --lon 11.115 --size-km 4.0 --out pac
 | `Z` | Zoom into 3D in-world `32³` micro-sculpting workspace (`T` = Take Tool, `X` = Carve, `A`/`P` = Ports) |
 | `K` / `Shift+K` / `U` | String 3D copper wire / remove wires / flip knife switch |
 | `N` / `Shift+N` | Build / dismantle `cw_sim_chem` machines (`E` load/collect/ignite, `O` vent, `J` link) |
+| `Y` / `Shift+Y` / `R` | Build Mode on or off / next piece (also mouse wheel, `[` `]`) / turn it; right click stamps it |
 | `C` / `X` | Roast raw food at the aimed fire or hot machine / eat the richest food |
 | `T` / `Shift+T` | Shoot or throw the projectile in hand (hold to repeat; costs its ammunition on foot, free in fly mode) / next projectile |
 | `L` / `M` | Toggle handheld lantern / open Micro-Voxel Workbench window |
@@ -205,9 +206,19 @@ GPU frame, p50 in ms (hillside above Porto Santo Stefano, AC power, 3200x1800 ou
 | Whole frame | 20.82 | 19.84 | **-1.10** | -1.58 to -0.38 |
 | Main pass | 14.36 | 13.82 | **-0.57** | -1.03 to -0.41 |
 
+**Stage 2: Build Mode, buildings from pieces**
+- **`Y` builds whole walls instead of voxels:** wall, doorway, window wall, floor slab, pillar, stairs and roof slope, in steps of 0.5 m. The seven pieces are data (`building_pieces.ron`), so a pack can change them or add its own.
+- **Pieces meet without gaps:** the four turns of a wall are the four edges of a slab. A piece stands exactly on what was built, and on natural ground on a 0.2 m grid.
+- **A translucent ghost shows the exact piece,** green when a click would stamp it and red when not; the strip at the bottom says why. It is drawn by the pass of the sculpting guides and costs nothing while Build Mode is closed. The voxel renderer has the strip but no ghost.
+- **Mass is exact in survival:** only voxels that were free are paid for, plants that make way go into the pack, water is pushed aside, and a stamp that cannot be paid changes nothing. Flying builds for free.
+- Pieces are ordinary placed voxels: they can be dug, shot and brought down. A test walks a body through the doorway and up the stairs.
+- `--set build_demo=1` builds a cabin and holds the ghost of its next wall.
+
 ---
 
 ## Known Open Loops & Future Candidates
+- **Pieces are heavy in survival.** At real densities a limestone window wall takes 2,028 kg, far more than a player gathers by hand early on. If that is too hard, the choice is thinner or framed pieces in the data, or a way to build from a stockpile.
+- The roof has no piece that closes the triangle of a gable.
 - **Logs of felled trees carry the placed mark** and are now drawn as blocks once they lie still. A mark of their own would let them stay round.
 - **Ruins in chunks that were changed and saved before Round 18 carry no mark** and stay rounded; new worlds and untouched chunks are sharp.
 - The sandstone scan repeats visibly on large flat walls; before, the uneven surface hid it.

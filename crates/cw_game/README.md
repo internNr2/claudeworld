@@ -79,3 +79,5 @@ Game rules above the simulations (PLAN section 6, `docs/milestones/M6.md`, ADR 0
 - `line_of_fire_m`: distance to the first voxel in the way. Tests: `tests/ballistics.rs`.
 
 **Strikes (R12 integration).** `Player::strike(damage_hp)`: a creature or machine hits the walking player; the health points come off at the next `live` (`Hazard::Impact`, `PlayerEvent::Struck`).
+
+**Building pieces (R18 stage 2, `building.rs`).** `pick_support` finds what the piece is aimed at (through plants and water), `snap_piece` its pose on the grid, `plan_stamp` the voxels it would fill with their mass, and `stamp_piece` fills them, all or nothing. Solid voxels in the way stay and cost nothing; every filled one costs exactly one voxel mass and carries the placed mark. Plants that make way go into the inventory, liquid is displaced. `StampBlock` says why not. The caller emits the returned `VoxelsAdded`.

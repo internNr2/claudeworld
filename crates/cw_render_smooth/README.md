@@ -524,3 +524,7 @@ Voxels stay the truth; meshes here are proxies of them.
 - **Caustic tile** (`caustics.rs`, `smooth_caustics.wgsl`): 256 x 256 texels that repeat every 4.8 m, computed once per frame near water: the focus of the light for shallow and deep water, and still noise.
 - `GroundFx::shore` picks the terrain variant per region. The bake of the hydro surface marks the 32 x 32 cell squares with open water, `WaterTiles` brings the marks back a few frames later, and only regions that touch one draw the dearer variant.
 - Cost in the primary pass (M1 Pro, `--bench-gpu-headless`, on against off in alternating blocks of 12 frames): +0.09 ms in a wood with a few pools, **+0.53 ms where a lake bed fills half the view** (0.25 ms of it is the larger shader itself, the rest three fetches and the mixing; tile and boulders are not measurable).
+
+## R18 stage 2: ghosts of building pieces
+
+`SmoothRenderer::set_piece_ghost(Option<PieceGhost>)` draws a piece that is not there yet: the faces of its voxels that look at the eye as translucent quads, its silhouette as lines. It shares the pass, pipeline and shader of the sculpting guides (`micro_devices/sculpt_overlay.rs`); without a ghost nothing is built, uploaded or drawn. The voxel renderer has no ghost.

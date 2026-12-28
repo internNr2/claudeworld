@@ -627,6 +627,11 @@ impl PlayerTool {
         (!self.is_fly()).then(|| self.player.body().position_m)
     }
 
+    /// The box of the walking body at the last tick; `None` in fly mode.
+    pub fn body_box(&self) -> Option<cw_game::BodyBox> {
+        (!self.is_fly()).then(|| self.player.body_box())
+    }
+
     /// Something strikes the walking player for `damage_hp`: `text` says what, `cue` is heard.
     pub fn strike(&mut self, damage_hp: f32, text: String, cue: Cue) {
         self.player.strike(damage_hp);
@@ -1708,6 +1713,11 @@ impl SharedPlayer {
     /// See [`PlayerTool::body_feet_m`].
     pub fn body_feet_m(&self) -> Option<DVec3> {
         self.tool().body_feet_m()
+    }
+
+    /// See [`PlayerTool::body_box`].
+    pub fn body_box(&self) -> Option<cw_game::BodyBox> {
+        self.tool().body_box()
     }
 
     /// See [`PlayerTool::strike`].
