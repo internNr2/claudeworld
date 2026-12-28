@@ -3,7 +3,8 @@
 //! Four nested square rings centred on the camera (snapped to the coarsest grid step): 4 m cells
 //! out to 384 m, 8 m to 640 m, 16 m to 1536 m and 32 m to the world edge. Every ring is a hollow
 //! square whose hole is filled by the finer ring inside it. Each ring is split into four
-//! quadrants (tiles) with their own bounding boxes so the renderer can cull them.
+//! quadrants (tiles), ring 0 into tiles of 96 m, with their own bounding boxes so the renderer
+//! can cull them.
 //!
 //! The terrain sits at the bare `height_m` (river and sea beds stay under the water); cells with a
 //! water level get a separate [`WaterMesh`] at `water_level_m`, drawn by the transparent water
@@ -33,6 +34,9 @@ pub const RING_STEPS_M: [f32; 4] = [4.0, 8.0, 16.0, 32.0];
 pub const RING_EXTENTS_M: [f32; 3] = [384.0, 640.0, 1536.0];
 /// The clipmap is rebuilt when the camera is this far (horizontally) from where it was built.
 pub const REBUILD_DISTANCE_M: f32 = 32.0;
+/// Cells per side of the tiles of ring 0 (96 m): only those over loaded voxels need the pipeline that
+/// dissolves the far terrain into them.
+const RING0_TILE_CELLS: i64 = 24;
 /// Number of rings.
 const RINGS: usize = RING_STEPS_M.len();
 /// Number of azimuths the horizon is baked for (every 45 degrees from +x towards +z).
@@ -47,7 +51,7 @@ const HORIZON_FAR_M: f32 = 2400.0;
 /// Rings finer than this are never shaded by the horizon (the cascaded shadow maps cover them).
 const HORIZON_FIRST_RING: usize = 1;
 
-/// One quadrant of one ring: terrain and water meshes in absolute world metres plus bounds.
+/// One tile (quadrant, or a piece of it in ring 0) of one ring: terrain and water meshes in absolute world metres plus bounds.
 #[derive(Clone, Debug, Default)]
 pub struct FarTile {
     /// Ring index (0 is the finest).
@@ -99,6 +103,22 @@ pub fn clipmap_centre(x_m: f64, z_m: f64) -> (f32, f32) {
         ((x_m / step).round() * step) as f32,
         ((z_m / step).round() * step) as f32,
     )
+}
+
+/// Distance (m) from the camera within which parts of the far terrain shading belong to ring 0
+/// alone: the voxels that can be loaded (`seam_field::FIELD_COLS`) and the near look of the
+/// ground (`FAR_SCAN_M.y` in smooth_terrain.wgsl).
+pub const RING0_ONLY_M: f32 = 320.0;
+
+/// Whether everything from ring 1 of a clipmap around `centre_m` outwards lies beyond
+/// [`RING0_ONLY_M`] of a camera at `(x_m, z_m)`, so that the leaner pipeline of the outer rings
+/// shows the same. Always true as long as the clipmap keeps up with the camera; false for the
+/// moment after a jump.
+pub fn outer_ring_is_clear(centre_m: (f32, f32), x_m: f64, z_m: f64) -> bool {
+    let d = (x_m - f64::from(centre_m.0))
+        .abs()
+        .max((z_m - f64::from(centre_m.1)).abs());
+    d + f64::from(RING0_ONLY_M) <= f64::from(RING_EXTENTS_M[0])
 }
 
 /// Whether a clipmap built around `built_at` (camera `(x, z)`) is stale for a camera at `now`.
@@ -226,7 +246,7 @@ pub fn pack_horizon(bytes: [u8; HORIZON_AZIMUTHS]) -> [u32; 2] {
     ]
 }
 
-/// One quadrant of a ring, in grid indices of the ring's step.
+/// One tile of a ring, in grid indices of the ring's step.
 struct TileSpec {
     ring: usize,
     step_m: f32,
@@ -239,6 +259,14 @@ struct TileSpec {
     hole: Option<(i64, i64, i64, i64)>,
     /// Outer border of the ring in vertex indices, `None` for the last ring (the world edge).
     outer: Option<(i64, i64, i64, i64)>,
+}
+
+/// The range `a..b` in pieces of at most `n`.
+fn pieces(a: i64, b: i64, n: i64) -> impl Iterator<Item = (i64, i64)> + Clone {
+    (0..)
+        .map(move |k| a + k * n)
+        .take_while(move |&s| s < b)
+        .map(move |s| (s, (s + n).min(b)))
 }
 
 /// The tile specs of the four rings around `centre_m` for a world of `size_m`.
@@ -273,17 +301,24 @@ fn tile_specs(centre_m: (f32, f32), size_m: (f32, f32)) -> Vec<TileSpec> {
             };
             let (i0, i1) = range(ic, ext, nx, qx);
             let (j0, j1) = range(jc, ext, nz, qz);
-            if i1 > i0 && j1 > j0 {
-                specs.push(TileSpec {
-                    ring,
-                    step_m: step,
-                    i0,
-                    i1,
-                    j0,
-                    j1,
-                    hole,
-                    outer,
-                });
+            let n = if ring == 0 {
+                RING0_TILE_CELLS
+            } else {
+                i64::MAX / 4
+            };
+            for (j0, j1) in pieces(j0, j1, n) {
+                for (i0, i1) in pieces(i0, i1, n) {
+                    specs.push(TileSpec {
+                        ring,
+                        step_m: step,
+                        i0,
+                        i1,
+                        j0,
+                        j1,
+                        hole,
+                        outer,
+                    });
+                }
             }
         }
     }
@@ -815,5 +850,25 @@ mod tests {
         let mut data = world();
         data.cells = (1, 1);
         assert!(build_clipmap(&data, (0.0, 0.0), None).tiles.is_empty());
+    }
+
+    #[test]
+    fn the_outer_rings_are_clear_while_the_clipmap_follows_and_not_after_a_jump() {
+        // A clipmap is built up to one rebuild distance ahead, its centre snapped to a grid.
+        let snap = RING_STEPS_M[RINGS - 1] / 2.0;
+        let most = f64::from(REBUILD_DISTANCE_M + snap);
+        assert!(outer_ring_is_clear(
+            (2048.0, 1024.0),
+            2048.0 + most,
+            1024.0 - most
+        ));
+        assert!(!outer_ring_is_clear(
+            (2048.0, 1024.0),
+            2048.0,
+            1024.0 + 65.0
+        ));
+        // Voxels loaded as far out as the seam field reaches stay inside.
+        let loaded = crate::seam_field::FIELD_COLS as f32 / 2.0 * 3.2;
+        assert!(loaded <= RING0_ONLY_M, "{loaded}");
     }
 }

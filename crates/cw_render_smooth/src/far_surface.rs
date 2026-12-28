@@ -6,13 +6,15 @@
 //! ring (rings 0 to 2: the ring extent around the clipmap centre; the last ring: the whole world):
 //!
 //! * `normal` (RGBA8): world-space normal x and z (`0.5 + 0.5 n`, y is rebuilt), forest canopy
-//!   density and the share of the second material (filtered, so material borders are smooth). The normal comes from the bicubic
-//!   plan height plus deterministic, slope-weighted erosion detail; in ring 0 from the generator's
+//!   density and the openness of the land around the texel ([`terrain_openness`]: 0 in a ravine,
+//!   0.5 on a plane, 1 on a ridge). The normal comes from the bicubic plan height plus deterministic, slope-weighted erosion detail; in ring 0 from the generator's
 //!   own surface where a [`SurfaceSampler`] is given (cliff terraces, see [`crate::far_relief`]),
 //!   without the invented erosion detail.
 //! * `material` (RGBA8 uint): the two strongest surface materials of the plan cells around the
 //!   texel and the weight of the second (0..255), with the lookup position warped by noise so
-//!   material borders are organic instead of following the plan grid.
+//!   material borders are organic instead of following the plan grid; then the
+//!   erosion gullies ([`gullies`], [`pack_gully`]) for ring 0, whose texels are fine enough
+//!   for them (the shader computes those of the outer rings per pixel, from the same function).
 //!
 //! Two textures of 256 x 256 x 4 rings, 4 bytes a texel: 2 MiB per set. The GPU holds two sets
 //! ([`SURFACE_SETS`]): a rebuild is uploaded into the one not drawn and the frame uniform switches
@@ -29,8 +31,10 @@ pub const SURFACE_SIZE: usize = 256;
 pub const SURFACE_RINGS: usize = RING_STEPS_M.len();
 /// Surface sets on the GPU (double buffered: `SURFACE_SETS * SURFACE_RINGS` layers).
 pub const SURFACE_SETS: usize = 2;
-/// Canopy height (m) at which the baked canopy density starts and where it saturates.
-const CANOPY_DENSITY_M: (f32, f32) = (1.5, 12.0);
+/// Canopy height (m) at which the baked canopy density starts and where it saturates. The
+/// height counts the cover too: a closed forest of the bundled biomes reaches 5 to 9 m, open
+/// woodland stays below 2 m.
+const CANOPY_DENSITY_M: (f32, f32) = (1.0, 6.0);
 /// Relative strength of the erosion gradient added to the plan gradient (before the slope weight).
 const EROSION_GRADIENT: f32 = 0.10;
 /// Wavelengths of the two erosion octaves: at least this many metres, and at least this many texels.
@@ -39,6 +43,37 @@ const EROSION_WAVELENGTH_TEXELS: f32 = 5.0;
 /// Largest warp of the material lookup, as a fraction of the plan cell.
 const MATERIAL_WARP_CELLS: f32 = 0.45;
 
+/// Radii (m) of the two circles [`terrain_openness`] compares a point with: the gully it lies in
+/// and the valley around that.
+const OPENNESS_RADII_M: [f32; 2] = [28.0, 96.0];
+/// Mean rise of a circle over its centre, as a share of its radius, at which the openness
+/// saturates.
+const OPENNESS_FULL_RISE: [f32; 2] = [0.22, 0.30];
+/// Unit offsets of the 8 samples on a circle.
+const CIRCLE: [(f32, f32); 8] = {
+    const D: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    [
+        (1.0, 0.0),
+        (D, D),
+        (0.0, 1.0),
+        (-D, D),
+        (-1.0, 0.0),
+        (-D, -D),
+        (0.0, -1.0),
+        (D, -D),
+    ]
+};
+
+/// Distance (m) between neighbouring erosion gullies, the large ones and their side gullies
+/// (`GULLY_M` in smooth_terrain.wgsl).
+const GULLY_M: [f32; 2] = [60.0, 21.0];
+/// Gullies across one lattice cell of their noise (`GULLY_CYCLES` in smooth_terrain.wgsl).
+const GULLY_CYCLES: f32 = 1.4;
+/// Lattice salts of the two octaves (as in `far_relief` of smooth_terrain.wgsl).
+const GULLY_SALTS: [u32; 2] = [0x51, 0xa7];
+/// Gully slope the largest stored value stands for (`GULLY_RANGE` in smooth_terrain.wgsl).
+const GULLY_RANGE: f32 = 1.2;
+
 /// The baked textures of one ring.
 #[derive(Clone, Debug)]
 pub struct RingSurface {
@@ -46,9 +81,9 @@ pub struct RingSurface {
     pub origin_m: (f32, f32),
     /// Edge of the (square) texture area in metres.
     pub size_m: f32,
-    /// Row-major `[nx, nz, canopy, material share]` bytes (see the module documentation).
+    /// Row-major `[nx, nz, canopy, openness]` bytes (see the module documentation).
     pub normal: Vec<[u8; 4]>,
-    /// Row-major `[material a, material b, weight of b, 0]` bytes.
+    /// Row-major `[material a, material b, weight of b, gully]` bytes ([`pack_gully`]).
     pub material: Vec<[u8; 4]>,
 }
 
@@ -156,6 +191,86 @@ fn bilinear_cells(data: &FarTerrainData, map: &[f32], x: f32, z: f32) -> f32 {
     top * (1.0 - fv) + bottom * fv
 }
 
+/// How open the land lies at world `(x, z)`, in `[0, 1]`: 0 at the bottom of a ravine, 0.5 on any
+/// plane however steep, 1 on a sharp ridge. It is the mean height of two circles around the point
+/// against its own, so it depends on the position alone and all rings agree on it.
+///
+/// `data` must hold at least 2 x 2 cells.
+pub fn terrain_openness(data: &FarTerrainData, x: f32, z: f32) -> f32 {
+    let centre = bilinear_cells(data, &data.height_m, x, z);
+    let mut concavity = 0.0;
+    for (radius, full) in OPENNESS_RADII_M.into_iter().zip(OPENNESS_FULL_RISE) {
+        let mut sum = 0.0;
+        for (dx, dz) in CIRCLE {
+            sum += bilinear_cells(data, &data.height_m, x + dx * radius, z + dz * radius);
+        }
+        let rise = (sum / CIRCLE.len() as f32 - centre) / radius;
+        concavity += (rise / full).clamp(-1.0, 1.0);
+    }
+    (0.5 - 0.5 * concavity / OPENNESS_RADII_M.len() as f32).clamp(0.0, 1.0)
+}
+
+/// Start of the gully stripes at a lattice corner, `[0, 1)` (`corner_hash` of the shader).
+fn gully_start(i: i32, j: i32, salt: u32) -> f32 {
+    let mut h = (i as u32).wrapping_mul(0x8da6_b343) ^ (j as u32).wrapping_mul(0xd816_3841) ^ salt;
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    (h & 0xffff) as f32 / 65536.0
+}
+
+/// One octave of erosion gullies `wave_m` apart, `side` being the horizontal unit vector across
+/// the slope: `(slope along side, height -1 floor .. 1 rib)`. Mirrors `gully_octave` of the shader.
+fn gully_octave(x: f32, z: f32, side: (f32, f32), wave_m: f32, salt: u32) -> (f32, f32) {
+    let cell = wave_m * GULLY_CYCLES;
+    let (u, v) = (x / cell, z / cell);
+    let (i, j) = (u.floor(), v.floor());
+    let (fu, fv) = (u - i, v - j);
+    let (su, sv) = (fu * fu * (3.0 - 2.0 * fu), fv * fv * (3.0 - 2.0 * fv));
+    let (mut c, mut s) = (0.0f32, 0.0f32);
+    for (dj, wj) in [(0, 1.0 - sv), (1, sv)] {
+        for (di, wi) in [(0, 1.0 - su), (1, su)] {
+            let along = (fu - di as f32) * side.0 + (fv - dj as f32) * side.1;
+            let start = gully_start(i as i32 + di, j as i32 + dj, salt);
+            let phase = std::f32::consts::TAU * (start + GULLY_CYCLES * along);
+            c += wi * wj * phase.cos();
+            s += wi * wj * phase.sin();
+        }
+    }
+    let len = (c * c + s * s + 0.06).sqrt();
+    let (c, s) = (c / len, s / len);
+    (-s / (0.35 + 2.0 * (0.5 - 0.5 * c).max(0.0).sqrt()), c)
+}
+
+/// The erosion gullies at world `(x, z)` on ground of height gradient `(gx, gz)`: their slope
+/// across the hillside and how deep in one the point lies (0..1). Both fade to 0 on gentle ground.
+fn gullies(x: f32, z: f32, gx: f32, gz: f32) -> (f32, f32) {
+    let grade = gx.hypot(gz);
+    let cut = smoothstep(0.10, 0.55, grade);
+    if cut <= 0.0 {
+        return (0.0, 0.0);
+    }
+    // Downhill, and the direction across the slope.
+    let down = (-gx / grade, -gz / grade);
+    let side = (-down.1, down.0);
+    let a = gully_octave(x, z, side, GULLY_M[0], GULLY_SALTS[0]);
+    let lean = 0.7 * a.0;
+    let (sx, sz) = (side.0 - down.0 * lean, side.1 - down.1 * lean);
+    let len = sx.hypot(sz);
+    let b = gully_octave(x, z, (sx / len, sz / len), GULLY_M[1], GULLY_SALTS[1]);
+    (
+        cut * (0.85 * a.0 + 0.65 * b.0),
+        cut * (-0.55 * a.1 - 0.35 * b.1).clamp(0.0, 1.0),
+    )
+}
+
+/// A gully in one byte: its slope over `-GULLY_RANGE..=GULLY_RANGE` in the upper 5 bits (15 is
+/// level), its depth in the lower 3. The shader filters both between the texels.
+fn pack_gully(slope: f32, floor: f32) -> u8 {
+    let s = (15.0 + 15.0 * (slope / GULLY_RANGE).clamp(-1.0, 1.0)).round() as u8;
+    let f = (7.0 * floor.clamp(0.0, 1.0)).round() as u8;
+    s << 3 | f
+}
+
 /// The two strongest materials of the per-cell `map` around `(x, z)` in ascending id order and
 /// the weight (0..255) of the second (higher) one. Cells within `radius` cells vote with a tent
 /// weight, so material borders (and thin strata that alternate from cell to cell) blend smoothly
@@ -205,13 +320,14 @@ struct Relief<'a> {
 }
 
 /// Bakes one ring's textures from the per-cell `materials` (`relief` for the ring that carries
-/// the generator surface).
+/// the generator surface, `gullied` for the one that carries the erosion gullies).
 fn bake_ring(
     data: &FarTerrainData,
     origin_m: (f32, f32),
     size_m: f32,
     materials: &[u16],
     relief: Option<Relief<'_>>,
+    gullied: bool,
 ) -> RingSurface {
     let n = SURFACE_SIZE;
     let texel = size_m / n as f32;
@@ -283,11 +399,22 @@ fn bake_ring(
                 } else {
                     0.0
                 };
+                // The gullies follow the plan's slope: the cliff terraces would tear them apart.
+                let (gully, floor) = if gullied {
+                    let e = data.cell_m;
+                    let rise =
+                        |dx: f32, dz: f32| bilinear_cells(data, &data.height_m, x + dx, z + dz);
+                    let px = (rise(e, 0.0) - rise(-e, 0.0)) / (2.0 * e);
+                    let pz = (rise(0.0, e) - rise(0.0, -e)) / (2.0 * e);
+                    gullies(x, z, px, pz)
+                } else {
+                    (0.0, 0.0)
+                };
                 n_row[i] = [
                     quantize(0.5 + 0.5 * nrm.0),
                     quantize(0.5 + 0.5 * nrm.1),
                     quantize(density),
-                    0,
+                    quantize(terrain_openness(data, x, z)),
                 ];
                 let warp = MATERIAL_WARP_CELLS * data.cell_m;
                 let (wx, wz) = (
@@ -295,7 +422,7 @@ fn bake_ring(
                     warp * value_noise(x, z, 3.0 * data.cell_m, 67),
                 );
                 m_row[i] = top_two_materials(data, materials, x + wx, z + wz, vote_radius);
-                n_row[i][3] = m_row[i][2];
+                m_row[i][3] = pack_gully(gully, floor);
             }
         });
     RingSurface {
@@ -346,7 +473,7 @@ pub fn bake_far_surface(
                 } else {
                     &data.surface_material
                 };
-                bake_ring(data, origin, size, materials, relief)
+                bake_ring(data, origin, size, materials, relief, r == 0)
             })
             .collect(),
     }
@@ -357,7 +484,7 @@ pub fn bake_far_surface(
 pub struct FarSurfaceGpu {
     normal: wgpu::Texture,
     material: wgpu::Texture,
-    /// Array view of the normal / canopy / erosion texture (`Rgba8Unorm`).
+    /// Array view of the normal / canopy / openness texture (`Rgba8Unorm`).
     pub normal_view: wgpu::TextureView,
     /// Array view of the material texture (`Rgba8Uint`).
     pub material_view: wgpu::TextureView,
@@ -570,6 +697,128 @@ mod tests {
         // Canopy: dense in the forest corner, zero elsewhere.
         assert!(at(100.0, 100.0).1[2] > 200);
         assert_eq!(at(3000.0, 3000.0).1[2], 0);
+    }
+
+    /// 4096 m of parallel V-shaped valleys, 256 m from ridge to ridge, flanks at 27 degrees.
+    fn valleys() -> FarTerrainData {
+        let mut data = world();
+        let w = data.cells.0;
+        for (k, h) in data.height_m.iter_mut().enumerate() {
+            let x = ((k % w) as f32 + 0.5) * data.cell_m;
+            *h = 60.0 + 0.5 * (x.rem_euclid(256.0) - 128.0).abs();
+        }
+        data
+    }
+
+    #[test]
+    fn valleys_are_less_open_than_planes_and_planes_than_ridges() {
+        let data = valleys();
+        let (valley, flank, ridge) = (
+            terrain_openness(&data, 1024.0 + 128.0, 2000.0),
+            terrain_openness(&data, 1024.0 + 64.0, 2000.0),
+            terrain_openness(&data, 1024.0, 2000.0),
+        );
+        assert!(valley < 0.15, "{valley}");
+        assert!((flank - 0.5).abs() < 0.1, "{flank}");
+        assert!(ridge > 0.85, "{ridge}");
+        // The slope itself does not count: a tilted plane is as open as a level one.
+        let mut plane = world();
+        let w = plane.cells.0;
+        for (k, h) in plane.height_m.iter_mut().enumerate() {
+            *h = 0.6 * (k % w) as f32 * plane.cell_m;
+        }
+        let o = terrain_openness(&plane, 2000.0, 2000.0);
+        assert!((o - 0.5).abs() < 0.01, "{o}");
+    }
+
+    #[test]
+    fn openness_is_bounded_also_on_cliffs_and_at_the_border() {
+        let mut data = world();
+        let w = data.cells.0;
+        for (k, h) in data.height_m.iter_mut().enumerate() {
+            *h = if (k % w / 8 + k / w / 8).is_multiple_of(2) {
+                0.0
+            } else {
+                900.0
+            };
+        }
+        for (x, z) in [
+            (0.0, 0.0),
+            (4096.0, 4096.0),
+            (-50.0, 5000.0),
+            (2048.0, 2048.0),
+            (2064.0, 2040.0),
+            (33.0, 4090.0),
+        ] {
+            let o = terrain_openness(&data, x, z);
+            assert!((0.0..=1.0).contains(&o), "{x} {z}: {o}");
+        }
+    }
+
+    #[test]
+    fn every_ring_bakes_valleys_darker_and_the_thread_count_does_not_matter() {
+        let data = valleys();
+        let bake = |threads: usize| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("pool")
+                .install(|| bake_far_surface(&data, (2048.0, 2048.0), None))
+        };
+        let one = bake(1);
+        for ring in &one.rings {
+            let texel = ring.size_m / SURFACE_SIZE as f32;
+            let at = |x: f32| {
+                let i = ((x - ring.origin_m.0) / texel) as usize;
+                ring.normal[SURFACE_SIZE / 2 * SURFACE_SIZE + i][3]
+            };
+            assert!(at(2048.0 + 128.0) < 60, "{}", at(2048.0 + 128.0));
+            assert!(at(2048.0) > 195, "{}", at(2048.0));
+        }
+        for threads in [2, 7] {
+            for (a, b) in one.rings.iter().zip(&bake(threads).rings) {
+                assert_eq!(a.normal, b.normal, "{threads} threads");
+                assert_eq!(a.material, b.material, "{threads} threads");
+            }
+        }
+    }
+
+    #[test]
+    fn gullies_run_down_steep_ground_and_leave_flats_alone() {
+        assert_eq!(gullies(100.0, 200.0, 0.05, 0.05), (0.0, 0.0));
+        assert_eq!(pack_gully(0.0, 0.0), 15 << 3);
+        assert_eq!(pack_gully(9.0, 9.0), 30 << 3 | 7);
+        assert_eq!(pack_gully(-9.0, 0.0), 0);
+        // On a slope along x the gullies alternate along z, and change little down the slope.
+        let at = |x: f32, z: f32| gullies(x, z, 0.8, 0.0);
+        let (mut across, mut down, mut floors) = (0.0f32, 0.0f32, 0);
+        for k in 0..400 {
+            let (x, z) = (31.0 * (k % 20) as f32, 47.0 * (k / 20) as f32);
+            let (s, floor) = at(x, z);
+            assert!(s.abs() <= GULLY_RANGE && (0.0..=1.0).contains(&floor));
+            across += (at(x, z + 3.0).0 - s).abs();
+            down += (at(x + 3.0, z).0 - s).abs();
+            floors += usize::from(floor > 0.4);
+        }
+        assert!(across > 2.0 * down, "{across} {down}");
+        assert!((40..300).contains(&floors), "{floors}");
+    }
+
+    #[test]
+    fn the_gully_constants_match_the_shader() {
+        let wgsl = include_str!("../assets/shaders/smooth_terrain.wgsl");
+        for line in [
+            format!(
+                "const GULLY_M: vec3<f32> = vec3<f32>({:.1}, {:.1},",
+                GULLY_M[0], GULLY_M[1]
+            ),
+            format!("const GULLY_CYCLES: f32 = {GULLY_CYCLES:.1};"),
+            format!("const GULLY_RANGE: f32 = {GULLY_RANGE:.1};"),
+            format!("GULLY_M.x, {:#x}u)", GULLY_SALTS[0]),
+            format!("GULLY_M.y, {:#x}u)", GULLY_SALTS[1]),
+        ] {
+            assert!(wgsl.contains(&line), "{line}");
+        }
     }
 
     #[test]

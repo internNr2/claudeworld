@@ -170,9 +170,10 @@ the head hangs, the idle motion stops and the visor goes dark but for a flicker.
 - Chunk meshes are batched per 4 x 4 x 4 chunk region (CPU meshes stay per chunk; a region is
   re-merged and re-uploaded when any of its chunks changes), so a frame draws ~100-200 regions.
 - The far terrain is a 4-ring clipmap (`far_mesh`: 4/8/16/32 m cells out to 384/640/1536 m/world
-  edge) in 4 quadrant tiles per ring, rebuilt when the camera moves 32 m; ring borders are stitched.
+  edge) in 4 quadrant tiles per ring (ring 0: tiles of 96 m), rebuilt when the camera moves 32 m; ring borders are stitched.
   Each rebuild also bakes per-ring 256 x 256 surface textures (`far_surface`: baked normals with
-  erosion detail, a material pair per texel, forest canopy density; 2 MiB) that `fs_far` samples.
+  erosion detail, a material pair per texel, forest canopy density, openness and ring 0's erosion
+  gullies; 2 MiB) that `fs_far` samples.
   Rebuilds run on a dedicated thread (`far_worker`: a pure `FarJob { centre_m, data }` ->
   `FarClipmap`, one-slot latest-wins), requested at 0.75 x 32 m one rebuild distance ahead in the
   direction of travel; the result is uploaded at most 8 MB a frame (tiles as new buffers, the
@@ -192,11 +193,29 @@ the head hangs, the idle motion stops and the visor goes dark but for a flicker.
   outer 20 m, and their normals toward its normal (`seam_morph`: weight `1 - smoothstep(0, 20, d)`, damped where the far surface is
   more than 9 to 16 m away so cliffs and overhangs never fold), zero inside. The far surface dips
   0.45 m under the loaded columns and its dither keep fades over 3 to 12 m. `shade_ground` uses the
-  photoscan sets on the far terrain out to 200 m (fading by 340 m) and adds its hill-scale terms
+  photoscan sets on the far terrain out to 200 m (fading by 320 m) and adds its hill-scale terms
   only past 200 m, so both sides of the seam share the voxel look. In live play the drawn distance
   field follows the loaded columns over about half a second (`SeamField::towards`): the far terrain
   dissolves and the arriving ground takes its own shape gradually. It shrinks at once when columns
   unload, or there would be a gap.
+- **Far relief, geology and forest carpet (R15).** Between 170 and 420 m `shade_ground` adds:
+  - *Erosion gullies* down the slope (60 m, 21 m and, on rock, 8 m apart: `gully_octave`, stripes with
+    random phases blended over a lattice). Ring 0 has the two large octaves baked (`far_surface`
+    `gullies`, slope and depth in the fourth byte of the material texture), the outer rings compute
+    them per pixel. `far_surface` and the shader hold the same function; a test compares the
+    constants.
+  - *Rock beds* 7.5 m thick on steep faces (`far_relief`), and tones for beds, moss, moist hollows,
+    scree, crests and the heights below the snow line (`far_geology`). What counts as rock is the
+    porosity of the material.
+  - *Openness* (`terrain_openness`): the height of a point against two circles of 28 and 96 m around
+    it, 0 in a ravine, 0.5 on any plane, 1 on a ridge. It darkens the ambient light of valleys.
+  - From the border of ring 0 on, *tree crowns* (`far_canopy`) in the colour of the foliage share of
+    the ground, turning with the seasons (`MaterialGpu::{foliage, deciduous}`, from the material's
+    `micro_shape`).
+- **Far pipelines (R15).** `seam` (tiles over loaded columns, with `discard`), `near` (the rest of
+  ring 0) and `outer` (rings 1 to 3: `FAR_NEAR` off compiles out photoscans, tiled patterns and micro
+  normals, which end 320 m out), each with and without the weather and season shading. After a jump,
+  until the clipmap has followed, all rings use the first two (`outer_ring_is_clear`).
 - The shadow cascades are cached (`cascade_cache`): re-rendered when the sun, their slice, trees or
   terrain inside change, at most one of 1 and 2 per frame (a sun that glides with the day redraws
   them only every `SUN_DRIFT`, 1.2e-3 rad; a jump beyond `SUN_JUMP` at once). Cascade 0's map

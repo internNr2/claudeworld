@@ -14,7 +14,9 @@ use crate::dirty_queue::{DIRTY_DATA, DIRTY_LOD, DirtyQueue, chunk_distance_m, pr
 use crate::dynamic::{self, DynamicGpu};
 use crate::edit_pacing::{EditPacer, beat_ms};
 use crate::exposure::{self, ExposureGpu, ExposureUniform};
-use crate::far_mesh::{FarClipmap, FarTile, REBUILD_DISTANCE_M, clipmap_centre};
+use crate::far_mesh::{
+    FarClipmap, FarTile, REBUILD_DISTANCE_M, clipmap_centre, outer_ring_is_clear,
+};
 use crate::far_relief::SurfaceSampler;
 use crate::far_surface::FarSurfaceGpu;
 use crate::far_surface::SURFACE_SETS;
@@ -508,12 +510,41 @@ struct FarIncoming {
 
 /// One far clipmap tile on the GPU, with its world-space box.
 struct FarTileGpu {
+    /// Ring index (0 is the finest).
+    ring: usize,
     terrain: GpuBuf,
     /// Baked horizon per terrain vertex (vertex buffer slot 1 of the far pipeline).
     horizon: wgpu::Buffer,
     water: Option<GpuBuf>,
     min: Vec3,
     max: Vec3,
+}
+
+/// First and last `(x, z)` of the bits set in a mask of rows `cols_x` columns long.
+fn mask_box(words: &[u32], cols_x: usize) -> Option<[(i32, i32); 2]> {
+    let mut found: Option<[(i32, i32); 2]> = None;
+    for (w, &word) in words.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let c = w * 32 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let (x, z) = ((c % cols_x) as i32, (c / cols_x) as i32);
+            let [lo, hi] = found.get_or_insert([(x, z); 2]);
+            *lo = (lo.0.min(x), lo.1.min(z));
+            *hi = (hi.0.max(x), hi.1.max(z));
+        }
+    }
+    found
+}
+
+/// The pipelines of the far terrain.
+struct FarPipelines {
+    /// Tiles over loaded chunk columns: dissolves into the voxels (`discard`).
+    seam: wgpu::RenderPipeline,
+    /// The other tiles of ring 0: opaque, so hidden hills are never shaded.
+    near: wgpu::RenderPipeline,
+    /// Rings 1 to 3 without the near parts of the shading ([`outer_ring_is_clear`]).
+    outer: wgpu::RenderPipeline,
 }
 
 /// GPU state of the atmosphere and the auto exposure, see [`SmoothRenderer::read_atmosphere`].
@@ -584,6 +615,8 @@ struct FrameDraw {
     water: Vec<RegionPos>,
     /// Far clipmap tiles (indices) drawn by the main pass, the last cascade and the water pass.
     far: Vec<usize>,
+    /// The outer rings draw with their own pipeline ([`outer_ring_is_clear`]).
+    far_clear: bool,
     far_shadow: Vec<usize>,
     far_water: Vec<usize>,
     /// Regions of `main` at the water: their terrain draws with the waterline shading.
@@ -842,6 +875,8 @@ pub struct SmoothRenderer {
     mask_words: Vec<u32>,
     column_counts: Vec<u16>,
     mask_dirty: bool,
+    /// Bounding box of the loaded chunk columns: first and last `(x, z)`, `None` without any.
+    loaded_box: Option<[(i32, i32); 2]>,
     // Far clipmap: the plan data (kept for rebuilding), the camera it was built for, its tiles.
     far_data: Option<Arc<FarTerrainData>>,
     /// The generator surface ring 0 of the far clipmap follows.
@@ -955,7 +990,8 @@ pub struct SmoothRenderer {
     terrain_pipelines: Vec<wgpu::RenderPipeline>,
     /// Fading chunks: every variant of the ground shading in one, with the screen door.
     fade_pipeline: wgpu::RenderPipeline,
-    far_pipeline: wgpu::RenderPipeline,
+    /// The far terrain, without and with the weather and season shading ([`GroundFx`]).
+    far_pipelines: [FarPipelines; 2],
     gtao: GtaoPass,
     hdr_format: wgpu::TextureFormat,
     atmos: AtmosGpu,
@@ -1552,35 +1588,50 @@ impl SmoothRenderer {
             ["vs_fade", "fs_fade"],
             &GroundFx::from_index(GroundFx::COUNT - 1).constants(),
         );
-        let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("smooth far terrain"),
-            layout: Some(&main_layout),
-            vertex: wgpu::VertexState {
-                module: &terrain_module,
-                entry_point: Some("vs_far"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[vertex_layout(), horizon_layout()],
-            },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &terrain_module,
-                entry_point: Some("fs_far"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &color_target,
-            }),
-            multiview_mask: None,
-            cache: None,
+        let make_far = |label: &str, entry: &str, near: f64, fx: GroundFx| {
+            let [wet, snow, season, _] = fx.constants();
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&main_layout),
+                vertex: wgpu::VertexState {
+                    module: &terrain_module,
+                    entry_point: Some("vs_far"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[vertex_layout(), horizon_layout()],
+                },
+                primitive: wgpu::PrimitiveState {
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample,
+                fragment: Some(wgpu::FragmentState {
+                    module: &terrain_module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions {
+                        constants: &[("FAR_NEAR", near), wet, snow, season],
+                        ..Default::default()
+                    },
+                    targets: &color_target,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let far_pipelines = [
+            GroundFx::default(),
+            GroundFx::from_index(GroundFx::COUNT - 1),
+        ]
+        .map(|fx| FarPipelines {
+            seam: make_far("smooth far terrain seam", "fs_far", 1.0, fx),
+            near: make_far("smooth far terrain near", "fs_far_open", 1.0, fx),
+            outer: make_far("smooth far terrain outer", "fs_far_open", 0.0, fx),
         });
         let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("smooth shadow"),
@@ -1796,6 +1847,7 @@ impl SmoothRenderer {
             mask_words,
             column_counts: vec![0; (cols.0 * cols.1) as usize],
             mask_dirty: false,
+            loaded_box: None,
             smoke,
             far_data: None,
             far_sampler: None,
@@ -1868,7 +1920,7 @@ impl SmoothRenderer {
             sky_pipeline,
             terrain_pipelines,
             fade_pipeline,
-            far_pipeline,
+            far_pipelines,
             gtao,
             hdr_format,
             atmos,
@@ -3016,6 +3068,7 @@ impl SmoothRenderer {
             terrain,
             horizon,
             water,
+            ring: t.ring,
             min: t.min,
             max: t.max,
         };
@@ -3617,9 +3670,21 @@ impl SmoothRenderer {
     fn flush_mask(&mut self, queue: &wgpu::Queue, live: bool) {
         if std::mem::take(&mut self.mask_dirty) {
             queue.write_buffer(&self.mask_buffer, 0, bytemuck::cast_slice(&self.mask_words));
+            self.loaded_box = mask_box(&self.mask_words, self.mask_cols.0 as usize);
             self.seam_dirty = true;
         }
         self.flush_seam(queue, live);
+    }
+
+    /// Whether a far tile may lie over loaded chunk columns.
+    fn over_loaded(&self, tile: &FarTileGpu) -> bool {
+        const CHUNK_M: f32 = CHUNK_SIZE as f32 * VOXEL_SIZE_M;
+        self.loaded_box.is_some_and(|[lo, hi]| {
+            tile.max.x > lo.0 as f32 * CHUNK_M
+                && tile.min.x < (hi.0 + 1) as f32 * CHUNK_M
+                && tile.max.z > lo.1 as f32 * CHUNK_M
+                && tile.min.z < (hi.1 + 1) as f32 * CHUNK_M
+        })
     }
 
     /// Whether chunk column `(x, z)` holds loaded chunks.
@@ -4498,6 +4563,9 @@ impl SmoothRenderer {
             }
         }
         // Far clipmap tiles.
+        draw.far_clear = self
+            .far_centre
+            .is_some_and(|c| outer_ring_is_clear(c, cam.x, cam.z));
         let far_margin = Vec3::splat(FAR_MARGIN_M);
         for (k, tile) in self.far_tiles.iter().enumerate() {
             let min = (DVec3::from(tile.min) - cam).as_vec3() - far_margin;
@@ -4995,9 +5063,20 @@ impl SmoothRenderer {
             }
         }
         if !self.skip("far") {
-            pass.set_pipeline(&self.far_pipeline);
+            let top_y_m = (self.draw.far.iter())
+                .map(|&k| self.far_tiles[k].max.y)
+                .fold(f32::MIN, f32::max);
+            let fx = self.weather.state().ground_fx(top_y_m);
+            let pipelines = &self.far_pipelines[usize::from(fx != GroundFx::default())];
             for &k in &self.draw.far {
                 let t = &self.far_tiles[k].terrain;
+                pass.set_pipeline(if self.over_loaded(&self.far_tiles[k]) {
+                    &pipelines.seam
+                } else if self.draw.far_clear && self.far_tiles[k].ring > 0 {
+                    &pipelines.outer
+                } else {
+                    &pipelines.near
+                });
                 pass.set_vertex_buffer(0, t.vertex.slice(..));
                 pass.set_vertex_buffer(1, self.far_tiles[k].horizon.slice(..));
                 pass.set_index_buffer(t.index.slice(..), wgpu::IndexFormat::Uint32);
@@ -5718,6 +5797,17 @@ mod tests {
         assert_eq!((chunks.len(), terrain.triangle_count()), (1, 1));
         cpu.remove(&ChunkPos::new(4, 0, -4));
         assert!(merge_region(&cpu, (1, 0, -1)).0.is_empty());
+    }
+
+    #[test]
+    fn the_box_of_a_mask_holds_all_its_bits() {
+        assert_eq!(mask_box(&[0; 8], 40), None);
+        let mut words = [0u32; 8];
+        for (x, z) in [(7, 2), (39, 3), (12, 5)] {
+            let c = z * 40 + x;
+            words[c / 32] |= 1 << (c % 32);
+        }
+        assert_eq!(mask_box(&words, 40), Some([(7, 2), (39, 5)]));
     }
 
     #[test]
@@ -6978,6 +7068,9 @@ mod tests {
                 ..RenderSettings::default()
             };
             for _ in 0..8 {
+                // The exposure adapts by the time since the last frame: a stall in one of the two
+                // runs would make its image brighter or darker.
+                renderer.last_frame_at = None;
                 let mut encoder = gpu
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });

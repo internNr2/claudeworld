@@ -58,8 +58,12 @@ pub struct MaterialGpu {
     /// Porosity in `[0, 1)` (0 for liquids and gases): how much darker the surface gets when
     /// the soil water of the hydro saturates it.
     pub porosity: f32,
+    /// 1 for leaves and fronds, which turn with the seasons; 0 for needles and everything else.
+    pub deciduous: f32,
+    /// 1 for what tree crowns are made of (leaves, fronds and needles).
+    pub foliage: f32,
     /// Padding to the 16-byte stride of the WGSL array.
-    pub _pad: [f32; 3],
+    pub _pad: f32,
 }
 
 // The WGSL `Mat` struct is laid out for exactly this size.
@@ -79,7 +83,9 @@ impl Default for MaterialGpu {
             scan_top_tint: [1.0; 3],
             scan_top_layer: NO_SCAN,
             porosity: 0.0,
-            _pad: [0.0; 3],
+            deciduous: 0.0,
+            foliage: 0.0,
+            _pad: 0.0,
         }
     }
 }
@@ -104,6 +110,7 @@ pub fn material_gpu_table(registry: &MaterialRegistry, scan: &ScanLayout) -> Vec
             continue;
         };
         let cover = matches!(m.detail.micro_shape, MicroShape::Grass | MicroShape::Flower);
+        let turns = matches!(m.detail.micro_shape, MicroShape::Leaves | MicroShape::Frond);
         let layer = if cover {
             GRASS_LAYER
         } else {
@@ -143,7 +150,11 @@ pub fn material_gpu_table(registry: &MaterialRegistry, scan: &ScanLayout) -> Vec
             contrast: m.detail.contrast,
             is_grass: u32::from(cover),
             porosity: m.porosity().unwrap_or(0.0),
-            _pad: [0.0; 3],
+            deciduous: f32::from(u8::from(turns)),
+            foliage: f32::from(u8::from(
+                turns || m.detail.micro_shape == MicroShape::Needles,
+            )),
+            _pad: 0.0,
         };
     }
     table
@@ -401,6 +412,14 @@ mod tests {
                 m.name
             );
             layers[e.pattern_layer as usize] = true;
+            // Only foliage turns with the seasons, and needles do not.
+            assert!(e.deciduous <= e.foliage, "{}", m.name);
+            assert_eq!(
+                e.foliage > e.deciduous,
+                m.detail.micro_shape == MicroShape::Needles,
+                "{}",
+                m.name
+            );
         }
         assert!(layers.iter().all(|&l| l), "every layer is used: {layers:?}");
     }
