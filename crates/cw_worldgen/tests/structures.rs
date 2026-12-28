@@ -325,19 +325,20 @@ fn an_intact_shell_is_hollow_with_solid_walls_and_openings() {
                 let v = vox.get(x, y, z);
                 if e < wall {
                     assert!(v.is_air() || v.material() == limestone);
+                    assert_eq!(v.is_placed(), !v.is_air(), "wall at {x} {y} {z}");
                     if v.is_air() {
                         open += 1;
                     } else {
                         solid += 1;
                     }
                 } else if s.kind == StructureKind::BunkerShell && y > top - 3 {
-                    assert_eq!(v.material(), limestone, "roof at {x} {y} {z}");
+                    assert_eq!(v, Voxel::placed(limestone), "roof at {x} {y} {z}");
                 } else {
                     assert!(v.is_air(), "room at {x} {y} {z} holds {v:?}");
                 }
             }
             if e >= wall {
-                assert_eq!(vox.get(x, s.floor_j, z).material(), sandstone);
+                assert_eq!(vox.get(x, s.floor_j, z), Voxel::placed(sandstone));
             }
         }
         // Doorway 11 x 21 and at least one window, through the full wall.

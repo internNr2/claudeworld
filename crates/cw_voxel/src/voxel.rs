@@ -7,10 +7,10 @@ use cw_core::ids::MaterialId;
 /// `cw_sim_atmos`; the renderer draws a voxel with this bit set as glowing.
 pub const BURNING_STATE_BIT: u8 = 0b1000;
 
-/// Bit of the voxel `state` that marks a solid voxel laid by hand (a wall, a roof, a dropped pile)
-/// rather than grown or stamped by the world generator. It is saved with the voxel and travels
-/// with it into rigid bodies. The smooth renderer draws marked wood itself, while the wood of
-/// the procedural trees is left to their instanced meshes.
+/// Bit of the voxel `state` that marks architecture: a solid voxel laid by hand (a wall, a roof, a
+/// dropped pile) or stamped as part of a ruin, rather than natural ground or a growing plant. It is
+/// saved with the voxel and travels with it into rigid bodies. The smooth renderer draws marked
+/// voxels with sharp faces; unmarked wood is left to the instanced meshes of the trees.
 pub const PLACED_STATE_BIT: u8 = 0b0100;
 
 const MATERIAL_MASK: u32 = 0xFFF;
@@ -47,13 +47,13 @@ impl Voxel {
         Voxel(u32::from(material.0) & MATERIAL_MASK)
     }
 
-    /// A solid voxel of the given material laid by hand (see [`PLACED_STATE_BIT`]).
+    /// A solid voxel of the given material that was laid (see [`PLACED_STATE_BIT`]).
     #[inline]
     pub fn placed(material: MaterialId) -> Voxel {
         Voxel::from_material(material).with_state(PLACED_STATE_BIT)
     }
 
-    /// Whether the voxel was laid by hand (see [`PLACED_STATE_BIT`]).
+    /// Whether the voxel was laid (see [`PLACED_STATE_BIT`]).
     #[inline]
     pub const fn is_placed(self) -> bool {
         self.state() & PLACED_STATE_BIT != 0

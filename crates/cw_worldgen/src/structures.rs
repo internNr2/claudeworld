@@ -19,6 +19,9 @@
 //! only while both jambs carry it; the roof slab reaches inward from unbroken wall; and wall faces are
 //! chipped only where the layer behind them holds what remains.
 //!
+//! Everything stamped carries the placed mark ([`cw_voxel::PLACED_STATE_BIT`]) like the blocks a
+//! player lays: the smooth renderer gives it sharp faces and leaves the ground around it smooth.
+//!
 //! Heights inside a structure are *rises*: voxels above the floor row, whose rise is 0.
 
 use crate::error::WorldgenError;
@@ -309,19 +312,6 @@ pub(crate) struct Structures {
     surveyed: Mutex<SurveyedCells>,
 }
 
-/// The voxel of a structure material. Wood carries the placed mark: the smooth renderer leaves
-/// unmarked wood to its instanced trees.
-fn masonry(registry: &MaterialRegistry, id: cw_core::ids::MaterialId) -> Voxel {
-    let wood = registry
-        .get(id)
-        .is_some_and(|m| m.tags.iter().any(|t| t == "wood"));
-    if wood {
-        Voxel::placed(id)
-    } else {
-        Voxel::from_material(id)
-    }
-}
-
 impl Structures {
     /// Resolves the rules of `data`; a disabled registry places nothing. The pinned structures
     /// appear with [`Self::set_pinned`].
@@ -336,7 +326,7 @@ impl Structures {
             pinned_data.clear();
         }
         let pinned_masonry = (pinned_data.iter())
-            .map(|p| (masonry(registry, p.wall), masonry(registry, p.floor)))
+            .map(|p| (Voxel::placed(p.wall), Voxel::placed(p.floor)))
             .collect();
         let cell_km2 = STRUCTURE_CELL_M * STRUCTURE_CELL_M * 1.0e-6;
         let mut cumulative = 0.0;
@@ -347,8 +337,8 @@ impl Structures {
                 RuleRt {
                     kind: r.rule.kind,
                     cumulative,
-                    wall: masonry(registry, r.wall),
-                    floor: masonry(registry, r.floor),
+                    wall: Voxel::placed(r.wall),
+                    floor: Voxel::placed(r.floor),
                     footprint_m: r.rule.footprint_m,
                     height_m: r.rule.height_m,
                     decay: r.rule.decay,

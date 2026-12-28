@@ -50,7 +50,7 @@ Sparse voxel storage: the hottest data structure in the project. Depends only on
 
 `BURNING_STATE_BIT` (bit 3 of the voxel `state`) marks a burning voxel; set by the fire of `cw_sim_atmos`, drawn as a glow by `cw_render`.
 
-`PLACED_STATE_BIT` (bit 2; `Voxel::placed`, `Voxel::is_placed`) marks a voxel of a solid that somebody laid by hand. It travels through saves, bodies and fire. The smooth renderer draws such wood itself, while the wood of a natural tree is left to the tree's instanced mesh.
+`PLACED_STATE_BIT` (bit 2; `Voxel::placed`, `Voxel::is_placed`) marks architecture: a solid voxel that was laid by hand or stamped as part of a ruin. It travels through saves, bodies and fire. The smooth renderer draws such voxels with sharp faces (natural ground is a smooth surface); the unmarked wood of a natural tree is left to the tree's instanced mesh.
 
 ## Smooth async meshing
 

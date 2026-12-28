@@ -3,6 +3,7 @@
 //! marcher, a smooth far terrain and instanced multi-LOD trees, as a sibling of [`cw_render`] for side-by-side comparison.
 
 pub mod ambient_particles;
+mod arch_mesher;
 mod atmos;
 pub mod ballistic_fx;
 pub mod bodies;
