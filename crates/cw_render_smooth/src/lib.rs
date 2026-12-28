@@ -8,6 +8,7 @@ pub mod ballistic_fx;
 pub mod bodies;
 pub mod botanical;
 mod cascade_cache;
+mod caustics;
 pub mod celestial;
 pub mod chunk_mirror;
 pub mod clouds;

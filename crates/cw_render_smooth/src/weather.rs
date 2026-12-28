@@ -141,8 +141,8 @@ impl Default for WeatherState {
     }
 }
 
-/// Which parts of the weather shading a pipeline keeps: the `WET_FX`, `SNOW_FX` and `SEASON_FX`
-/// pipeline constants of smooth_terrain.wgsl.
+/// Which parts of the ground shading a pipeline keeps: the `WET_FX`, `SNOW_FX`, `SEASON_FX` and
+/// `SHORE_FX` pipeline constants of smooth_terrain.wgsl.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct GroundFx {
     /// Wet darkening, puddles and the water film.
@@ -151,33 +151,40 @@ pub(crate) struct GroundFx {
     pub snow: bool,
     /// Seasonal tint of the turf.
     pub season: bool,
+    /// Waterline shading (capillary band, river algae, caustics); chosen per terrain region.
+    pub shore: bool,
 }
 
 impl GroundFx {
     /// Number of distinct variants.
-    pub const COUNT: usize = 8;
+    pub const COUNT: usize = 16;
 
-    /// The variant with bit 0 wet, bit 1 snow, bit 2 season (`index` inverted).
+    /// The variant with bit 0 wet, bit 1 snow, bit 2 season, bit 3 shore (`index` inverted).
     pub fn from_index(i: usize) -> Self {
         Self {
             wet: i & 1 != 0,
             snow: i & 2 != 0,
             season: i & 4 != 0,
+            shore: i & 8 != 0,
         }
     }
 
     /// Index of this variant in `0..COUNT`.
     pub fn index(self) -> usize {
-        usize::from(self.wet) | usize::from(self.snow) << 1 | usize::from(self.season) << 2
+        usize::from(self.wet)
+            | usize::from(self.snow) << 1
+            | usize::from(self.season) << 2
+            | usize::from(self.shore) << 3
     }
 
     /// The pipeline-overridable constants of this variant.
-    pub fn constants(self) -> [(&'static str, f64); 3] {
+    pub fn constants(self) -> [(&'static str, f64); 4] {
         let f = |on: bool| if on { 1.0 } else { 0.0 };
         [
             ("WET_FX", f(self.wet)),
             ("SNOW_FX", f(self.snow)),
             ("SEASON_FX", f(self.season)),
+            ("SHORE_FX", f(self.shore)),
         ]
     }
 }
@@ -214,6 +221,7 @@ impl WeatherState {
             wet: u.weather[2] > 0.0,
             snow: u.weather[3] > 0.0 || top_y_m > self.snow_line_y_m - SNOW_LINE_BELOW_M,
             season: u.season[1..].iter().any(|&w| w > 0.0),
+            shore: false,
         }
     }
 

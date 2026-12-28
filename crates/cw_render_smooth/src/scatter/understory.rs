@@ -2,13 +2,15 @@
 //! bracken, sapling, sedge tussock, moss cushion, fungi, leaf litter and hanging vine.
 //!
 //! Woody parts are botanical tubes and leaves are the arched cards of [`Mesher`], each mesh with
-//! the card layer of its kind (a rule may swap it through `style_layer`). Moss and fungi are
+//! the card layer of its kind (a rule may swap it through `style_layer`). Fern fronds, sedge
+//! blades and the sprays of hazel and saplings are folded along their midrib, each half with its
+//! own normals, and every frond carries a pigment (young lime .. mature .. dry golden brown). Moss and fungi are
 //! smooth lathed or domed surfaces of part [`PART_SOFT`] whose vertices pick the rule's tint
 //! (`accent = 0`) or accent colour (`accent = 1`). Sizes are nominal (scale 1); the base rests on
 //! y = 0. Everything is seeded, so the meshes are identical on every run.
 
-use super::ScatterMesh;
-use crate::botanical::Mesher;
+use super::{PART_BLADE, ScatterMesh, ScatterVertex};
+use crate::botanical::{Frond, Mesher};
 use crate::foliage_tex::{
     STYLE_BERRY_CANE, STYLE_BERRY_FRUIT, STYLE_BRACKEN, STYLE_BROADLEAF, STYLE_HAZEL,
     STYLE_JUNIPER, STYLE_MEADOW_PLUME,
@@ -46,6 +48,74 @@ fn stem(m: &mut Mesher, [a, c, b]: [Vec3; 3], segs: usize, r0: f32, r1: f32, sid
     }
 }
 
+/// Pigment of a leaf spray of a shrub: mature with some spread, now and then a fresh or dry one.
+fn spray_pigment(rng: &mut Pcg32) -> f32 {
+    let r = rng.next_f32();
+    if r < 0.18 {
+        -0.35 - 0.4 * rng.next_f32()
+    } else if r > 0.93 {
+        0.35 + 0.3 * rng.next_f32()
+    } else {
+        0.24 * (rng.next_f32() - 0.5)
+    }
+}
+
+/// A solid sedge blade in the texture layer (and so the season) of `style`.
+struct Blade {
+    /// The midrib: a quadratic Bezier from the root to the tip.
+    rib: [Vec3; 3],
+    /// Horizontal direction across the blade.
+    side: Vec3,
+    /// Half width at the root, m; it tapers to a point.
+    half_w: f32,
+    pigment: f32,
+    style: u32,
+}
+
+/// Adds a solid blade with a V-shaped cross-section, open upwards, its halves with normals of
+/// their own. `4 * segs - 2` triangles.
+fn blade(mesh: &mut ScatterMesh, b: &Blade, segs: usize) {
+    const FOLD_RAD: f32 = 0.55;
+    let [a, c, tip] = b.rib;
+    let (sin, cos) = FOLD_RAD.sin_cos();
+    for (sign, edge_u) in [(-1.0f32, 0.0f32), (1.0, 1.0)] {
+        let base = mesh.vertices.len() as u32;
+        for i in 0..=segs {
+            let t = i as f32 / segs as f32;
+            let p = bez(a, c, tip, t);
+            let up = b.side.cross(bez_dir(a, c, tip, t)).normalize_or(Vec3::Y);
+            let up = if up.y < 0.0 { -up } else { up };
+            let across = b.side * (sign * cos) + up * sin;
+            let n = up * cos - b.side * (sign * sin);
+            let mut push = |p: Vec3, u: f32, dry: f32| {
+                mesh.vertices.push(ScatterVertex {
+                    pos: p.to_array(),
+                    normal: n.normalize_or(Vec3::Y).to_array(),
+                    uv: [u, 1.0 - t],
+                    data: [
+                        PART_BLADE,
+                        0.45 + 0.55 * t.sqrt(),
+                        b.style as f32,
+                        (b.pigment + dry * t * t).clamp(-1.0, 1.0),
+                    ],
+                });
+            };
+            push(p, 0.5, 0.35);
+            // The tip is one point per half.
+            if i < segs {
+                push(p + across * (b.half_w * (1.0 - t).powf(0.6)), edge_u, 0.45);
+            }
+        }
+        for i in 0..segs as u32 {
+            let (r0, e0, r1) = (base + 2 * i, base + 2 * i + 1, base + 2 * i + 2);
+            mesh.tri_facing([r0, e0, r1]);
+            if (i as usize) < segs - 1 {
+                mesh.tri_facing([e0, r1 + 1, r1]);
+            }
+        }
+    }
+}
+
 /// Horizontal unit vector at angle `a`.
 fn compass(a: f32) -> Vec3 {
     Vec3::new(a.cos(), 0.0, a.sin())
@@ -62,6 +132,8 @@ fn finish(m: Mesher) -> ScatterMesh {
 pub fn hazel_mesh() -> ScatterMesh {
     let mut m = Mesher::for_props(STYLE_HAZEL as u8, Vec3::new(0.0, 1.2, 0.0), 1.5, 2.2);
     let mut rng = Pcg32::from_seed(0x4A2E);
+    let mut tone = Pcg32::from_seed(0x4A2F);
+    m.folded = true;
     for k in 0..5 {
         let a = k as f32 * TAU / 5.0 + (rng.next_f32() - 0.5) * 0.6;
         let out = compass(a);
@@ -72,6 +144,7 @@ pub fn hazel_mesh() -> ScatterMesh {
         let ctrl = base + Vec3::Y * (len * 0.55) + out * (lean * 0.25);
         let curve = [base, ctrl, tip];
         stem(&mut m, curve, 4, 0.032, 0.009, 5);
+        m.pigment = spray_pigment(&mut tone);
         m.cluster(tip, bez_dir(base, ctrl, tip, 1.0), 4, 0.55, &mut rng, true);
         for (t, side) in [(0.48f32, 1.0f32), (0.72, -1.0)] {
             let p = bez(base, ctrl, tip, t);
@@ -79,6 +152,7 @@ pub fn hazel_mesh() -> ScatterMesh {
             let dir = (out * 0.7 + across * 0.6 + Vec3::Y * 0.5).normalize();
             let end = p + dir * (0.38 + 0.2 * rng.next_f32());
             m.tube(p, end, 0.012, 0.005, 4, 2, false);
+            m.pigment = spray_pigment(&mut tone);
             m.cluster(end, dir, 3, 0.46, &mut rng, true);
         }
         let p = bez(base, ctrl, tip, 0.62);
@@ -162,24 +236,61 @@ pub fn berry_bush_meshes() -> (ScatterMesh, ScatterMesh) {
     (finish(canes), finish(fruit))
 }
 
-/// A bracken clump about 0.9 m tall and 1.5 m across: eight fronds arch outwards from short
-/// stalks around the crown and droop at their tips, three young ones stand up in the middle.
+/// A bracken clump about 0.9 m tall and 1.5 m across: eight fronds folded along their rib arch
+/// outwards from short stalks around the crown and droop at their tips, three lime-green young ones
+/// stand up in the middle, and one or two of the outer fronds have dried golden brown and sag.
 pub fn bracken_mesh() -> ScatterMesh {
     let mut m = Mesher::for_props(STYLE_BRACKEN as u8, Vec3::new(0.0, -0.3, 0.0), 1.0, 0.9);
     let mut rng = Pcg32::from_seed(0xB4AC);
+    // The painted rachis bends a little across the card (`paint_bracken`): the crease follows it.
+    let rib_u = [0.5, 0.43, 0.56];
     for k in 0..8 {
         let a = k as f32 * TAU / 8.0 + (rng.next_f32() - 0.5) * 0.5;
         let out = compass(a);
-        let top = out * 0.12 + Vec3::Y * (0.3 + 0.2 * rng.next_f32());
+        let dry = k == 2 || k == 5;
+        let sag = if dry { 0.12 } else { 0.0 };
+        let top = out * 0.12 + Vec3::Y * (0.3 + 0.2 * rng.next_f32() - sag);
         m.tube(out * 0.02, top, 0.007, 0.005, 3, 1, false);
         let axis = (out * 0.85 + Vec3::Y * (0.5 + 0.3 * rng.next_f32())).normalize();
-        let side = out.cross(Vec3::Y).normalize();
-        m.card(top, axis, side, 0.6 + 0.25 * rng.next_f32(), true);
+        let size = 0.6 + 0.25 * rng.next_f32();
+        m.pigment = match k {
+            2 => 0.85,
+            5 => 0.5,
+            _ => 0.3 * (rng.next_f32() - 0.6),
+        };
+        m.frond(&Frond {
+            rib: [
+                top,
+                top + axis * (size * 0.55),
+                top + axis * size - Vec3::Y * (size * 0.34 + sag),
+            ],
+            rib_u,
+            side: out.cross(Vec3::Y),
+            face: Vec3::Y,
+            width: size,
+            fold_rad: 0.42,
+            segs: 3,
+            cohesion: 0.12,
+            tip_dryness: 0.3,
+        });
     }
     for k in 0..3 {
         let out = compass(k as f32 * TAU / 3.0 + 0.4);
         let axis = (out * 0.3 + Vec3::Y).normalize();
-        m.card(out * 0.03, axis, out.cross(Vec3::Y), 0.42, true);
+        let base = out * 0.03;
+        m.pigment = -1.0 + 0.15 * k as f32;
+        m.frond(&Frond {
+            rib: [base, base + axis * 0.27, base + axis * 0.46 + out * 0.08],
+            rib_u,
+            side: out.cross(Vec3::Y),
+            // A young frond is still half closed around its upper side, towards the crown.
+            face: Vec3::Y - out,
+            width: 0.44,
+            fold_rad: 0.7,
+            segs: 2,
+            cohesion: 0.12,
+            tip_dryness: 0.0,
+        });
     }
     finish(m)
 }
@@ -195,6 +306,8 @@ pub fn sapling_mesh() -> ScatterMesh {
         height,
     );
     let mut rng = Pcg32::from_seed(0x5A9);
+    let mut tone = Pcg32::from_seed(0x5AA);
+    m.folded = true;
     let lean = Vec3::new(0.09, 0.0, 0.05);
     let trunk = |t: f32| Vec3::Y * (height * t) + lean * (t * t);
     for i in 0..5 {
@@ -211,6 +324,7 @@ pub fn sapling_mesh() -> ScatterMesh {
         let end = base + dir * len;
         m.tube(base, mid, 0.013, 0.009, 4, 1, false);
         m.tube(mid, end, 0.009, 0.004, 4, 1, false);
+        m.pigment = spray_pigment(&mut tone);
         m.cluster(end, dir, 3, 0.42, &mut rng, true);
         m.cluster(
             mid,
@@ -221,12 +335,16 @@ pub fn sapling_mesh() -> ScatterMesh {
             true,
         );
     }
+    // The leader is this year's growth.
+    m.pigment = -0.6;
     m.cluster(trunk(1.0), Vec3::Y, 4, 0.45, &mut rng, true);
+    m.pigment = 0.0;
     m.cluster(trunk(0.9), Vec3::Y, 2, 0.4, &mut rng, true);
     finish(m)
 }
 
-/// A tussock about 0.8 m tall: six crossed, outward-leaning cards of arching blades with their
+/// A tussock about 0.8 m tall: ten solid, keeled blades arch out of the crown (upright lime
+/// ones inside, drooping dry ones at the rim) around four folded cards of finer blades with their
 /// seed heads (layer [`STYLE_MEADOW_PLUME`]; with a cream or lilac accent tint the heads read as
 /// meadow plumes and umbels, with a brown one as sedge spikes).
 pub fn sedge_mesh() -> ScatterMesh {
@@ -237,20 +355,46 @@ pub fn sedge_mesh() -> ScatterMesh {
         0.8,
     );
     let mut rng = Pcg32::from_seed(0x5ED6);
-    for k in 0..6 {
+    m.folded = true;
+    for k in 0..4 {
         let out = compass(k as f32 * GOLDEN + (rng.next_f32() - 0.5) * 0.3);
         let lean = 0.15 + 0.35 * rng.next_f32();
         let axis = (Vec3::Y + out * lean).normalize();
         let base = out * (0.03 + 0.04 * rng.next_f32());
-        m.card(
-            base,
-            axis,
-            out.cross(Vec3::Y).normalize(),
-            0.7 + 0.2 * rng.next_f32(),
-            true,
+        m.pigment = 0.3 * (rng.next_f32() - 0.5);
+        let size = 0.75 + 0.15 * rng.next_f32();
+        m.card(base, axis, out.cross(Vec3::Y).normalize(), size, true);
+    }
+    let mut mesh = finish(m);
+    for k in 0..10 {
+        // 0 at the heart of the tussock .. 1 at its rim.
+        let ring = (k as f32 + 0.5) / 10.0;
+        let out = compass(k as f32 * GOLDEN + (rng.next_f32() - 0.5) * 0.4);
+        let length = 0.55 + 0.2 * rng.next_f32();
+        let base = out * (0.015 + 0.05 * ring);
+        let spread = 0.10 + 0.36 * ring;
+        let pigment = if ring > 0.8 && k % 2 == 0 {
+            0.8
+        } else {
+            -0.9 + 1.1 * (ring * 1.6).min(1.0) + 0.2 * (rng.next_f32() - 0.5)
+        };
+        blade(
+            &mut mesh,
+            &Blade {
+                rib: [
+                    base,
+                    base + Vec3::Y * (length * 0.75) + out * (spread * 0.25),
+                    base + Vec3::Y * (length * (1.0 - 0.55 * ring)) + out * spread,
+                ],
+                side: out.cross(Vec3::Y),
+                half_w: 0.009 + 0.004 * rng.next_f32(),
+                pigment,
+                style: STYLE_MEADOW_PLUME,
+            },
+            3,
         );
     }
-    finish(m)
+    mesh
 }
 
 /// A moss cushion about 0.5 m across and 0.12 m high: a lobed dome with soft bumps whose rim
@@ -505,6 +649,78 @@ mod tests {
         check("moss", &moss_mesh(), (60, 300), (0.08, 0.18), 0.5);
         check("fungi", &fungi_mesh(), (150, 700), (0.06, 0.25), 0.22);
         check("litter", &litter_mesh(), (20, 200), (0.02, 0.12), 0.8);
+    }
+
+    /// Edges where two halves of a leaf meet: the angle (rad) between the normals of vertices of
+    /// different pieces that share a position and the crease coordinate.
+    fn creases(m: &ScatterMesh) -> Vec<f32> {
+        let mut at: std::collections::BTreeMap<[i32; 5], Vec<Vec3>> = Default::default();
+        for v in &m.vertices {
+            if v.data[0] == PART_LEAF || v.data[0] == PART_BLADE {
+                let q = |x: f32| (x * 1.0e4).round() as i32;
+                let key = [v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]].map(q);
+                at.entry(key).or_default().push(Vec3::from(v.normal));
+            }
+        }
+        at.values()
+            .filter(|n| n.len() == 2)
+            .map(|n| n[0].angle_between(n[1]))
+            .collect()
+    }
+
+    #[test]
+    fn fronds_and_blades_are_folded_along_their_midrib() {
+        for (name, m, least, count) in [
+            ("bracken", bracken_mesh(), 0.6f32, 8 * 4 + 3 * 3),
+            ("sedge", sedge_mesh(), 0.3, 4 * 3 + 10 * 4),
+            ("hazel", hazel_mesh(), 0.3, 100),
+            ("sapling", sapling_mesh(), 0.3, 60),
+        ] {
+            let c = creases(&m);
+            assert!(c.len() >= count, "{name}: {} crease points", c.len());
+            for a in c {
+                assert!((least..1.6).contains(&a), "{name}: fold of {a} rad");
+            }
+            // No degenerate triangles among the leaves.
+            for t in m.indices.chunks_exact(3) {
+                let v = [0, 1, 2].map(|k| m.vertices[t[k] as usize]);
+                if v[0].data[0] == PART_LEAF || v[0].data[0] == PART_BLADE {
+                    let p = v.map(|v| Vec3::from(v.pos));
+                    let area = 0.5 * (p[1] - p[0]).cross(p[2] - p[0]).length();
+                    assert!(area > 1.0e-5, "{name}: area {area}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_range_from_young_to_dry_and_repeat_exactly() {
+        type Build = fn() -> ScatterMesh;
+        let build: [(&str, Build, f32, f32); 4] = [
+            ("bracken", bracken_mesh, -0.8, 0.8),
+            ("sedge", sedge_mesh, -0.7, 0.7),
+            ("hazel", hazel_mesh, -0.3, 0.1),
+            ("sapling", sapling_mesh, -0.5, 0.1),
+        ];
+        for (name, mesh, young, dry) in build {
+            let m = mesh();
+            let pigments: Vec<f32> = m
+                .vertices
+                .iter()
+                .filter(|v| v.data[0] == PART_LEAF || v.data[0] == PART_BLADE)
+                .map(|v| v.data[3])
+                .collect();
+            assert!(pigments.iter().all(|p| (-1.0..=1.0).contains(p)), "{name}");
+            let lo = pigments.iter().copied().fold(f32::MAX, f32::min);
+            let hi = pigments.iter().copied().fold(f32::MIN, f32::max);
+            assert!(lo <= young && hi >= dry, "{name}: {lo} .. {hi}");
+            // Most of the plant stays its mature green.
+            let mature = pigments.iter().filter(|p| p.abs() < 0.5).count();
+            assert!(mature * 2 > pigments.len(), "{name}: {mature} mature");
+            let again = mesh();
+            assert_eq!(m.vertices, again.vertices, "{name}");
+            assert_eq!(m.indices, again.indices, "{name}");
+        }
     }
 
     #[test]

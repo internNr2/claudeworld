@@ -131,7 +131,8 @@ struct Env {
     // Wind near the ground (wind.rs): unit direction (x, z) it blows towards, speed (m/s), the
     // distance the gust pattern has travelled (m, wrapped at WIND_GUST_PERIOD_M).
     wind: vec4<f32>,
-    // Wind clock (s, wrapped), its step since the previous frame (s), number of bend actors.
+    // Wind clock (s, wrapped), its step since the previous frame (s), number of bend actors, wind
+    // clock of the previous frame (s).
     wind_clock: vec4<f32>,
     // Bend actors (player, animals): camera-relative feet position (m) and radius (m).
     bend: array<vec4<f32>, MAX_BEND_ACTORS>,
@@ -140,18 +141,25 @@ struct Env {
     // Snow line (world height, m), spring, autumn and winter weights (summer is the rest: all
     // zero through the summer, which is the unchanged look).
     season: vec4<f32>,
+    // `wind` as the previous frame was drawn with.
+    wind_prev: vec4<f32>,
+    // World height (m) the water levels of the hydro surface texture count from.
+    water: vec4<f32>,
 }
 // Keep in sync with wind.rs.
 const MAX_BEND_ACTORS: u32 = 16u;
 @group(0) @binding(22) var<uniform> env: Env;
 // Hydro surface (renderer.rs `HydroSurface`): r = soil saturation 0..1, g = scattering (1/m) of
-// the suspended sediment of the water column, over the drawn hydro window.
+// the suspended sediment of the water column, b = level of the open water (m above `env.water.x`)
+// times a, a = weight of that level (it reaches two cells over the bank), over the drawn hydro window.
 @group(0) @binding(23) var hydro_surface: texture_2d<f32>;
 // Seam between the voxel terrain and the far clipmap (seam_field.rs): per far surface set the
 // final ring 0 vertex heights (header origin x, origin z, step, n; then n * n heights), then the
 // signed distance (m) from each chunk column centre to the edge of the loaded area (header first
 // column x, z, columns per side, valid; positive inside).
 @group(0) @binding(24) var<storage, read> seam: array<f32>;
+// Caustic tile (caustics.rs): r, g = focus of the light, b = still noise; repeats.
+@group(0) @binding(25) var caustic_tile: texture_2d<f32>;
 
 const NO_SCAN: u32 = 0xffffffffu;
 // Patched to `false` by the renderer when no photoscan set loaded: the scan code then never reaches
@@ -213,6 +221,8 @@ var<private> g_wet_gloss: f32 = 0.0;
 override WET_FX: bool = true;
 override SNOW_FX: bool = true;
 override SEASON_FX: bool = true;
+// The waterline shading (`shore_at`): kept for the terrain regions and boulders near water.
+override SHORE_FX: bool = true;
 // Pipeline constant that compiles the night shading out of the water pass (renderer.rs picks the
 // variant per frame): the point lights and the stars and moon in `sky`. Every other pipeline
 // keeps it.
@@ -309,9 +319,14 @@ fn sky_irr_up() -> vec3<f32> {
 // Light arriving from everywhere but the sun at a surface with normal `n`: the sky from above,
 // blended with the light the sunlit ground bounces back from below.
 fn ambient_light(n: vec3<f32>) -> vec3<f32> {
+    return ambient_light_up(n, sky_irr_up());
+}
+
+// `ambient_light` with the light of the sky overhead (`sky_irr_up`) already at hand.
+fn ambient_light_up(n: vec3<f32>, up: vec3<f32>) -> vec3<f32> {
     let sky = eval_sky_sh(n) * frame.params.z;
     let sun_horizontal = sun_color() * (max(frame.sun.y, 0.0) * frame.sun.w);
-    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + sky_irr_up());
+    let ground_bounce = LOOK_GROUND_ALBEDO * (sun_horizontal + up);
     return mix(ground_bounce, sky, 0.5 + 0.5 * n.y);
 }
 
@@ -367,19 +382,19 @@ fn cloud_sun_shadow(rel: vec3<f32>) -> f32 {
     return mix(1.0, t, fade);
 }
 
-// Hydro surface at world (x, z): r = soil saturation, g = sediment scattering (1/m); zero
-// outside the hydro window.
-fn hydro_at(xz: vec2<f32>) -> vec2<f32> {
+// Hydro surface at world (x, z): soil saturation, sediment scattering (1/m), water level times its
+// weight and that weight (see `hydro_surface`); zero outside the hydro window.
+fn hydro_at(xz: vec2<f32>) -> vec4<f32> {
     if (env.hydro.w < 0.5) {
-        return vec2<f32>(0.0);
+        return vec4<f32>(0.0);
     }
     let uv = (xz - env.hydro.xy) * env.hydro.z + 0.5 * env.hydro.z * env.w_scatter.w;
     let edge = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
     if (edge <= 0.0) {
-        return vec2<f32>(0.0);
+        return vec4<f32>(0.0);
     }
     // Fades out over the outer 5 % of the window, so its border never shows as a line.
-    return textureSampleLevel(hydro_surface, atmos_sampler, uv, 0.0).rg * smoothstep(0.0, 0.05, edge);
+    return textureSampleLevel(hydro_surface, atmos_sampler, uv, 0.0) * smoothstep(0.0, 0.05, edge);
 }
 
 // The sky pass's sky: the clear sky LUT, the sun disk and the stars (the volumetric clouds are
@@ -1055,7 +1070,12 @@ const DAYLIGHT_SKY: f32 = 3.0;
 // the share `sky` of the sky: the eye adapted to the day hardly sees a fire's light. All of it at
 // night and underground. Mirrors `lights::daylight_scale`.
 fn daylight_scale(sunlit: vec3<f32>, sky: f32) -> f32 {
-    let day = (sunlit + DAYLIGHT_SKY * sky_irr_up()) * sky;
+    return daylight_scale_up(sunlit, sky, sky_irr_up());
+}
+
+// `daylight_scale` with `sky_irr_up` already at hand.
+fn daylight_scale_up(sunlit: vec3<f32>, sky: f32, up: vec3<f32>) -> f32 {
+    let day = (sunlit + DAYLIGHT_SKY * up) * sky;
     let lum = dot(day, vec3<f32>(0.2126, 0.7152, 0.0722));
     return mix(1.0, DAYLIGHT_SHARE, smoothstep(DAYLIGHT_FROM, DAYLIGHT_FULL, lum));
 }
@@ -1351,15 +1371,138 @@ fn far_canopy(canopy: f32, fade: f32, wp: vec3<f32>, albedo: ptr<function, vec3<
 // Shared terrain shading body of `fs_chunk` and `fs_far`: `n_in` is the smooth surface normal,
 // `mat_ids` / `mat_w` the (up to four) materials and their weights, `canopy` the baked forest
 // density (far terrain only).
-// Wet banks: soil the hydro holds saturated darkens (water fills the pores and less light
-// leaves them: up to 45 % of the porosity) and turns glossy (roughness towards 0.25).
-fn wet_ground(albedo: vec3<f32>, rough: ptr<function, f32>, wp: vec3<f32>, porosity: f32) -> vec3<f32> {
-    let wet = hydro_at(wp.xz).x;
+// Wet banks: soil the hydro holds saturated (`sat`) darkens (water fills the pores and less light
+// leaves them: up to 45 % of the porosity) and turns glossy (roughness towards 0.25). The
+// capillary band at the waterline (`shore`) darkens and wets rock of little porosity too.
+fn wet_ground(albedo: vec3<f32>, rough: ptr<function, f32>, sat: f32, shore: Shore, porosity: f32) -> vec3<f32> {
+    let wet = max(sat, shore.damp);
     if (wet <= 0.0) {
         return albedo;
     }
-    *rough = mix(*rough, min(*rough, 0.25), wet);
-    return albedo * (1.0 - 0.45 * wet * porosity);
+    *rough = mix(*rough, min(*rough, 0.25), sat);
+    *rough = mix(*rough, min(*rough, SHORE_FILM_ROUGHNESS), shore.film);
+    // Under water the film has no surface of its own (nearly the same index of refraction).
+    *rough = mix(*rough, max(*rough, SHORE_BED_ROUGHNESS), shore.sub);
+    return albedo * (1.0 - 0.45 * wet * max(porosity, SHORE_MIN_POROSITY * shore.damp));
+}
+
+// ---- The waterline: capillary band, river algae and caustics (levels from hydro_surface.rs) ----
+
+// Height (m) water creeps up a bank or boulder over the waterline.
+const SHORE_BAND_M: f32 = 0.35;
+const SHORE_FILM_ROUGHNESS: f32 = 0.34;
+const SHORE_BED_ROUGHNESS: f32 = 0.60;
+// Least porosity the darkening of the band assumes (the grain and grime of bare rock).
+const SHORE_MIN_POROSITY: f32 = 0.75;
+// Periphyton: linear colour of the algae film and the depths (m) between which it fades out.
+const ALGAE_COLOUR: vec3<f32> = vec3<f32>(0.085, 0.098, 0.028);
+const ALGAE_FADE_M: vec2<f32> = vec2<f32>(1.3, 2.5);
+// Caustics fade out between these distances (m) from the camera, and end at this depth (m).
+const CAUSTIC_FADE_M: vec2<f32> = vec2<f32>(18.0, 50.0);
+const CAUSTIC_MAX_DEPTH_M: f32 = 5.0;
+// Loss of caustic contrast per metre of depth in clear water (small waves and the width of the
+// sun blur the web), and per unit of sediment scattering.
+const CAUSTIC_BLUR_PER_M: f32 = 0.55;
+const CAUSTIC_SEDIMENT_BLUR: f32 = 0.5;
+// Size (m) of the caustic tile, scale of its focus and the refraction strengths of its channels
+// (as in smooth_caustics.wgsl).
+const CAUSTIC_TILE_M: f32 = 4.8;
+const CAUSTIC_FOCUS_SCALE: f32 = 0.25;
+const CAUSTIC_FOCUS_G: vec2<f32> = vec2<f32>(0.7, 1.6);
+// Size (m) the noise of the tile is stretched to for the slow variation along a shore.
+const SHORE_GRAIN_M: f32 = 23.0;
+
+// Where a surface point lies relative to the water beside or above it.
+struct Shore {
+    // Water over the point, m (negative above the waterline).
+    depth: f32,
+    // Wet through: 1 at and under the waterline, 0 above the capillary band.
+    damp: f32,
+    // Glossy water film: `damp` above the waterline only.
+    film: f32,
+    // Under water.
+    sub: f32,
+    // Scattering of the suspended sediment, 1/m.
+    sediment: f32,
+    // Slow noise over the bed (0..1): one lookup shared by the edge of the band, the patches of
+    // algae and the breeze over the caustics.
+    grain: f32,
+}
+
+// The caustic tile at `uv` (in tiles). One level, no anisotropy: a single bilinear fetch.
+fn tile_at(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(caustic_tile, terrain_sampler, uv, 0.0);
+}
+
+fn shore_none() -> Shore {
+    return Shore(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+}
+
+// The waterline at `wp` from the hydro sample `h` there. `sky` is the baked sky visibility: a cave
+// under a river is not under its water.
+fn shore_at(wp: vec3<f32>, h: vec4<f32>, sky: f32) -> Shore {
+    if (!SHORE_FX || h.a <= 0.02) {
+        return shore_none();
+    }
+    let depth = env.water.x + h.b / h.a - wp.y;
+    if (depth < -1.5 * SHORE_BAND_M) {
+        return shore_none();
+    }
+    let k = smoothstep(0.02, 0.45, h.a) * smoothstep(0.10, 0.40, sky);
+    // The upper edge of the band wanders with the grain of the bank.
+    let grain = tile_at((wp.xz + vec2<f32>(wp.y * 0.8, 0.0)) / SHORE_GRAIN_M).b;
+    let band = SHORE_BAND_M * (0.6 + 0.8 * grain);
+    let damp = k * (1.0 - smoothstep(0.35 * band, band, -depth));
+    let under = smoothstep(0.0, 0.04, depth);
+    return Shore(depth, damp, damp * (1.0 - under), k * under, h.g, grain);
+}
+
+// Albedo of a submerged surface whose normal points `ny` up: patches of greenish-brown river algae
+// where light reaches it, over the grain of the rock.
+fn river_algae(albedo: vec3<f32>, s: Shore, wp: vec3<f32>, ny: f32) -> vec3<f32> {
+    if (!SHORE_FX || s.sub <= 0.0 || ny <= 0.3 || s.depth >= ALGAE_FADE_M.y) {
+        return albedo;
+    }
+    let grow = smoothstep(0.3, 0.6, ny) * smoothstep(0.05, 0.18, s.depth)
+        * (1.0 - smoothstep(ALGAE_FADE_M.x, ALGAE_FADE_M.y, s.depth));
+    let patches = s.grain * 0.6 + tile_at(wp.xz / CAUSTIC_TILE_M).b * 0.4;
+    let cover = 0.12 + 0.60 * smoothstep(0.40, 0.66, patches);
+    let film = ALGAE_COLOUR * (0.45 + 3.0 * luma(albedo));
+    return mix(albedo, film, s.sub * grow * cover);
+}
+
+// Caustics on a submerged surface: how much more (or less) direct sunlight it gets, for
+// `caustic_light`. The bed point is carried along the refracted sun to the surface, where the
+// caustic tile holds the light the ripples throw. The web is soft in the shallows and sharpens
+// with depth. The shadows and the sun's elevation come in with the light it multiplies; the water
+// pass takes the Beer-Lambert loss of the bed, here only the contrast is lost with depth and
+// turbidity. One number, so that the terrain carries no more through its shading.
+fn bed_caustics(s: Shore, wp: vec3<f32>, ny: f32, dist: f32) -> f32 {
+    if (!SHORE_FX) {
+        return 0.0;
+    }
+    let sun = frame.sun.xyz;
+    let reach = (1.0 - smoothstep(CAUSTIC_FADE_M.x, CAUSTIC_FADE_M.y, dist)) * s.sub
+        * smoothstep(0.05, 0.25, sun.y) * saturate(2.5 * ny + 0.25);
+    if (reach <= 0.0 || s.depth >= CAUSTIC_MAX_DEPTH_M) {
+        return 0.0;
+    }
+    let r = sun.xz * (1.0 / 1.333);
+    let q = wp.xz + r * (s.depth * inverseSqrt(1.0 - dot(r, r)));
+    let tile = tile_at(q / CAUSTIC_TILE_M).rg / CAUSTIC_FOCUS_SCALE;
+    let g = 1.9 * s.depth / (s.depth + 0.35);
+    let shallow = mix(1.0, tile.x, saturate(g / CAUSTIC_FOCUS_G.x));
+    let focus = mix(shallow, tile.y, saturate((g - CAUSTIC_FOCUS_G.x) / (CAUSTIC_FOCUS_G.y - CAUSTIC_FOCUS_G.x)));
+    // Breezes roughen patches of the water and leave calm ones between them.
+    let breeze = 0.65 + 0.35 * sin(s.grain * 9.0 + 0.5 * frame.extra.x);
+    let blur = s.depth * (CAUSTIC_BLUR_PER_M + CAUSTIC_SEDIMENT_BLUR * s.sediment);
+    return (focus - 1.0) * reach * breeze / (1.0 + blur * (1.0 + 0.5 * blur));
+}
+
+// Factor of the direct sunlight for the `web` of `bed_caustics`: golden threads, and cyan light
+// between them.
+fn caustic_light(web: f32) -> vec3<f32> {
+    return 1.0 + web * vec3<f32>(1.12, 1.0, 0.82);
 }
 
 // ---- Weather and season (weather.rs; `env.weather`, `env.season`) ----
@@ -1674,7 +1817,8 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     rough = rough / max(hsum, 1.0e-4);
     tilt = tilt / max(hsum, 1.0e-4);
     n = normalize(n + (tilt - n * dot(tilt, n)));
-    albedo = wet_ground(albedo, &rough, wp, porosity / max(hsum, 1.0e-4));
+    // The waterline details end far inside the voxel terrain; the far one only darkens where wet.
+    albedo = wet_ground(albedo, &rough, hydro_at(wp.xz).x, shore_none(), porosity / max(hsum, 1.0e-4));
 
     // Weathering: darker crevices, water-staining streaks down steep faces, and the distance
     // stable macro breakup.
@@ -1827,7 +1971,11 @@ fn shade_chunk(in: VsOut) -> Opaque {
     rough = rough / max(hsum, 1.0e-4);
     tilt = tilt / max(hsum, 1.0e-4);
     n = normalize(n + (tilt - n * dot(tilt, n)));
-    albedo = wet_ground(albedo, &rough, wp, porosity / max(hsum, 1.0e-4));
+    let hydro = hydro_at(wp.xz);
+    let shore = shore_at(wp, hydro, in.keep_sky);
+    albedo = wet_ground(albedo, &rough, hydro.x, shore, porosity / max(hsum, 1.0e-4));
+    albedo = river_algae(albedo, shore, wp, n_geom.y);
+    let web = bed_caustics(shore, wp, n_geom.y, dist);
 
     albedo *= mix(0.80, 1.0, smoothstep(0.35, 1.0, in.ao));
     if (steep > 0.0 && df > 0.0) {
@@ -1872,5 +2020,8 @@ fn shade_chunk(in: VsOut) -> Opaque {
     lit.ambient += albedo * sky_irr_up() * (pow(1.0 - ndv_c, 3.0) * 0.18 * carpet * in.ao * sky_ambient_scale(in.keep_sky));
     lit.ambient = lit.ambient * snow_shade_tint(wx.snow) + weather_film(wx.film, n_geom, in.rel) * in.ao;
     lit.direct *= 1.0 + snow_glint(wx.snow, n_geom, in.rel);
+    if (SHORE_FX) {
+        lit.direct *= caustic_light(web);
+    }
     return make_opaque(lit, n_geom, vel);
 }

@@ -45,13 +45,17 @@ const ARCH_DROOP: f32 = 0.22;
 /// How far the side edges of an arched frond lift off its midline, as a share of its size.
 const ARCH_CUP: f32 = 0.1;
 
+/// Fold of the leaf cards of folded shrubs, rad.
+const CARD_FOLD_RAD: f32 = 0.38;
+
 /// One vertex of a botanical mesh (28 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct BotVertex {
     /// Position in tree space: metres divided by the skeleton height, y up, base at 0.
     pub pos: [f32; 3],
-    /// Unit normal, snorm8; the fourth byte is 127 on dead weathered wood, else 0.
+    /// Unit normal, snorm8; the fourth byte is 127 on dead weathered wood and the pigment of the
+    /// leaf cards of props (-127 young .. 0 mature .. 127 dry, see [`Mesher::pigment`]), else 0.
     pub normal: [i8; 4],
     /// Texture coordinates (cards: sprig texture; wood: around, along in metres).
     pub uv: [f32; 2],
@@ -100,6 +104,10 @@ pub(crate) struct Mesher {
     bark: u8,
     /// Whether the wood being added is dead and weathered.
     dead: bool,
+    /// Age and dryness of the leaves being added: -1 a young shoot, 0 mature, 1 dry.
+    pub(crate) pigment: f32,
+    /// Arched cards are folded along their midrib ([`Mesher::frond`]) instead of cupped.
+    pub(crate) folded: bool,
     /// End rings of the tubes so far by position (mm): a tube that starts there continues it.
     joints: std::collections::BTreeMap<[i32; 3], Joint>,
 }
@@ -114,6 +122,28 @@ struct Joint {
     ring: Vec<u32>,
     /// Bark `v` (metres along the branch) at the end ring.
     v: f32,
+}
+
+/// A leaf card folded along its midrib (see [`Mesher::frond`]).
+pub(crate) struct Frond {
+    /// The rib in space: a quadratic Bezier from the base to the tip.
+    pub rib: [Vec3; 3],
+    /// Where the painted rib lies across the card (texture `u`, the same Bezier parameter).
+    pub rib_u: [f32; 3],
+    /// Horizontal direction across the blade.
+    pub side: Vec3,
+    /// Roughly the direction the open side of the fold faces.
+    pub face: Vec3,
+    /// Width of the unfolded card, m.
+    pub width: f32,
+    /// How far each half rises out of the plane of the blade, rad.
+    pub fold_rad: f32,
+    /// Segments along the rib.
+    pub segs: usize,
+    /// Share of the crown's outward normal in the shading normal (0: the blade's own).
+    pub cohesion: f32,
+    /// Pigment added towards the tip.
+    pub tip_dryness: f32,
 }
 
 impl Mesher {
@@ -132,6 +162,8 @@ impl Mesher {
             style,
             bark: BarkStyle::Furrowed.layer(),
             dead: false,
+            pigment: 0.0,
+            folded: false,
             joints: std::collections::BTreeMap::new(),
         }
     }
@@ -148,9 +180,14 @@ impl Mesher {
         let n = n.normalize_or(Vec3::Y);
         let q = |x: f32| (x.clamp(-1.0, 1.0) * 127.0).round() as i8;
         let u = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let fourth = match (leaf, self.dead) {
+            (true, _) => q(self.pigment),
+            (false, true) => 127,
+            (false, false) => 0,
+        };
         self.v.push(BotVertex {
             pos: (p * self.inv_h).to_array(),
-            normal: [q(n.x), q(n.y), q(n.z), if self.dead { 127 } else { 0 }],
+            normal: [q(n.x), q(n.y), q(n.z), fourth],
             uv,
             extra: [
                 if leaf { 255 } else { 0 },
@@ -297,6 +334,23 @@ impl Mesher {
                 .extend([ids[0], ids[1], ids[2], ids[1], ids[3], ids[2]]);
             return;
         }
+        if self.folded {
+            // The same droop as below (a quadratic Bezier with its control point half way along
+            // the axis), but a creased blade; most of the crown's cohesive normal is kept.
+            let tip = base + axis * size - Vec3::Y * (size * ARCH_DROOP);
+            self.frond(&Frond {
+                rib: [base, base + axis * (size * 0.5), tip],
+                rib_u: [0.5; 3],
+                side,
+                face,
+                width: size,
+                fold_rad: CARD_FOLD_RAD,
+                segs: 2,
+                cohesion: 0.4,
+                tip_dryness: 0.15,
+            });
+            return;
+        }
         // Surface over `(u, t)` in `0..1`: `t` along the axis (sags with t^2), `u` across (the
         // edges lift towards the viewer side, so the card is a shallow trough).
         let surf = |u: f32, t: f32| -> Vec3 {
@@ -329,6 +383,52 @@ impl Mesher {
                 self.i.extend([a, b, c, b, d, c]);
             }
         }
+    }
+
+    /// A leaf card folded along its midrib: a V-shaped trough that follows the arching rib, its two
+    /// halves rising to either side by `fold_rad`. The halves share no vertex, each has the normals
+    /// of its own side, so the light breaks at the rib. `4 * segs` triangles.
+    pub(crate) fn frond(&mut self, f: &Frond) {
+        let [a, c, b] = f.rib;
+        let bez = |p: [f32; 3], t: f32| {
+            p[0] * (1.0 - t) * (1.0 - t) + p[1] * 2.0 * t * (1.0 - t) + p[2] * t * t
+        };
+        let side = f.side.normalize_or(Vec3::X);
+        let (sin, cos) = f.fold_rad.sin_cos();
+        let pigment = self.pigment;
+        for (sign, edge_u) in [(-1.0f32, 0.0f32), (1.0, 1.0)] {
+            let mut rows = Vec::with_capacity(f.segs + 1);
+            for i in 0..=f.segs {
+                let t = i as f32 / f.segs as f32;
+                let p = a * ((1.0 - t) * (1.0 - t)) + c * (2.0 * t * (1.0 - t)) + b * (t * t);
+                let along = ((c - a) * (1.0 - t) + (b - c) * t).normalize_or(Vec3::Y);
+                // The open side of the trough, square to the rib.
+                let mut up = side.cross(along).normalize_or(f.face);
+                if up.dot(f.face) < 0.0 {
+                    up = -up;
+                }
+                let across = side * (sign * cos) + up * sin;
+                let blade = up * cos - side * (sign * sin);
+                let rib_u = bez(f.rib_u, t);
+                let edge = p + across * (f.width * (edge_u - rib_u).abs());
+                let outward = (p - self.crown_c).normalize_or(Vec3::Y);
+                let n = (blade * (1.0 - f.cohesion) + outward * f.cohesion).normalize_or(blade);
+                // Tips and edges dry out before the blade along the rib does.
+                let dry = |k: f32| (pigment + f.tip_dryness * k * t * t).clamp(-1.0, 1.0);
+                let tint = self.crown_tint(edge);
+                let wind = self.wind_at(p, 1, t);
+                self.pigment = dry(0.6);
+                let rib = self.push(p, n, [rib_u, 1.0 - t], true, tint * 0.85, wind);
+                self.pigment = dry(1.0);
+                let rim = self.push(edge, n, [edge_u, 1.0 - t], true, tint, wind);
+                rows.push((rib, rim));
+            }
+            for w in rows.windows(2) {
+                let ((r0, e0), (r1, e1)) = (w[0], w[1]);
+                self.i.extend([r0, e0, r1, e0, e1, r1]);
+            }
+        }
+        self.pigment = pigment;
     }
 
     /// `count` crossed, tilted cards around the sprig end `end` growing along `dir`.
@@ -410,6 +510,8 @@ pub fn build_botanical_mesh(
         style: leaf_style(morph) as u8,
         bark: bark.layer(),
         dead: false,
+        pigment: 0.0,
+        folded: false,
         joints: std::collections::BTreeMap::new(),
     };
     let hero = tier == TreeDetailTier::Hero && lod == 0;
