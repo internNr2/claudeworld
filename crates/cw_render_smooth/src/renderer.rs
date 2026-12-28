@@ -6978,6 +6978,9 @@ mod tests {
                 ..RenderSettings::default()
             };
             for _ in 0..8 {
+                // The exposure adapts by the time since the last frame: a stall in one of the two
+                // runs would make its image brighter or darker.
+                renderer.last_frame_at = None;
                 let mut encoder = gpu
                     .device
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
