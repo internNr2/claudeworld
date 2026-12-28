@@ -740,6 +740,12 @@ fn perf_span(overrides: &[(String, f32)]) -> Option<PerfSpan> {
     Some(PerfSpan::new(from as u64, to as u64))
 }
 
+/// Whether the run never shows its window: a screenshot or the headless GPU benchmark. Their
+/// frames go to the offscreen target.
+fn is_windowless(opts: &Options) -> bool {
+    opts.bench_gpu_headless || (opts.screenshot.is_some() && !opts.bench_render)
+}
+
 /// Runs the application until the window closes (or the smoke test / benchmark completes).
 pub fn run(opts: Options) -> Result<()> {
     let scripted = opts.smoke_test
@@ -750,7 +756,11 @@ pub fn run(opts: Options) -> Result<()> {
     #[cfg(target_os = "macos")]
     if scripted {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
-        builder.with_activation_policy(ActivationPolicy::Prohibited);
+        // No Dock icon and no entry in the app switcher. winit activates every app at launch
+        // unless told otherwise, which takes the focus from whatever the user is typing in.
+        builder
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_activate_ignoring_other_apps(false);
     }
     let event_loop = builder.build().context("cannot create event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
@@ -2160,7 +2170,9 @@ impl App {
         let attrs = Window::default_attributes()
             .with_title("Claudeworld")
             .with_inner_size(LogicalSize::new(1600.0, 900.0))
-            .with_resizable(true);
+            .with_resizable(true)
+            .with_visible(!is_windowless(&self.opts))
+            .with_active(!is_scripted(&self.opts));
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -3615,10 +3627,10 @@ impl App {
         self.quit_requested |= controls.quit;
         self.phases.egui_ms = egui_started.elapsed().as_secs_f64() * 1000.0;
         let acquire_started = Instant::now();
-        // The headless GPU benchmark never touches the swapchain (no vsync, no occlusion), and
-        // a screenshot with the UI composes every frame offscreen so it can be read back.
+        // A hidden window has no swapchain images to wait for (no vsync, no occlusion), and a
+        // screenshot with the UI composes every frame offscreen so it can be read back.
         let compose_ui = shot_ui(&self.opts);
-        let acquired = if self.opts.bench_gpu_headless || compose_ui {
+        let acquired = if is_windowless(&self.opts) || compose_ui {
             Frame::Skip
         } else {
             gfx.gpu.acquire_frame()?

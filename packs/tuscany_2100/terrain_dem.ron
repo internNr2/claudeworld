@@ -1,0 +1,13 @@
+// Written by scripts/fetch_region.py: 4 km around 42.422 N, 11.115 E.
+// Elevation: AWS Terrain Tiles (Mapzen / Tilezen and their sources, see
+// https://github.com/tilezen/joerd/blob/master/docs/attribution.md);
+// the sea bed is made up. Format: `cw_data::dem`.
+(
+    image: "heightmap.png",
+    size_m: (4000.0, 4000.0),
+    min_m: -32.0,
+    max_m: 365.0,
+    sea_level_m: 80.0,
+    erosion_passes: 0,
+    detail_amplitude_m: 1.2,
+)

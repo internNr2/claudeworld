@@ -92,6 +92,8 @@ pub mod stream {
     pub const STRUCTURE_DECAY: u64 = 37;
     /// Chipped wall faces of ruins.
     pub const STRUCTURE_CHIPS: u64 = 38;
+    /// Relief between the pixels of a real elevation model.
+    pub const DEM_DETAIL: u64 = 39;
 }
 
 /// Builds an OpenSimplex2 noise source.

@@ -4,6 +4,7 @@
 
 pub mod animal;
 pub mod clouds;
+pub mod dem;
 pub mod error;
 pub mod gas;
 pub mod machine;
@@ -27,6 +28,7 @@ pub use animal::{
     QuadrupedAnatomy,
 };
 pub use clouds::CloudsData;
+pub use dem::{DemError, DemRaster, MAX_DEM_DETAIL_M, TERRAIN_DEM_FILE, TerrainDem};
 pub use error::{DataError, ValidationKind};
 pub use gas::{
     AIR_VISCOSITY_PA_S, GAS_CONSTANT_J_MOLK, Gas, GasError, GasId, GasKind, GasRegistry,
@@ -68,8 +70,8 @@ pub use scatter::{
 };
 pub use stamp::{FACETED_ROCK_VARIANTS, FacetedRock, PropStamp, StampShape};
 pub use structures::{
-    ResolvedStructureRule, STRUCTURE_CELL_M, StructureError, StructureKind, StructureRegistry,
-    StructureRule,
+    PinnedStructure, ResolvedPinned, ResolvedStructureRule, STRUCTURE_CELL_M, StructureError,
+    StructureKind, StructureRegistry, StructureRule,
 };
 pub use texture_set::{TextureSetDef, TextureSetRegistry, TextureSource};
 pub use tools::{

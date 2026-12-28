@@ -23,6 +23,8 @@ use thiserror::Error;
 pub const MANIFEST_FILE: &str = "pack.ron";
 /// The directory of `assets/data` that is read as a whole: a pack may add files to it.
 const MATERIALS: &str = "materials";
+/// Files a pack may add at its root though `assets/data` has none.
+const PACK_ONLY: [&str; 2] = [MANIFEST_FILE, crate::dem::TERRAIN_DEM_FILE];
 
 /// The pack this process loads its data through.
 static ACTIVE: OnceLock<DataPack> = OnceLock::new();
@@ -172,7 +174,7 @@ impl DataPack {
         let mut unused: Vec<PathBuf> = (files.iter())
             .filter_map(|path| path.strip_prefix(root).ok())
             .filter(|rel| {
-                *rel != Path::new(MANIFEST_FILE)
+                !PACK_ONLY.iter().any(|name| *rel == Path::new(name))
                     && !rel.starts_with(MATERIALS)
                     && !bundled_dir().join(rel).is_file()
             })
@@ -358,6 +360,29 @@ mod tests {
         assert_eq!(
             pack.resolve("machines.ron"),
             bundled_dir().join("machines.ron")
+        );
+    }
+
+    #[test]
+    fn the_tuscany_pack_has_real_terrain_real_ruins_and_guards() {
+        let root = crate::assets_dir().join("../packs/tuscany_2100");
+        let pack = DataPack::open(Some(&root)).expect("pack");
+        assert_eq!(pack.manifest().expect("manifest").name, "tuscany_2100");
+        assert_eq!(pack.unused_files().expect("files"), Vec::<PathBuf>::new());
+        let dem = crate::DemRaster::load_file(&pack.resolve(crate::TERRAIN_DEM_FILE)).expect("dem");
+        assert_eq!(dem.spec.size_m, (4000.0, 4000.0));
+        let top = dem.elevations_m().into_iter().fold(f32::MIN, f32::max);
+        assert!((360.0..=368.0).contains(&top), "{top} m");
+        let materials = MaterialRegistry::load_bundled().expect("materials");
+        let ruins = StructureRegistry::load_file(&pack.resolve("structures.ron"), &materials);
+        assert!(ruins.expect("structures").pinned.len() >= 200);
+        let animals = AnimalRegistry::load_file(&pack.resolve("animals.ron")).expect("animals");
+        assert!(animals.species().iter().any(|s| s.ruin_patrol_count > 0));
+        // A pack without the file keeps the procedural relief.
+        assert!(
+            !DataPack::default()
+                .resolve(crate::TERRAIN_DEM_FILE)
+                .exists()
         );
     }
 

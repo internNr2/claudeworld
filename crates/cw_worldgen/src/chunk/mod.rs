@@ -171,8 +171,8 @@ struct ColumnSet {
     trees: Vec<Arc<trees::CachedTree>>,
     /// The physical props that reach this chunk column, in stamping order.
     props: Vec<PropSpawn>,
-    /// The structure that reaches this chunk column, if any.
-    structure: Option<Arc<StructureSite>>,
+    /// The structures that reach this chunk column.
+    structures: Vec<Arc<StructureSite>>,
 }
 
 /// Per plan cell grids (x-fastest, the layout of the plan maps) for drawing distant terrain.
@@ -392,7 +392,7 @@ impl PlanChunkSource {
             })
             .collect::<Vec<_>>();
         let granular = soil_props.iter().map(Option::is_some).collect();
-        Ok(Self {
+        let mut source = Self {
             strata,
             ores,
             ores_data: data.ores.clone(),
@@ -438,7 +438,18 @@ impl PlanChunkSource {
                 registry,
             )?,
             plan,
-        })
+        };
+        source.place_pinned();
+        Ok(source)
+    }
+
+    /// Builds the pinned structures on the generated ground.
+    fn place_pinned(&mut self) {
+        let size = (self.chunks_xz.0 * CHUNK_SIZE, self.chunks_xz.1 * CHUNK_SIZE);
+        let built = self
+            .structures
+            .build_pinned(size, |x, z| self.ground_sample(x, z));
+        self.structures.set_pinned(built);
     }
 
     /// Replaces the bundled structure rules (`structures.ron`) by `structures`: another ruin
@@ -449,13 +460,15 @@ impl PlanChunkSource {
         registry: &MaterialRegistry,
     ) -> Result<Self, WorldgenError> {
         self.structures = Structures::new(self.plan.config().seed, structures, registry)?;
+        self.place_pinned();
         // The cached trees kept clear of the old structures.
         self.tree_cache = Mutex::new(trees::TreeCache::default());
         Ok(self)
     }
 
     /// The structures whose footprint overlaps the rectangle `min_m ..= max_m` (`(x, z)`, metres),
-    /// ordered by grid row, then column. A pure function of the seed, the plan and the rules.
+    /// pinned ones included, ordered by grid row, then column. A pure function of the seed, the
+    /// plan and the data.
     pub fn structures_in_area(&self, min_m: (f32, f32), max_m: (f32, f32)) -> Vec<StructureSite> {
         self.structures
             .sites_in(min_m, max_m, |x, z| self.ground_sample(x, z))
@@ -1089,9 +1102,9 @@ impl PlanChunkSource {
             .collect();
         let trees = self.trees_near(cx, cz);
         let props = self.props_near(cx, cz);
-        let structure = self
+        let structures = self
             .structures
-            .site_of_chunk(cx, cz, |x, z| self.ground_sample(x, z));
+            .sites_of_chunk(cx, cz, |x, z| self.ground_sample(x, z));
         let stride = self.strata.max_bounds();
         let mut bounds = vec![0.0f32; CS * CS * stride];
         let mut scratch = Vec::with_capacity(stride);
@@ -1106,7 +1119,7 @@ impl PlanChunkSource {
             stride,
             trees,
             props,
-            structure,
+            structures,
         }
     }
 
@@ -1140,9 +1153,11 @@ impl PlanChunkSource {
             .max()
             .unwrap_or(i32::MIN);
         let structure_top = set
-            .structure
-            .as_deref()
-            .map_or(i32::MIN, |s| s.top_j(highest));
+            .structures
+            .iter()
+            .map(|s| s.top_j(highest))
+            .max()
+            .unwrap_or(i32::MIN);
         if highest
             .max(bush_top)
             .max(tree_top)
@@ -1207,9 +1222,9 @@ impl PlanChunkSource {
             self.caves.carve(pos, columns, &mut buf, self.water);
         }
         // After ores and caves, which would treat the masonry as host rock.
-        if let Some(site) = &set.structure {
+        if !set.structures.is_empty() {
             self.structures
-                .stamp(site, pos, &mut buf, |c| GroundColumn {
+                .stamp(&set.structures, pos, &mut buf, |c| GroundColumn {
                     top_j: columns[c].top_j,
                     wet: columns[c].water_j > columns[c].top_j,
                 });

@@ -45,6 +45,8 @@ pub struct WorldPlan {
     biome_names: Vec<String>,
     province_names: Vec<String>,
     slope: Grid<f32>,
+    /// [`cw_data::DemRaster::fingerprint`] of the real terrain it was made from, else 0.
+    dem_fingerprint: u64,
     timings: Vec<(&'static str, f64)>,
 }
 
@@ -71,7 +73,19 @@ impl WorldPlan {
         };
 
         // 1. Base relief.
-        let mut height = relief::generate(config, &data.terrain.relief);
+        let dem = data.dem.as_ref();
+        let mut height = match dem {
+            Some(dem) => {
+                if sea + dem.spec.max_m >= config.height_m {
+                    return Err(WorldgenError::InvalidConfig(format!(
+                        "the elevation model rises {} m above the sea, more than the world has room for",
+                        dem.spec.max_m
+                    )));
+                }
+                relief::from_dem(config, dem)
+            }
+            None => relief::generate(config, &data.terrain.relief),
+        };
         lap("relief", &mut timings);
 
         // 2. Preliminary climate (runoff weights) and uplift field, then pre-aging erosion.
@@ -92,7 +106,13 @@ impl WorldPlan {
             .map(|p| (p / mean_rain).clamp(0.15, 4.0))
             .collect();
         let top = height.data.iter().fold(sea + 1.0, |a, &b| a.max(b));
-        let e = &data.hydrology.erosion;
+        let mut e = data.hydrology.erosion.clone();
+        if let Some(dem) = dem {
+            // Real terrain has its height already: it is only worn, never lifted or rescaled.
+            e.steps = dem.spec.erosion_passes;
+            e.uplift_m_per_year = 0.0;
+        }
+        let e = &e;
         let uplift: Vec<f32> = height
             .data
             .iter()
@@ -114,12 +134,16 @@ impl WorldPlan {
             rain_weight: &rain_weight,
             lake_trap_fraction: data.hydrology.lakes.sediment_trap_fraction,
         };
-        let stats = erosion::age(&mut height.data, &mut sediment, &grid, e);
-        tracing::info!(?stats, "pre-aging erosion volumes");
-        tracing::info!(
-            peak_before_rescale_m = height.data.iter().fold(0.0f32, |a, &b| a.max(b)) - sea
-        );
-        erosion::rescale_peak(&mut height.data, sea, data.terrain.relief.peak_height_m);
+        if e.steps > 0 {
+            let stats = erosion::age(&mut height.data, &mut sediment, &grid, e);
+            tracing::info!(?stats, "pre-aging erosion volumes");
+        }
+        if dem.is_none() {
+            tracing::info!(
+                peak_before_rescale_m = height.data.iter().fold(0.0f32, |a, &b| a.max(b)) - sea
+            );
+            erosion::rescale_peak(&mut height.data, sea, data.terrain.relief.peak_height_m);
+        }
         lap("erosion", &mut timings);
 
         // 3. Final climate on the eroded terrain, then hydrology.
@@ -179,6 +203,7 @@ impl WorldPlan {
                 .map(|p| p.name.clone())
                 .collect(),
             slope,
+            dem_fingerprint: dem.map_or(0, cw_data::DemRaster::fingerprint),
             timings,
         })
     }
@@ -186,6 +211,12 @@ impl WorldPlan {
     /// The configuration the plan was generated for.
     pub fn config(&self) -> &WorldConfig {
         &self.config
+    }
+
+    /// Fingerprint of the elevation model the plan was made from
+    /// ([`cw_data::DemRaster::fingerprint`]), 0 for procedural relief.
+    pub fn dem_fingerprint(&self) -> u64 {
+        self.dem_fingerprint
     }
 
     /// Plan size in cells (x, z).

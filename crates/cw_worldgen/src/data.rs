@@ -5,7 +5,7 @@
 //! the names to ids once at construction.
 
 use crate::error::WorldgenError;
-use cw_data::MaterialRegistry;
+use cw_data::{DemRaster, MaterialRegistry};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
@@ -30,10 +30,12 @@ pub struct WorldgenData {
     pub geology: GeologyData,
     /// Ore bodies (`ores.ron`).
     pub ores: OresData,
+    /// Real terrain in place of the procedural relief (`terrain_dem.ron` of a data pack).
+    pub dem: Option<DemRaster>,
 }
 
 impl WorldgenData {
-    /// Loads and validates the five data files from `dir`.
+    /// Loads and validates the five data files from `dir` (the relief stays procedural).
     pub fn load_dir(dir: &Path, registry: &MaterialRegistry) -> Result<Self, WorldgenError> {
         let data = Self {
             terrain: read(dir, "terrain.ron")?,
@@ -41,6 +43,7 @@ impl WorldgenData {
             biomes: read(dir, "biomes.ron")?,
             geology: read(dir, "geology.ron")?,
             ores: read(dir, "ores.ron")?,
+            dem: None,
         };
         data.validate(registry)?;
         Ok(data)

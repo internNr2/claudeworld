@@ -746,6 +746,7 @@ name = "cw_data"
 version = "0.1.0"
 dependencies = [
  "cw_core",
+ "png",
  "ron",
  "serde",
  "thiserror 2.0.21",
