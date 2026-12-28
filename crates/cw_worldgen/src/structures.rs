@@ -8,6 +8,12 @@
 //! function of the site, its position and the ground height of its own column: every chunk a ruin
 //! overlaps stamps its part of the same ruin, in any order and on any thread.
 //!
+//! **Pinned structures** stand at places the data names. They are surveyed once, when the
+//! generator is built, and indexed by the macro cells they reach, so a chunk still looks at one
+//! cell. They are built on any dry ground, however steep: the footing follows the slope down, and
+//! steps lead up to a doorway above the ground. Hashed sites keep clear of them. Of several
+//! structures near a column only the nearest shapes it.
+//!
 //! **Nothing floats.** A footing runs from the floor down into the ground of every column. Walls
 //! are height fields whose broken tops only shorten a column; the masonry over an opening stands
 //! only while both jambs carry it; the roof slab reaches inward from unbroken wall; and wall faces are
@@ -20,17 +26,21 @@ use crate::noise::{Fractal, simplex, stream};
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
 use cw_core::rng::derive_seed;
-use cw_data::{MaterialRegistry, STRUCTURE_CELL_M, StructureKind, StructureRegistry};
+use cw_data::{
+    MaterialRegistry, ResolvedPinned, STRUCTURE_CELL_M, StructureKind, StructureRegistry,
+};
 use cw_voxel::Voxel;
 use fastnoise_lite::FastNoiseLite;
+use rayon::prelude::*;
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Stream tags of the hashes that place and shape the structures.
 const SITE_TAG: u64 = 0x7275_696E_0001;
 const RUBBLE_TAG: u64 = 0x7275_696E_0002;
 const PILLAR_TAG: u64 = 0x7275_696E_0003;
+const PINNED_TAG: u64 = 0x7275_696E_0004;
 
 /// Edge of a macro cell in voxels.
 const CELL_VOXELS: i32 = (STRUCTURE_CELL_M / VOXEL_SIZE_M + 0.5) as i32;
@@ -44,6 +54,10 @@ const FLOOR_SLAB: i32 = 2;
 const EMBED: i32 = 4;
 /// Thickness of the roof slab, voxels.
 const ROOF_SLAB: i32 = 3;
+/// Farthest a roof slab reaches in from its wall, voxels: wide halls are open in the middle.
+const ROOF_REACH: i32 = 46;
+/// The same for a pinned structure, whose long straight walls brace the slab less.
+const PINNED_ROOF_REACH: i32 = 24;
 /// Wall height that survives any decay, voxels.
 const MIN_STUB: i32 = 2;
 /// Masonry an opening needs above it to stay closed at the top, voxels.
@@ -53,7 +67,7 @@ const DOOR_WIDTH: i32 = 11;
 const DOOR_HEIGHT: i32 = 21;
 /// Length of the levelled approach in front of the doorway, voxels.
 const APPROACH: i32 = 8;
-/// Height of a watchtower storey, voxels.
+/// Height of a storey, voxels.
 const STOREY: i32 = 28;
 /// Edge of the masonry blocks a wall breaks along, voxels.
 const BLOCK: i32 = 2;
@@ -116,8 +130,8 @@ struct Opening {
 /// One placed structure.
 #[derive(Clone, Debug, PartialEq)]
 pub struct StructureSite {
-    /// Index of the rule in `structures.ron` (file order).
-    pub rule: usize,
+    /// Index of the rule in `structures.ron` (file order), none for a pinned structure.
+    pub rule: Option<usize>,
     /// The architecture.
     pub kind: StructureKind,
     /// Voxel column `(x, z)` of the lowest corner of the footprint.
@@ -132,6 +146,8 @@ pub struct StructureSite {
     pub entrance_xz: Option<(i32, i32)>,
     /// Fraction of the upper walls and roof that is broken away.
     decay: f32,
+    wall: Voxel,
+    floor: Voxel,
     seed: u64,
     /// Side the entrance faces: 0 = -z, 1 = +z, 2 = -x, 3 = +x.
     facing: u8,
@@ -261,10 +277,31 @@ struct Candidate {
 /// The structure (or none) of each macro cell that was surveyed.
 type SurveyedCells = HashMap<(i32, i32), Option<Arc<StructureSite>>>;
 
+/// The ground under and around a footprint.
+struct Survey {
+    lo_m: f32,
+    hi_m: f32,
+}
+
+/// The pinned structures that are built.
+#[derive(Default)]
+struct PinnedSites {
+    /// In file order.
+    sites: Vec<Arc<StructureSite>>,
+    /// Positions in `sites` by every macro cell the footprint or its rubble reaches, ascending.
+    /// Only looked up, never iterated.
+    by_cell: HashMap<(i32, i32), Vec<usize>>,
+    /// The most any of them rises above the lowest ground it stands on, m.
+    max_rise_m: f32,
+}
+
 /// The structure rules of a world, ready to place and stamp.
 pub(crate) struct Structures {
     seed: u64,
     rules: Vec<RuleRt>,
+    pinned_data: Vec<ResolvedPinned>,
+    pinned_masonry: Vec<(Voxel, Voxel)>,
+    pinned: PinnedSites,
     decay_noise: FastNoiseLite,
     chip_noise: FastNoiseLite,
     /// The surveyed cells among those whose hash asks for a site (at most the cells of the
@@ -286,13 +323,21 @@ fn masonry(registry: &MaterialRegistry, id: cw_core::ids::MaterialId) -> Voxel {
 }
 
 impl Structures {
-    /// Resolves the rules of `data`; a disabled registry places nothing.
+    /// Resolves the rules of `data`; a disabled registry places nothing. The pinned structures
+    /// appear with [`Self::set_pinned`].
     pub(crate) fn new(
         seed: u64,
         data: &StructureRegistry,
         registry: &MaterialRegistry,
     ) -> Result<Self, WorldgenError> {
         let resolved = data.resolve(registry)?;
+        let mut pinned_data = data.resolve_pinned(registry)?;
+        if !data.enabled {
+            pinned_data.clear();
+        }
+        let pinned_masonry = (pinned_data.iter())
+            .map(|p| (masonry(registry, p.wall), masonry(registry, p.floor)))
+            .collect();
         let cell_km2 = STRUCTURE_CELL_M * STRUCTURE_CELL_M * 1.0e-6;
         let mut cumulative = 0.0;
         let rules = if data.enabled { resolved } else { Vec::new() }
@@ -314,6 +359,9 @@ impl Structures {
         Ok(Self {
             seed,
             rules,
+            pinned_data,
+            pinned_masonry,
+            pinned: PinnedSites::default(),
             decay_noise: simplex(seed, stream::STRUCTURE_DECAY, 0.35, Fractal::Fbm, 2),
             chip_noise: simplex(seed, stream::STRUCTURE_CHIPS, 1.3, Fractal::None, 1),
             surveyed: Mutex::default(),
@@ -325,7 +373,113 @@ impl Structures {
         self.rules
             .iter()
             .map(|r| r.height_m.1 + MAX_FOOTING_M)
-            .fold(0.0, f32::max)
+            .fold(self.pinned.max_rise_m, f32::max)
+    }
+
+    /// Surveys and builds the pinned structures of a world of `size_xz` voxels, in file order.
+    /// Those that do not lie inside the world on dry ground are left out.
+    pub(crate) fn build_pinned(
+        &self,
+        size_xz: (i32, i32),
+        ground: impl Fn(f32, f32) -> GroundSample + Sync,
+    ) -> Vec<(StructureSite, f32)> {
+        let built: Vec<_> = (0..self.pinned_data.len())
+            .into_par_iter()
+            .filter_map(|i| self.pinned_site(i, size_xz, &ground))
+            .collect();
+        let left_out = self.pinned_data.len() - built.len();
+        if left_out > 0 {
+            tracing::warn!(
+                left_out,
+                built = built.len(),
+                "pinned structures in water or outside the world are left out"
+            );
+        }
+        built
+    }
+
+    /// Puts up what [`Self::build_pinned`] returned: each site with its rise above its lowest
+    /// ground.
+    pub(crate) fn set_pinned(&mut self, built: Vec<(StructureSite, f32)>) {
+        let mut pinned = PinnedSites::default();
+        for (i, (site, rise_m)) in built.into_iter().enumerate() {
+            let (xs, zs) = reached_cells(&site);
+            for cz in zs {
+                for cx in xs.clone() {
+                    pinned.by_cell.entry((cx, cz)).or_default().push(i);
+                }
+            }
+            pinned.max_rise_m = pinned.max_rise_m.max(rise_m);
+            pinned.sites.push(Arc::new(site));
+        }
+        self.pinned = pinned;
+        // The hashed sites keep clear of the pinned ones.
+        self.surveyed = Mutex::default();
+    }
+
+    /// The pinned structures that reach macro cell `cell`, in file order.
+    fn pinned_in_cell(&self, cell: (i32, i32)) -> impl Iterator<Item = &Arc<StructureSite>> {
+        let indices = self
+            .pinned
+            .by_cell
+            .get(&cell)
+            .map_or(&[][..], Vec::as_slice);
+        indices.iter().map(|&i| &self.pinned.sites[i])
+    }
+
+    /// Builds pinned structure number `i`, with its rise above its lowest ground in m.
+    fn pinned_site(
+        &self,
+        i: usize,
+        size_xz: (i32, i32),
+        ground: &impl Fn(f32, f32) -> GroundSample,
+    ) -> Option<(StructureSite, f32)> {
+        let p = &self.pinned_data[i].pinned;
+        let voxels = |m: f32| (m / VOXEL_SIZE_M).round() as i32;
+        let footprint = (voxels(p.width_m), voxels(p.depth_m));
+        let min_xz = (
+            voxels(p.x_m) - footprint.0 / 2,
+            voxels(p.z_m) - footprint.1 / 2,
+        );
+        let inside = |min: i32, len: i32, world: i32| {
+            min >= SURVEY_BORDER && min + len + SURVEY_BORDER <= world
+        };
+        if !inside(min_xz.0, footprint.0, size_xz.0) || !inside(min_xz.1, footprint.1, size_xz.1) {
+            return None;
+        }
+        let survey = survey(min_xz, footprint, ground, |_| true)?;
+        let (wall, floor) = self.pinned_masonry[i];
+        let mut site = StructureSite {
+            rule: None,
+            kind: p.kind,
+            min_xz,
+            size_xz: footprint,
+            floor_j: 0,
+            height_voxels: voxels(p.height_m),
+            entrance_xz: None,
+            decay: p.decay,
+            wall,
+            floor,
+            // The place alone, so that editing the list changes no other ruin.
+            seed: derive_seed(self.seed, &[PINNED_TAG, min_xz.0 as u64, min_xz.1 as u64]),
+            facing: 0,
+            openings: Vec::new(),
+            divider: None,
+        };
+        // Not deeper in the hill than any other ruin; the doorway then may lie above the ground
+        // before it, and gets steps.
+        let floor_m = turn_to_high_side(&mut site, &survey, ground).max(survey.hi_m - MAX_CUT_M);
+        self.finish(&mut site, floor_m);
+        let top_m = (site.floor_j + site.height_voxels + 1) as f32 * VOXEL_SIZE_M;
+        Some((site, top_m - survey.lo_m))
+    }
+
+    /// Sets the floor at the ground height `floor_m` and cuts the openings.
+    fn finish(&self, site: &mut StructureSite, floor_m: f32) {
+        site.floor_j = top_row(floor_m);
+        if site.kind != StructureKind::BrokenPillars {
+            self.cut_openings(site);
+        }
     }
 
     /// The site the hash of macro cell `(cx, cz)` asks for, at spot number `spot`.
@@ -355,35 +509,28 @@ impl Structures {
     }
 
     /// Surveys the ground under a candidate and builds the site, unless the ground is wet, too
-    /// steep, too uneven or a cliff.
+    /// steep, too uneven, a cliff or taken by a pinned structure.
     fn site(
         &self,
         c: &Candidate,
         ground: &impl Fn(f32, f32) -> GroundSample,
     ) -> Option<StructureSite> {
         let rt = &self.rules[c.rule];
-        let survey = |min: i32, len: i32| {
-            let (lo, span) = (min - SURVEY_BORDER, len - 1 + 2 * SURVEY_BORDER);
-            let n = (span + SURVEY_STEP - 1) / SURVEY_STEP;
-            (0..=n).map(move |i| centre_m(lo + span * i / n))
-        };
-        let (mut lo_m, mut hi_m, mut water_m) = (f32::MAX, f32::MIN, f32::MIN);
-        for z in survey(c.min_xz.1, c.size_xz.1) {
-            for x in survey(c.min_xz.0, c.size_xz.0) {
-                let g = ground(x, z);
-                if g.cliff || g.slope > rt.max_slope {
-                    return None;
-                }
-                lo_m = lo_m.min(g.height_m);
-                hi_m = hi_m.max(g.height_m);
-                water_m = water_m.max(g.water_level_m.unwrap_or(f32::MIN));
-                if water_m > lo_m - WATER_CLEARANCE_M {
-                    return None;
-                }
-            }
+        // The candidate and its rubble lie in one macro cell.
+        let (x, z) = c.min_xz;
+        let cell = (x.div_euclid(CELL_VOXELS), z.div_euclid(CELL_VOXELS));
+        let (xs, zs) = ((x, x + c.size_xz.0 - 1), (z, z + c.size_xz.1 - 1));
+        if self
+            .pinned_in_cell(cell)
+            .any(|p| rect_distance(p.min_xz, p.size_xz, xs, zs) <= 2 * RUBBLE_REACH)
+        {
+            return None;
         }
+        let survey = survey(c.min_xz, c.size_xz, ground, |g| {
+            !g.cliff && g.slope <= rt.max_slope
+        })?;
         let mut site = StructureSite {
-            rule: c.rule,
+            rule: Some(c.rule),
             kind: rt.kind,
             min_xz: c.min_xz,
             size_xz: c.size_xz,
@@ -391,42 +538,18 @@ impl Structures {
             height_voxels: c.height_voxels,
             entrance_xz: None,
             decay: rt.decay,
+            wall: rt.wall,
+            floor: rt.floor,
             seed: c.seed,
             facing: 0,
             openings: Vec::new(),
             divider: None,
         };
-        let floor_m = if rt.kind == StructureKind::BrokenPillars {
-            hi_m
-        } else {
-            // The door opens to the highest side, level with the ground in front of it: the
-            // rest of the floor then mostly stands on its footing instead of in a pit.
-            let front = |facing: u8| {
-                let mut s = site.clone();
-                s.facing = facing;
-                let mid = s.local_size().0 / 2;
-                let sum: f32 = [-3, 0, 3]
-                    .iter()
-                    .map(|du| {
-                        let (x, z) = s.to_world(mid + du, -3);
-                        ground(centre_m(x), centre_m(z)).height_m
-                    })
-                    .sum();
-                sum / 3.0
-            };
-            let (facing, height_m) = (0..4u8)
-                .map(|f| (f, front(f)))
-                .fold((0, f32::MIN), |a, b| if b.1 > a.1 { b } else { a });
-            site.facing = facing;
-            height_m
-        };
-        if floor_m - lo_m > MAX_FOOTING_M || hi_m - floor_m > MAX_CUT_M {
+        let floor_m = turn_to_high_side(&mut site, &survey, ground);
+        if floor_m - survey.lo_m > MAX_FOOTING_M || survey.hi_m - floor_m > MAX_CUT_M {
             return None;
         }
-        site.floor_j = top_row(floor_m);
-        if site.kind != StructureKind::BrokenPillars {
-            self.cut_openings(&mut site);
-        }
+        self.finish(&mut site, floor_m);
         Some(site)
     }
 
@@ -439,12 +562,18 @@ impl Structures {
         let side_len = |side: u8| if side < 2 { lu } else { lv };
         match site.kind {
             StructureKind::BunkerShell => {
-                for side in 1..4u8 {
-                    let len = side_len(side);
-                    let n = if len >= 60 { 2 } else { 1 };
-                    for k in 0..n {
-                        let mid = len * (2 * k + 1) / (2 * n);
-                        holes.push((side, centred(mid, 9), 12..18));
+                // The ground floor, and every storey above it whose windows leave a lintel.
+                let storeys =
+                    (0..).take_while(|s| *s == 0 || s * STOREY + 17 + LINTEL <= site.height_voxels);
+                for storey in storeys {
+                    for side in u8::from(storey == 0)..4 {
+                        let len = side_len(side);
+                        let n = if len >= 60 { (len / 40).max(2) } else { 1 };
+                        for k in 0..n {
+                            let mid = len * (2 * k + 1) / (2 * n);
+                            let sill = storey * STOREY + 12;
+                            holes.push((side, centred(mid, 9), sill..sill + 6));
+                        }
                     }
                 }
             }
@@ -532,7 +661,12 @@ impl Structures {
         } else {
             ((u, wall_side(v, lv)), ev - WALL)
         };
-        let half = (lu.min(lv) / 2 - WALL) as f32;
+        let most = if site.rule.is_some() {
+            ROOF_REACH
+        } else {
+            PINNED_ROOF_REACH
+        };
+        let half = (lu.min(lv) / 2 - WALL).min(most) as f32;
         let span = half * (1.0 - site.decay * (0.3 + 1.2 * self.decay_at(site, wall)));
         reach as f32 <= span && self.standing_rise(site, wall) >= site.height_voxels
     }
@@ -625,22 +759,27 @@ impl Structures {
         site
     }
 
-    /// The structure whose footprint or rubble reaches into chunk column `(cx, cz)`.
-    pub(crate) fn site_of_chunk(
+    /// The structures whose footprint or rubble reaches into chunk column `(cx, cz)`: the pinned
+    /// ones in file order, then the hashed one.
+    pub(crate) fn sites_of_chunk(
         &self,
         cx: i32,
         cz: i32,
         ground: impl Fn(f32, f32) -> GroundSample,
-    ) -> Option<Arc<StructureSite>> {
+    ) -> Vec<Arc<StructureSite>> {
         let (x, z) = (cx * CHUNK_SIZE, cz * CHUNK_SIZE);
         let cell = (x.div_euclid(CELL_VOXELS), z.div_euclid(CELL_VOXELS));
         let last = CHUNK_SIZE - 1;
-        self.site_of_cell(cell, &ground).filter(|s| {
-            rect_distance(s.min_xz, s.size_xz, (x, x + last), (z, z + last)) <= RUBBLE_REACH
-        })
+        (self.pinned_in_cell(cell).cloned())
+            .chain(self.site_of_cell(cell, &ground))
+            .filter(|s| {
+                rect_distance(s.min_xz, s.size_xz, (x, x + last), (z, z + last)) <= RUBBLE_REACH
+            })
+            .collect()
     }
 
-    /// The sites whose footprint overlaps a rectangle in metres, by cell row, then column.
+    /// The sites whose footprint overlaps a rectangle in metres, by cell row, then column; in a
+    /// cell the pinned ones come first.
     pub(crate) fn sites_in(
         &self,
         min_m: (f32, f32),
@@ -656,7 +795,16 @@ impl Structures {
         let columns = cells(x);
         cells(z)
             .flat_map(move |cz| columns.clone().map(move |cx| (cx, cz)))
-            .filter_map(move |cell| self.site_of_cell(cell, &ground))
+            .flat_map(move |cell| {
+                // A pinned structure may reach several cells: it counts in the first one queried.
+                let first = move |s: &&Arc<StructureSite>| {
+                    let (xs, zs) = reached_cells(s);
+                    let of = |r: i32, q: i32| r.max(q.div_euclid(CELL_VOXELS));
+                    cell == (of(*xs.start(), x.0), of(*zs.start(), z.0))
+                };
+                (self.pinned_in_cell(cell).filter(first).cloned())
+                    .chain(self.site_of_cell(cell, &ground))
+            })
             .filter(move |s| rect_distance(s.min_xz, s.size_xz, x, z) == 0)
     }
 
@@ -676,11 +824,12 @@ impl Structures {
         .is_some()
     }
 
-    /// Stamps the part of `site` inside chunk `pos` into `buf`, laid out `[z][x][y]`. `column`
-    /// gives the generated ground of the chunk's columns, indexed `z * CHUNK_SIZE + x`.
+    /// Stamps the parts of `sites` (those of [`Self::sites_of_chunk`]) inside chunk `pos` into
+    /// `buf`, laid out `[z][x][y]`. Every column belongs to the nearest of them. `column` gives
+    /// the generated ground of the chunk's columns, indexed `z * CHUNK_SIZE + x`.
     pub(crate) fn stamp(
         &self,
-        site: &StructureSite,
+        sites: &[Arc<StructureSite>],
         pos: ChunkPos,
         buf: &mut [Voxel],
         column: impl Fn(usize) -> GroundColumn,
@@ -689,6 +838,9 @@ impl Structures {
         let origin = pos.0 * cs;
         for (c, out) in buf.chunks_exact_mut(cs as usize).enumerate() {
             let (x, z) = (origin.x + c as i32 % cs, origin.z + c as i32 / cs);
+            let Some(site) = sites.iter().min_by_key(|s| s.outside_by(x, z)) else {
+                return;
+            };
             let ground = column(c);
             if site.outside_by(x, z) > RUBBLE_REACH || ground.wet {
                 continue;
@@ -709,8 +861,7 @@ impl Structures {
         top_j: i32,
         w: &mut ColumnWriter<'_>,
     ) {
-        let rt = &self.rules[site.rule];
-        let (wall, floor_j) = (rt.wall, site.floor_j);
+        let (wall, floor_j) = (site.wall, site.floor_j);
         let at = site.to_local(x, z);
         let rubble = self.rubble(site, (x, z), at);
         if !site.contains_xz(x, z) {
@@ -720,6 +871,10 @@ impl Structures {
                 && along <= DOOR_WIDTH / 2
             {
                 w.fill(floor_j + 1, top_j + COVER_MAX, Voxel::AIR);
+                if site.rule.is_none() {
+                    // Steps down from a doorway above the ground.
+                    w.fill(top_j + 1, floor_j - from_door, wall);
+                }
             }
             if rubble > 0 {
                 // The block replaces the plant that stood there.
@@ -741,7 +896,7 @@ impl Structures {
         if rim {
             w.fill(floor_j + 1 - FLOOR_SLAB, floor_j, wall);
         } else if top_j < floor_j || !self.floor_worn(site, at) {
-            w.fill(floor_j + 1 - FLOOR_SLAB, floor_j, rt.floor);
+            w.fill(floor_j + 1 - FLOOR_SLAB, floor_j, site.floor);
         }
 
         if site.kind == StructureKind::BrokenPillars {
@@ -821,6 +976,80 @@ impl Structures {
     }
 }
 
+/// The macro cells the footprint of a structure or its rubble reaches, along x and z.
+fn reached_cells(s: &StructureSite) -> (RangeInclusive<i32>, RangeInclusive<i32>) {
+    let cells = |min: i32, len: i32| {
+        (min - RUBBLE_REACH).div_euclid(CELL_VOXELS)
+            ..=(min + len - 1 + RUBBLE_REACH).div_euclid(CELL_VOXELS)
+    };
+    (
+        cells(s.min_xz.0, s.size_xz.0),
+        cells(s.min_xz.1, s.size_xz.1),
+    )
+}
+
+/// Samples the ground under and around a footprint; nothing if water stands there or `accept`
+/// refuses a sample.
+fn survey(
+    min_xz: (i32, i32),
+    size_xz: (i32, i32),
+    ground: &impl Fn(f32, f32) -> GroundSample,
+    accept: impl Fn(&GroundSample) -> bool,
+) -> Option<Survey> {
+    let points = |min: i32, len: i32| {
+        let (lo, span) = (min - SURVEY_BORDER, len - 1 + 2 * SURVEY_BORDER);
+        let n = (span + SURVEY_STEP - 1) / SURVEY_STEP;
+        (0..=n).map(move |i| centre_m(lo + span * i / n))
+    };
+    let (mut lo_m, mut hi_m, mut water_m) = (f32::MAX, f32::MIN, f32::MIN);
+    for z in points(min_xz.1, size_xz.1) {
+        for x in points(min_xz.0, size_xz.0) {
+            let g = ground(x, z);
+            if !accept(&g) {
+                return None;
+            }
+            lo_m = lo_m.min(g.height_m);
+            hi_m = hi_m.max(g.height_m);
+            water_m = water_m.max(g.water_level_m.unwrap_or(f32::MIN));
+            if water_m > lo_m - WATER_CLEARANCE_M {
+                return None;
+            }
+        }
+    }
+    Some(Survey { lo_m, hi_m })
+}
+
+/// Turns the doorway of a structure to its highest side and returns the ground height before it:
+/// a floor level with it mostly stands on its footing instead of in a pit. Pillars have no
+/// doorway and stand on the highest ground.
+fn turn_to_high_side(
+    site: &mut StructureSite,
+    survey: &Survey,
+    ground: &impl Fn(f32, f32) -> GroundSample,
+) -> f32 {
+    if site.kind == StructureKind::BrokenPillars {
+        return survey.hi_m;
+    }
+    let front = |facing: u8| {
+        let mut s = site.clone();
+        s.facing = facing;
+        let mid = s.local_size().0 / 2;
+        let sum: f32 = [-3, 0, 3]
+            .iter()
+            .map(|du| {
+                let (x, z) = s.to_world(mid + du, -3);
+                ground(centre_m(x), centre_m(z)).height_m
+            })
+            .sum();
+        sum / 3.0
+    };
+    let (facing, height_m) = (0..4u8)
+        .map(|f| (f, front(f)))
+        .fold((0, f32::MIN), |a, b| if b.1 > a.1 { b } else { a });
+    site.facing = facing;
+    height_m
+}
+
 /// Writes rows of one voxel column, clipped to its chunk.
 struct ColumnWriter<'a> {
     out: &'a mut [Voxel],
@@ -852,7 +1081,7 @@ mod tests {
     fn local_coordinates_round_trip_on_every_side() {
         for facing in 0..4u8 {
             let site = StructureSite {
-                rule: 0,
+                rule: None,
                 kind: StructureKind::Foundation,
                 min_xz: (-70, 45),
                 size_xz: (40, 55),
@@ -860,6 +1089,8 @@ mod tests {
                 height_voxels: 10,
                 entrance_xz: None,
                 decay: 0.0,
+                wall: Voxel::AIR,
+                floor: Voxel::AIR,
                 seed: 1,
                 facing,
                 openings: Vec::new(),

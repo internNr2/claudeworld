@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 cw_core.workspace = true
 serde.workspace = true
+png.workspace = true
 ron.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

@@ -1,6 +1,7 @@
 //! Plan cache files: a versioned binary container with LZ4-compressed little-endian maps.
 //!
-//! Layout: magic `CWPLAN\0\0`, `u32` format version, the [`WorldConfig`] (`u64` seed and five
+//! Layout: magic `CWPLAN\0\0`, `u32` format version, for plans made from a real elevation model
+//! (version 2) its `u64` fingerprint, the [`WorldConfig`] (`u64` seed and five
 //! `f32`), `u32` width and height, two name tables (`u32` count, then `u16` length + UTF-8
 //! each), then the maps in a fixed order, each as `u32` compressed length + LZ4 block with
 //! prepended size. The file is a regenerable cache keyed by seed and config hash.
@@ -12,12 +13,20 @@ use crate::grid::Grid;
 use std::path::Path;
 
 const MAGIC: &[u8; 8] = b"CWPLAN\0\0";
+/// Plans of procedural relief.
 const VERSION: u32 = 1;
+/// Plans of real terrain: the fingerprint of the elevation model follows the version.
+const VERSION_DEM: u32 = 2;
 
 pub(super) fn save(plan: &WorldPlan, path: &Path) -> Result<(), WorldgenError> {
     let mut out: Vec<u8> = Vec::with_capacity(plan.memory_bytes() / 2);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
+    if plan.dem_fingerprint == 0 {
+        out.extend_from_slice(&VERSION.to_le_bytes());
+    } else {
+        out.extend_from_slice(&VERSION_DEM.to_le_bytes());
+        out.extend_from_slice(&plan.dem_fingerprint.to_le_bytes());
+    }
     let c = &plan.config;
     out.extend_from_slice(&c.seed.to_le_bytes());
     for v in [
@@ -168,11 +177,15 @@ pub(super) fn load(path: &Path) -> Result<WorldPlan, WorldgenError> {
         return Err(r.bad("not a plan file (bad magic)"));
     }
     let version = r.u32()?;
-    if version != VERSION {
-        return Err(r.bad(format!(
-            "format version {version}, this build reads {VERSION}"
-        )));
-    }
+    let dem_fingerprint = match version {
+        VERSION => 0,
+        VERSION_DEM => r.u64()?,
+        _ => {
+            return Err(r.bad(format!(
+                "format version {version}, this build reads {VERSION} and {VERSION_DEM}"
+            )));
+        }
+    };
     let seed = r.u64()?;
     let config = WorldConfig {
         seed,
@@ -224,6 +237,7 @@ pub(super) fn load(path: &Path) -> Result<WorldPlan, WorldgenError> {
         biome_names,
         province_names,
         slope,
+        dem_fingerprint,
         timings: Vec::new(),
     })
 }

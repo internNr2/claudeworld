@@ -84,8 +84,9 @@ claudeworld [options]
   --world DIR                persistent world: open DIR if it exists, else create it (default saves/default)
   --seed N                   seed of a new world (ignored if the world exists)
   --pack DIR                 data pack: files in DIR (climate.ron, machines.ron, materials/resources.ron, ...)
-                             replace those of assets/data, the rest stays; e.g. packs/earth_2100. Give each
-                             pack worlds of its own (--world)
+                             replace those of assets/data, the rest stays; e.g. packs/earth_2100, or
+                             packs/tuscany_2100 (real terrain and buildings). Give each pack worlds of its
+                             own (--world)
   --survival                 start as a player with a body (gravity, collision, swimming) instead of
                              the free camera; V toggles survival and fly mode (the debug brush works
                              in fly mode only). W A S D walk, Shift sprint (swim down in water),
@@ -186,7 +187,8 @@ claudeworld [options]
                              shadow, lighting, taa, atmos (atmosphere LUTs + auto exposure), ao and gap
                              (idle time between passes, where foreign queue work lands); exits 0.
                              --set gpu_bench_dump=1 also logs one gpu_bench_sample line per frame
-  --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit
+  --screenshot PATH          after 30 frames save the rendered image (no UI) as PNG and exit; opens no
+                             visible window and leaves the focus alone (as --bench-gpu-headless)
   --help                     this text";
 
 fn init_tracing() {

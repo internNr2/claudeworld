@@ -50,3 +50,10 @@ Deterministic world generation. Two stages: a **world plan** (coarse 2D maps of 
 - Trees whose crown would reach a footprint and boulders in the rubble zone are not placed (`tree_proxies_in_radius` and `props_in_chunk` agree). `max_tree_m()` also covers the tallest structure.
 - `structures_in_area(min_m, max_m) -> Vec<StructureSite>` lists the ruins (kind, footprint, floor row, entrance).
 - Tests: `tests/structures.rs` (determinism over order and threads, flood-fill support across chunk borders, footing, hollow interior and walk-in doorway, decay monotone, structural sim finds no detachment). The recorded chunk hashes did not change: the test world (seed 7) holds no bundled ruin.
+
+## Round-16: real terrain and pinned ruins
+
+- **Real terrain:** `WorldgenData::dem` (`cw_data::DemRaster`, none by default) replaces the procedural relief. `plan/relief.rs` `from_dem` samples it bicubically at the plan cells, puts real 0 m at the sea level of the world and adds relief of `detail_amplitude_m` between the 30 m posts (32 m wavelength and two octaves, rougher on slopes, faded out at the shore). There is no uplift and no rescaling, and erosion only for `erosion_passes` steps. Climate, rivers, biomes and geology run as always. Without a model nothing changes.
+- **Plan cache:** a plan of real terrain is saved as format version 2 with the fingerprint of its model (`WorldPlan::dem_fingerprint`); procedural plans stay version 1.
+- **Pinned ruins:** surveyed once when the generator is built (`build_pinned`) and indexed by macro cell. They stand on any dry ground, however steep: the footing follows the slope, the floor is at most 1.5 m below the highest ground, and steps lead up to a raised doorway. Those in water or over the world edge are left out with a warning. `StructureSite::rule` is `None` for them. Several may reach one chunk; each column belongs to the nearest, and hashed ruins keep clear. Their roofs reach 2.4 m in at most (4.6 m for hashed ones), or the structural simulation would drop them. Shells tall enough get windows on every storey.
+- Tests: `tests/real_terrain.rs` (including `packs/tuscany_2100`).

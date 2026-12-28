@@ -56,6 +56,7 @@ fn pack(decay: f32) -> StructureRegistry {
     StructureRegistry {
         enabled: true,
         rules: KINDS.iter().map(|&k| rule(k, decay)).collect(),
+        pinned: Vec::new(),
     }
 }
 

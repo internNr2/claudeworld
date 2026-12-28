@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–14 complete, Round 15 (far terrain) on `feat/r15-far-terrain-realism` · **1,508 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–15 complete, Round 16 (real terrain and ruins) on `feat/r16-real-dem-tuscany-ruins` · **1,528 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -16,6 +16,12 @@ cargo run --release -p cw_app -- --renderer smooth --lab
 
 # Dusk hillside factory demo (bloomery + piped boiler + turbine + wired micro-lamp)
 cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo --seed 1 --set industry_world_demo=1
+
+# Survive on the real Monte Argentario: its terrain, coves and ruined buildings
+cargo run --release -p cw_app -- --renderer smooth --pack packs/tuscany_2100 --world worlds/tuscany --survival
+
+# Make a pack of any other place (needs uv; writes the heightmap, terrain_dem.ron and structures.ron)
+uv run scripts/fetch_region.py --lat 42.422 --lon 11.115 --size-km 4.0 --out packs/tuscany_2100
 
 # Run the full quality gate (fmt, clippy -D warnings, nextest, doc tests)
 ./scripts/check.sh
@@ -159,9 +165,19 @@ GPU frame, p50 in ms (3200x1800 output, `--bench-gpu-headless`, interleaved pair
 - A fifth pair of the first scene is left out: another program had the GPU while the old build ran (27 ms).
 - **The second scene misses the budget of 0.25 ms.** Beds and tones are about a third of it; the rest stays even when only the tilt of the normal is left.
 
+### Real Terrain & Real Ruins (Round 16)
+- **Real terrain in a data pack:** `terrain_dem.ron` and a 16-bit PNG replace the procedural relief, with real 0 m at the sea level of the world. A new world takes the extent of the model, and a cached plan is made again when the model changes. Worlds without the file are generated exactly as before.
+- **Pinned ruins:** `pinned` in `structures.ron` puts ruins at given places on any dry ground, however steep, with footings that follow the slope and steps to a raised doorway. Trees, boulders and procedural ruins keep clear, and machines guard them like any other ruin.
+- **`scripts/fetch_region.py`** makes both from the AWS elevation tiles and OpenStreetMap for any place.
+- **`packs/tuscany_2100`:** 4 x 4 km of Monte Argentario with a summit of 364 m. Of the 220 most notable buildings of Porto Santo Stefano and its hills 216 stand (the others would be in water), 18 of them around the start, guarded by 11 machines. The pack has its own Mediterranean climate, scrub and rivers.
+- **Screenshots and `--bench-gpu-headless` open no visible window** and never become the active app.
+
 ---
 
 ## Known Open Loops & Future Candidates
+- **Nothing is drawn beyond the edge of a world:** looking out over the sea of `tuscany_2100` a beige band lies between the water and the horizon, and where the real land goes on it ends in a straight cut. An endless sea around every world would fix the first.
+- The sea bed of a fetched region is made up (the elevation tiles are flat at 0 m there), and so are most building heights. Footprints are the bounding boxes of the real ones, turned to the axes of the world.
+- The frames of `--bench-gpu-headless` in the Lab hold only about 22 GPU timings out of 120; the build before Round 16 does the same.
 - **Rock slopes in the nearest far ring cost +0.73 ms** when they fill the view (Round 15). Tuning the arithmetic did not help; the next design to try is baking the tilted normal and the tones of ring 0 into its textures. The Round 15 numbers should also be repeated on AC power.
 - **The cloud pass takes 1.85 ms p50** in fair weather at 3200x1800, far over the 0.25 ms once aimed for. Shaving samples will not get there; it needs a cheaper design (a lower march resolution, or a march spread over more frames).
 - **The thunder has only been checked by numbers** (length, level, spectrum, delay), not by ear.

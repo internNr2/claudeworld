@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use cw_core::glam::DVec3;
-use cw_data::MaterialRegistry;
+use cw_data::{DemRaster, MaterialRegistry};
 use cw_persist::{SaveMeta, WorldSave};
 use cw_render::FarTerrainData;
 use cw_worldgen::{PlanChunkSource, WorldConfig, WorldPlan, WorldgenData};
@@ -53,7 +53,7 @@ fn config_to_value(config: &WorldConfig) -> Result<ron::Value> {
     ron::from_str::<ron::Value>(&text).context("cannot parse the world config as a RON value")
 }
 
-/// The worldgen data, each file from the active data pack if it has one.
+/// The worldgen data, each file from the active data pack if it has one, and its real terrain.
 fn worldgen_data(registry: &MaterialRegistry) -> Result<WorldgenData> {
     fn read<T: serde::de::DeserializeOwned>(name: &str) -> Result<T> {
         let path = cw_data::data_path(&format!("worldgen/{name}.ron"));
@@ -65,14 +65,27 @@ fn worldgen_data(registry: &MaterialRegistry) -> Result<WorldgenData> {
         biomes: read("biomes")?,
         geology: read("geology")?,
         ores: read("ores")?,
+        dem: DemRaster::load_active()?,
     };
     data.validate(registry)?;
     Ok(data)
 }
 
+/// The configuration of a new world: real terrain brings its own extent and sea level.
+fn fitted_to_terrain(config: WorldConfig, dem: Option<&DemRaster>) -> WorldConfig {
+    match dem {
+        Some(dem) => WorldConfig {
+            size_m: dem.spec.size_m,
+            sea_level_m: dem.spec.sea_level_m,
+            ..config
+        },
+        None => config,
+    }
+}
+
 /// Opens the save in `dir`, or creates it (with `seed`, default 1) if it does not exist yet.
 /// The plan is cached at `<dir>/plan.bin` and regenerated if it is missing, unreadable or was
-/// made for a different configuration.
+/// made for a different configuration or other real terrain.
 pub fn open_or_create(
     dir: &Path,
     seed: Option<u64>,
@@ -102,7 +115,7 @@ pub fn open_or_create(
     } else {
         let config = WorldConfig {
             seed: seed.unwrap_or(base_config.seed),
-            ..base_config
+            ..fitted_to_terrain(base_config, data.dem.as_ref())
         };
         config.validate().context("invalid world config")?;
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
@@ -122,9 +135,12 @@ pub fn open_or_create(
                 .ok()
         })
         .filter(|p| {
-            let ok = p.config().hash() == config.hash();
+            let terrain = data.dem.as_ref().map_or(0, DemRaster::fingerprint);
+            let ok = p.config().hash() == config.hash() && p.dem_fingerprint() == terrain;
             if !ok {
-                tracing::warn!("the cached plan belongs to another configuration; regenerating");
+                tracing::warn!(
+                    "the cached plan belongs to another configuration or data pack; regenerating"
+                );
             }
             ok
         });
@@ -400,6 +416,21 @@ mod tests {
         let third = open_or_create(&dir.0, None, &registry, small_config()).expect("third");
         assert!(third.plan_generated, "the stale cache must be replaced");
         assert_eq!(third.plan.content_hash(), hash);
+    }
+
+    #[test]
+    fn a_new_world_takes_the_extent_and_sea_level_of_real_terrain() {
+        let config = small_config();
+        assert_eq!(fitted_to_terrain(config.clone(), None), config);
+        let path = cw_data::assets_dir().join("../packs/tuscany_2100/terrain_dem.ron");
+        let mut dem = DemRaster::load_file(&path).expect("dem");
+        dem.spec.sea_level_m = 70.0;
+        let fitted = fitted_to_terrain(config.clone(), Some(&dem));
+        assert_eq!(
+            (fitted.size_m, fitted.sea_level_m),
+            ((4000.0, 4000.0), 70.0)
+        );
+        assert_eq!(fitted.seed, config.seed);
     }
 
     #[test]
