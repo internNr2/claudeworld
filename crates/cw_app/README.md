@@ -12,7 +12,7 @@ The `claudeworld` binary: winit window, fixed-timestep main loop, fly camera, vo
 **Command line** (`--help` lists everything)
 - `--smoke-test`: renders 120 frames (scene included), exits 0.
 - `--bench-render`: no vsync, scripted camera lap, 60 warm-up and 600 measured frames; prints avg/p95 frame interval, CPU frame, GPU total/primary/lighting times, startup and GPU memory; exits 0.
-- `--camera x,y,z,yaw,pitch`, `--view`, `--sun az,el`, `--render-scale`, `--debug-dig` (digs a 2.5 m sphere at the crosshair on the first frame).
+- `--camera x,y,z,yaw,pitch`, `--view`, `--sun az,el`, `--render-scale`, `--quality low|medium|high` (smooth renderer: render scale 0.50 / 0.60 / 0.70, shorter occlusion, contact shadow and reflection marches, 8 / 16 / 32 lights), `--debug-dig` (digs a 2.5 m sphere at the crosshair on the first frame).
 - `--screenshot PATH.png`: after 30 frames reads back the lit image (no UI) at the internal resolution, writes a PNG and exits. Combine with `--render-scale 1.0` for full resolution.
 - Logging: `tracing` with `RUST_LOG` (default `info,wgpu_core=warn,wgpu_hal=warn,naga=warn,egui_wgpu=error`). Cargo feature `tracy` (off by default) adds the Tracy layer.
 
@@ -195,7 +195,7 @@ A new machine links itself to the nearest partner its role goes with (boiler to 
 **R11 Stage 1: early survival and solid machines.** `understory.rs` picks up the loose stone or stick at the crosshair (`H`, or `E` where neither a machine nor drinkable water has the key): the mass of its rule goes to the inventory once, and the item stays gone (`understory_edits.ron`). `machine_bodies.rs` hands the placed machines near the player to the character controller as fixed `BodyObstacle`s, footprint by body height; stacks and pipes are not solid. `MicroWorldTool::place` and `replace` give a device its blueprint's trip point, recognised by the grid's content hash: a relay whose cells were changed is no thermostat any more.
 
 **R11 Stage 3: a world that stays, fires and shelter.**
-- **Saves (`nature.rs`, `world_files.rs`).** `plants_state.ron` and `animals_state.ron` in the world directory, written every 60 s on a thread of their own and at exit. A world with these files is restored instead of planted and populated anew. A file that cannot be read is renamed to `*.bad` and the world starts afresh.
+- **Saves (`nature.rs`, `world_files.rs`).** `plants_state.ron` and `animals_state.ron` in the world directory, written every 60 s (counted on every frame, also those that do not get the world) on a thread of their own and at exit. A world with these files is restored instead of planted and populated anew. A file that cannot be read is renamed to `*.bad` and the world starts afresh.
 - **Sound settings (`audio/settings.rs`).** Volume and mute are kept in `audio_settings.ron` in the world directory. A silent run (`--mute`, scripted) neither reads nor writes them.
 - **Weather on the body (`weather::on_the_body`).** Wind and rain of the climate where the player stands, read in the tick; `--set weather_rain` replaces the rain. The switches of the debug panel only change the picture. Without a climate (the Lab) it is calm and dry.
 - **Hot machines (`machine_bodies.rs`).** A machine of at least 500 K, by its fire or its chamber, warms the player within 4 m.

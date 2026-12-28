@@ -585,6 +585,8 @@ struct SkyOut {
     @location(0) ndc: vec2<f32>,
 }
 
+// The sky is drawn after everything opaque at the far plane (depth 0, reverse-Z), so that only the
+// pixels nothing covers are shaded.
 @vertex
 fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
     let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
@@ -676,6 +678,44 @@ fn projection_weights(n: vec3<f32>) -> vec3<f32> {
     t = mix(vec3<f32>(0.0, 1.0, 0.0), t, smoothstep(0.12, 0.28, 1.0 - abs(n.y)));
     t = select(t, vec3<f32>(0.0), t < vec3<f32>(0.03));
     return t / max(t.x + t.y + t.z, 1.0e-4);
+}
+
+// ---- distance tiers of the terrain shading ----
+// Up to TIER_NEAR_M every texture of every material is read on all projections. Beyond it the reads
+// that a pixel can no longer show fade out, each over a band of its own so that nothing pops: the
+// projections narrow down to the dominant one, and from TIER_FAR_M on only the two strongest
+// materials are left. The relief (normal, roughness and AO maps) stays: on one projection it costs
+// nothing measurable, and without it far cliffs look flat.
+const TIER_NEAR_M: f32 = 35.0;
+const TIER_PLANAR_M: f32 = 50.0;
+const TIER_BLEND_M: f32 = 55.0;
+const TIER_FAR_M: f32 = 75.0;
+
+// `tw` narrowed down to its largest weight with the distance. Where two projections are about equal
+// they still cross-fade over a thin band, so there is no line where the dominant axis changes.
+fn tier_projection(tw: vec3<f32>, dist: f32) -> vec3<f32> {
+    if (dist <= TIER_NEAR_M) {
+        return tw;
+    }
+    let hi = max(tw.x, max(tw.y, tw.z));
+    let lo = min(tw.x, min(tw.y, tw.z));
+    let second = max(tw.x + tw.y + tw.z - hi - lo, 0.0);
+    var t = max(tw - vec3<f32>(0.94 * second * smoothstep(TIER_NEAR_M, TIER_PLANAR_M, dist)), vec3<f32>(0.0));
+    t = t / max(t.x + t.y + t.z, 1.0e-4);
+    t = select(t, vec3<f32>(0.0), t < vec3<f32>(0.03));
+    return t / max(t.x + t.y + t.z, 1.0e-4);
+}
+
+// Material weights with the third strongest (and so the fourth) taken out with the distance.
+fn tier_materials(w: vec4<f32>, dist: f32) -> vec4<f32> {
+    if (dist <= TIER_BLEND_M) {
+        return w;
+    }
+    let hi = max(w.xz, w.yw);
+    let lo = min(w.xz, w.yw);
+    let third = min(min(hi.x, hi.y), max(lo.x, lo.y));
+    let t = max(w - vec4<f32>(third * smoothstep(TIER_BLEND_M, TIER_FAR_M, dist)), vec4<f32>(0.0));
+    return t / max(t.x + t.y + t.z + t.w, 1.0e-4);
 }
 
 // Pattern layer sampled on the top projection (horizontal bedding makes no sense from above).
@@ -1709,11 +1749,11 @@ fn shade_ground(in: VsOut, n_in: vec3<f32>, mat_ids: u32, mat_w: vec4<f32>, cano
     let scan_w = select(1.0, 1.0 - smoothstep(FAR_SCAN_M.x, FAR_SCAN_M.y, dist), in.far_flag > 0.5);
     let dwx = dpdx(in.rel);
     let dwy = dpdy(in.rel);
-    let tw = projection_weights(n_mesh);
+    let tw = tier_projection(projection_weights(n_mesh), dist);
 
     // Up to four materials: sample each one's pattern, then blend by height.
     var w4 = mat_w;
-    w4 = w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4);
+    w4 = tier_materials(w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4), dist);
     // Dominant slot (the only one that is hex-tiled and, on the far terrain, re-tiled at hill scale).
     var dom = 0u;
     for (var i = 1u; i < 4u; i++) {
@@ -1896,10 +1936,10 @@ fn shade_chunk(in: VsOut) -> Opaque {
     let df = 1.0 - smoothstep(60.0, 220.0, dist);
     let dwx = dpdx(in.rel);
     let dwy = dpdy(in.rel);
-    let tw = projection_weights(n_geom);
+    let tw = tier_projection(projection_weights(n_geom), dist);
 
     var w4 = in.mat_w;
-    w4 = w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4);
+    w4 = tier_materials(w4 / max(w4.x + w4.y + w4.z + w4.w, 1.0e-4), dist);
     var pat: array<vec4<f32>, 4>;
     var hs = vec4<f32>(0.0);
     var max_h = 0.0;

@@ -9,7 +9,7 @@ use cw_render::{
     CameraView, DynamicBox, FarTerrainData, GpuTimings, PointLight, RenderSettings, Renderer,
     SmokeGrid, SyncStats, WaterGrid, WaterState, WindowConfig,
 };
-use cw_render_smooth::{MesherKind, SmoothRenderer, SmoothStats};
+use cw_render_smooth::{MesherKind, QualityPreset, SmoothRenderer, SmoothStats};
 use cw_voxel::VoxelWorld;
 use std::time::Duration;
 
@@ -57,6 +57,7 @@ impl RenderBackend {
     pub fn new_windowed(
         kind: RendererKind,
         mesher: MesherKind,
+        quality: QualityPreset,
         gpu: &cw_gpu::GpuContext,
         world: &mut VoxelWorld,
         registry: &MaterialRegistry,
@@ -76,14 +77,16 @@ impl RenderBackend {
                 )
                 .context("cannot create the renderer")?,
             )),
-            RendererKind::Smooth => Self::smooth(gpu, world, registry, mesher, internal),
+            RendererKind::Smooth => Self::smooth(gpu, world, registry, mesher, quality, internal),
         })
     }
 
     /// A renderer for a fully resident scene (test scene, lab).
+    #[allow(clippy::too_many_arguments)]
     pub fn new_scene(
         kind: RendererKind,
         mesher: MesherKind,
+        quality: QualityPreset,
         gpu: &cw_gpu::GpuContext,
         world: &mut VoxelWorld,
         registry: &MaterialRegistry,
@@ -101,7 +104,7 @@ impl RenderBackend {
                 )
                 .context("cannot create the renderer")?,
             )),
-            RendererKind::Smooth => Self::smooth(gpu, world, registry, mesher, internal),
+            RendererKind::Smooth => Self::smooth(gpu, world, registry, mesher, quality, internal),
         })
     }
 
@@ -110,6 +113,7 @@ impl RenderBackend {
         world: &mut VoxelWorld,
         registry: &MaterialRegistry,
         mesher: MesherKind,
+        quality: QualityPreset,
         internal: (u32, u32),
     ) -> Self {
         let mut renderer = SmoothRenderer::new(
@@ -122,6 +126,7 @@ impl RenderBackend {
             internal,
             mesher,
         );
+        renderer.set_quality(quality);
         renderer.set_storage_target(
             gpu.config
                 .usage

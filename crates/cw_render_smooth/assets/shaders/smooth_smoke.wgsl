@@ -1,7 +1,9 @@
-// Smooth smoke: a transparent pass after the water. One fullscreen triangle; every pixel whose
+// Smooth smoke: a transparent pass after the water, marched at half the internal resolution into a
+// target of its own and blended over the frame with a depth aware upsample (`fs_smoke_composite`).
+// One fullscreen triangle; every pixel whose
 // view ray crosses the atmosphere window marches through it and reads the simulation's GPU
 // buffers directly (amounts per species and gas voxel counts), no CPU read-back. The march stops
-// at the opaque depth (copy of the main depth buffer). Appended to smooth_terrain.wgsl (frame
+// at the opaque depth. Appended to smooth_terrain.wgsl (frame
 // uniform, sky, ACES).
 //
 // Extinction (1/m) of a cell = sum over species of amount (umol) times its cross-section (m2 per
@@ -22,7 +24,9 @@ struct SmokeView {
     coef: array<vec4<f32>, 2>,
 }
 
-@group(1) @binding(0) var depth_copy: texture_depth_2d;
+@group(1) @binding(0) var sk_depth: texture_depth_2d;
+// The half resolution smoke (composite pass only).
+@group(1) @binding(1) var sk_half: texture_2d<f32>;
 @group(2) @binding(0) var<uniform> sk: SmokeView;
 @group(2) @binding(1) var<storage, read> sk_moles: array<vec4<u32>>;
 @group(2) @binding(2) var<storage, read> sk_stat: array<vec2<u32>>;
@@ -66,6 +70,12 @@ fn sk_density(p: vec3<f32>) -> f32 {
         mix(mix(c001, c101, f.x), mix(c011, c111, f.x), f.y), f.z);
 }
 
+// Opaque depth the half resolution pixel `hc` is marched to: that of its top left full resolution
+// pixel.
+fn sk_opaque_depth(hc: vec2<i32>) -> f32 {
+    return textureLoad(sk_depth, min(hc * 2, vec2<i32>(textureDimensions(sk_depth)) - 1), 0);
+}
+
 struct SkyOutS {
     @builtin(position) pos: vec4<f32>,
     @location(0) ndc: vec2<f32>,
@@ -101,7 +111,7 @@ fn fs_smoke(in: SkyOutS) -> @location(0) vec4<f32> {
     let tmin = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), max(min(ta.z, tb.z), 0.0));
     var tmax = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
     // Stop at the opaque scene.
-    let od = textureLoad(depth_copy, vec2<i32>(in.pos.xy), 0);
+    let od = sk_opaque_depth(vec2<i32>(in.pos.xy));
     if (od > 0.0) {
         tmax = min(tmax, (SK_NEAR_M / od) / max(dot(d, frame.cam_fwd.xyz), 1.0e-3));
     }
@@ -174,6 +184,42 @@ fn fs_smoke(in: SkyOutS) -> @location(0) vec4<f32> {
     let ap = aerial(d * t_first);
     let lit = acc * ap.a + ap.rgb * alpha;
     return vec4<f32>(finish(lit).rgb, alpha);
+}
+
+// Blends the half resolution smoke over the frame. The four texels around the pixel count by how
+// close the depth they were marched to is to the pixel's own: smoke in front of a far background
+// does not bleed over a near edge, and the smoke behind an edge does not cut a halo around it.
+@fragment
+fn fs_smoke_composite(in: SkyOutS) -> @location(0) vec4<f32> {
+    let hp = in.pos.xy * 0.5 - 0.5;
+    let base = vec2<i32>(floor(hp));
+    let f = hp - floor(hp);
+    let last = vec2<i32>(textureDimensions(sk_half)) - 1;
+    var hc: array<vec2<i32>, 4>;
+    var tex: array<vec4<f32>, 4>;
+    var any_smoke = 0.0;
+    for (var i = 0; i < 4; i++) {
+        hc[i] = clamp(base + vec2<i32>(i & 1, i >> 1u), vec2<i32>(0), last);
+        tex[i] = textureLoad(sk_half, hc[i], 0);
+        any_smoke = max(any_smoke, tex[i].a);
+    }
+    if (any_smoke <= 0.0) {
+        discard;
+    }
+    // Reverse-Z depth is near / z, so the ratio of two depths is the ratio of their distances (the
+    // sky has depth 0).
+    let d0 = textureLoad(sk_depth, vec2<i32>(in.pos.xy), 0);
+    var sum = vec4<f32>(0.0);
+    var wsum = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let d = sk_opaque_depth(hc[i]);
+        let far_apart = abs(d - d0) / max(max(d, d0), 1.0e-6);
+        let bw = select(1.0 - f.x, f.x, (i & 1) == 1) * select(1.0 - f.y, f.y, i >= 2);
+        let w = bw * (exp(-12.0 * far_apart) + 1.0e-3);
+        sum += w * tex[i];
+        wsum += w;
+    }
+    return sum / max(wsum, 1.0e-6);
 }
 
 // ---- Smoke and steam of machines (plumes.rs) ----
@@ -287,7 +333,7 @@ fn fs_plume(in: PlumeVs) -> @location(0) vec4<f32> {
     let tb = hi * inv;
     let tmin = max(max(min(ta.x, tb.x), min(ta.y, tb.y)), max(min(ta.z, tb.z), 0.0));
     var tmax = min(min(max(ta.x, tb.x), max(ta.y, tb.y)), max(ta.z, tb.z));
-    let od = textureLoad(depth_copy, vec2<i32>(in.pos.xy), 0);
+    let od = sk_opaque_depth(vec2<i32>(in.pos.xy));
     if (od > 0.0) {
         tmax = min(tmax, (SK_NEAR_M / od) / max(dot(d, frame.cam_fwd.xyz), 1.0e-3));
     }

@@ -60,7 +60,8 @@ const W_STREAK_SPEED: f32 = 0.35;
 const W_SHORE_FOAM_M: f32 = 0.05;
 // Water thinner than this (m) is a wet film: no Fresnel sheen, no body, it fades to the ground.
 const W_THIN_FILM_M: f32 = 0.03;
-const SSR_STEPS: i32 = 20;
+// Set per quality preset (quality.rs); 0: the water mirrors the sky only.
+override SSR_STEPS: i32 = 20;
 const SSR_START_M: f32 = 0.6;
 const SSR_MAX_M: f32 = 250.0;
 
@@ -189,7 +190,7 @@ fn wv_gust(p: vec2<f32>, t: f32) -> f32 {
 // Marches `dir` from the camera-relative point `rel` through the opaque depth copy. Returns the
 // reflected scene radiance in rgb and the hit weight (edge faded) in a.
 fn water_ssr(rel: vec3<f32>, dir: vec3<f32>, size: vec2<f32>, jitter: f32, origin_depth: f32) -> vec4<f32> {
-    let growth = pow(SSR_MAX_M / SSR_START_M, 1.0 / f32(SSR_STEPS));
+    let growth = pow(SSR_MAX_M / SSR_START_M, 1.0 / f32(max(SSR_STEPS, 1)));
     var t_prev = 0.0;
     var t = SSR_START_M * pow(growth, jitter);
     for (var i = 0; i < SSR_STEPS; i++) {
@@ -473,7 +474,7 @@ fn fs_water(in: WaterVs) -> @location(0) vec4<f32> {
     }
     let sky_refl = sky(r) + sun_glint * (pow(sd, 800.0) * 4.0 + glitter);
     var refl = sky_refl;
-    if (fres > 0.002 && dist < 800.0) {
+    if (SSR_STEPS > 0 && fres > 0.002 && dist < 800.0) {
         let ssr = water_ssr(in.rel, r, tex_size, ign(in.pos.xy), dot(in.rel, frame.cam_fwd.xyz));
         refl = mix(sky_refl, ssr.rgb + sun_glint * glitter, ssr.a);
     }

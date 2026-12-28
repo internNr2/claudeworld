@@ -177,6 +177,8 @@ pub struct Options {
     pub mesher: MesherKind,
     /// Botanical tree detail of the smooth renderer (`--tree-tier`).
     pub tree_tier: cw_render_smooth::TreeDetailTier,
+    /// Quality preset of the smooth renderer (`--quality`).
+    pub quality: cw_render_smooth::QualityPreset,
 }
 
 /// Everything that exists only while a window is open.
@@ -952,16 +954,13 @@ fn view_target_m(world: &VoxelWorld, from_m: DVec3, forward: DVec3) -> Option<DV
         .find(|p| terrain_top_m(world, p.x, p.z) >= p.y)
 }
 
-/// Internal resolution of `--renderer smooth` relative to the window unless `--render-scale` or
-/// `--set render_scale=` says otherwise.
-const SMOOTH_DEFAULT_RENDER_SCALE: f32 = 0.70;
-
 fn make_settings(opts: &Options) -> RenderSettings {
     let mut settings = RenderSettings::default();
     if opts.renderer == RendererKind::Smooth {
         // The smooth renderer upscales a jittered internal frame temporally; 0.7 of the output
-        // size cuts the shaded pixels by half at no visible loss.
-        settings.render_scale = SMOOTH_DEFAULT_RENDER_SCALE;
+        // size (high quality) cuts the shaded pixels by half at no visible loss. `--render-scale`
+        // and `--set render_scale=` override it.
+        settings.render_scale = opts.quality.render_scale();
     }
     if let Some(scale) = opts.render_scale {
         settings.render_scale = scale;
@@ -1094,6 +1093,7 @@ impl Game {
         let mut renderer = RenderBackend::new_windowed(
             opts.renderer,
             opts.mesher,
+            opts.quality,
             gpu,
             &mut world,
             &registry,
@@ -1523,6 +1523,7 @@ impl Game {
         let mut renderer = RenderBackend::new_scene(
             opts.renderer,
             opts.mesher,
+            opts.quality,
             gpu,
             &mut world,
             &registry,
@@ -2885,9 +2886,11 @@ impl App {
         // (their glowing ones become point lights there).
         if let Some(l) = lease.as_mut() {
             game.work_machines(l, demo_dt_s);
-            if let Some(nature) = game.nature.as_mut() {
-                nature.frame(l, demo_dt_s);
-            }
+        }
+        if let Some(nature) = game.nature.as_mut() {
+            nature.frame(lease.as_ref(), demo_dt_s);
+        }
+        if let Some(l) = lease.as_mut() {
             game.micro.place_demo(l.world(), &game.camera);
             game.sculpt.update_world(
                 l.world(),

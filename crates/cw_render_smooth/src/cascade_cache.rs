@@ -1,10 +1,13 @@
 //! Cache logic of the shadow cascades: when a cascade's depth map can be reused.
 //!
-//! Cascade 0 is cheap and drawn every frame. Cascades 1 and 2 keep their depth maps while the sun,
-//! the part of the world they cover and what they draw stay put; the cached map is then sampled
-//! with its own matrix (shifted to the live camera, see [`relative_to`]) so shadows never slide.
-//! At most one of the two is re-rendered per frame, so a fast flight spreads the cost out.
-//! Cascade 1 caches only its static casters; moving boxes are drawn over a copy each frame
+//! The cascades keep their depth maps while the sun, the part of the world they cover and what they
+//! draw stay put; the cached map is then sampled with its own matrix (shifted to the live camera,
+//! see [`relative_to`]) so shadows never slide. At most one of cascades 1 and 2 is re-rendered per
+//! frame, so a fast flight spreads the cost out. Cascade 0 lies before the player's feet and never
+//! waits for them: its map covers [`MARGIN_M`] more than the slice, and is redrawn before the slice
+//! can leave it. Ground that changes redraws it in the same frame after a quiet moment (digging,
+//! building) and every sixth frame while it keeps changing (a slope that crumbles).
+//! Cascades 0 and 1 cache only their static casters; moving things are drawn over a copy each frame
 //! (see [`plan_overlay`]), so an animal walking by never invalidates the terrain shadow map.
 
 use cw_core::glam::{DVec3, Mat4, Vec3};
@@ -22,9 +25,12 @@ pub(crate) const SUN_DRIFT: f32 = 1.2e-3;
 pub(crate) const SUN_JUMP: f32 = 1.0e-2;
 
 /// Distance the centre of a cascade's slice may drift before its depth map is re-rendered, in
-/// metres, per cascade (cascade 0 is never cached). The slice centre moves when the camera
-/// moves horizontally or turns.
-pub(crate) const CENTRE_DRIFT_M: [f32; 3] = [0.0, 2.0, 8.0];
+/// metres, per cascade. The slice centre moves when the camera moves or turns.
+pub(crate) const CENTRE_DRIFT_M: [f32; 3] = [1.5, 2.0, 8.0];
+
+/// How much further than its slice a cascade's map reaches, in metres: cascade 0 covers all of the
+/// live slice as long as it is not stale (the coarser ones leave thin corners of theirs unshadowed).
+pub(crate) const MARGIN_M: [f64; 3] = [1.6, 0.0, 0.0];
 
 /// Fewest frames between two drift-driven re-renders of the last cascade. The far slice moves
 /// slowly across the screen and its texels are coarse, so refreshing it every fourth frame at
@@ -34,13 +40,13 @@ pub(crate) const LAST_CASCADE_COOLDOWN_FRAMES: u32 = 4;
 /// Fewest frames between two re-renders of cascade `i` that were only caused by re-meshed regions
 /// (streaming chunks, edits) or a rebuilt far clipmap inside it. A new chunk's shadow arriving a
 /// few frames late is invisible; redrawing the whole map for every chunk is not affordable.
-pub(crate) const REGION_REFRESH_COOLDOWN_FRAMES: [u32; 3] = [0, 40, 60];
+pub(crate) const REGION_REFRESH_COOLDOWN_FRAMES: [u32; 3] = [6, 40, 60];
 
 /// The same for in-place terrain edits (an existing chunk re-meshed with slightly different
-/// triangles: erosion and settling in a riverbed, small digs far from the player). They move
+/// triangles: erosion and settling in a riverbed, digs). Far away they move
 /// the surface by centimetres, so the coarse cascades can show them late; a streaming chunk
 /// ([`ShadowChange::Structural`]) cannot wait that long.
-pub(crate) const EDIT_REFRESH_COOLDOWN_FRAMES: [u32; 3] = [0, 120, 600];
+pub(crate) const EDIT_REFRESH_COOLDOWN_FRAMES: [u32; 3] = [6, 120, 600];
 
 /// How a re-meshed region changed what the shadow cascades draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -117,7 +123,7 @@ pub(crate) fn amortize_last(stale: [f32; 2], frames_since_render: u32) -> [f32; 
     out
 }
 
-/// What to do with cascade 1's live depth layer this frame, given its static-only cache.
+/// What to do with the live depth layer of cascade 0 or 1 this frame, given its static-only cache.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OverlayPlan {
     /// Copy the static-only depth map over the live layer first.
@@ -128,7 +134,7 @@ pub(crate) struct OverlayPlan {
     pub applied: Option<u64>,
 }
 
-/// Plans the dynamic overlay of cascade 1. `static_redrawn`: the static map was just re-rendered
+/// Plans the dynamic overlay of cascade 0 or 1. `static_redrawn`: the static map was just re-rendered
 /// (so the live layer is stale); `casters`/`signature`: dynamic casters overlapping the cascade
 /// and their state hash; `applied`: what the live layer holds right now.
 pub(crate) fn plan_overlay(
@@ -214,7 +220,12 @@ mod tests {
     #[test]
     fn region_driven_refreshes_wait_out_their_cooldown() {
         use ShadowChange::{Edit, Structural};
-        assert!(forced_refresh_due(0, 0, Structural));
+        assert!(!forced_refresh_due(0, 0, Structural));
+        assert!(forced_refresh_due(
+            0,
+            REGION_REFRESH_COOLDOWN_FRAMES[0],
+            Edit
+        ));
         assert!(!forced_refresh_due(
             1,
             REGION_REFRESH_COOLDOWN_FRAMES[1] - 1,
@@ -319,6 +330,32 @@ mod tests {
         assert_eq!(pick_staggered(amortize_last(snap, 0)), [false, true]);
         // A steady cascade is unaffected.
         assert_eq!(amortize_last([0.0, 0.2], 0), [0.0, 0.2]);
+    }
+
+    #[test]
+    fn cascade_zero_is_kept_while_its_map_covers_the_slice_and_digging_redraws_it() {
+        let c = cached();
+        // Standing still, and looking around a little: the map is reused.
+        assert_eq!(staleness(Some(&c), 0, c.centre, c.sun, 7), 0.0);
+        let step = DVec3::new(0.0, 0.0, f64::from(CENTRE_DRIFT_M[0]));
+        assert!(staleness(Some(&c), 0, c.centre + 0.9 * step, c.sun, 7) < 1.0);
+        // Redrawn before the slice leaves the margin of the map (which snaps to a texel, 5 cm).
+        assert!(staleness(Some(&c), 0, c.centre + step, c.sun, 7) >= 1.0);
+        assert!(f64::from(CENTRE_DRIFT_M[0]) + 0.05 <= MARGIN_M[0]);
+        // The sun jumped, trees changed: at once.
+        assert!(staleness(Some(&c), 0, c.centre, Vec3::X, 7).is_infinite());
+        assert!(staleness(Some(&c), 0, c.centre, c.sun, 8).is_infinite());
+        // Digging after a quiet moment shows in the same frame; ground that crumbles without end
+        // (every frame an edit) costs one redraw in six frames.
+        let mut age = 100;
+        let mut redraws = Vec::new();
+        for frame in 0..60 {
+            let due = forced_refresh_due(0, age, ShadowChange::Edit);
+            age = if due { 0 } else { age + 1 };
+            redraws.extend(due.then_some(frame));
+        }
+        assert_eq!(redraws[0], 0);
+        assert!(redraws.len() <= 10, "{redraws:?}");
     }
 
     #[test]

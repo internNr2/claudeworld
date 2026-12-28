@@ -582,10 +582,20 @@ impl FaunaGpu {
                 u64::from(a.yaw_rad.to_bits()) << 32 | u64::from((st.cycle * 64.0) as u32),
                 u64::from((st.time_s * 4.0) as u32) << 32 | u64::from((st.head_down * 16.0) as u32),
             ];
+            // The texels of cascade 0 are fine enough to show every step of an idle animation.
+            let exact_words = [
+                a.id,
+                a.pos_m.x.to_bits(),
+                a.pos_m.y.to_bits(),
+                a.pos_m.z.to_bits(),
+                u64::from(a.yaw_rad.to_bits()) << 32 | u64::from(st.cycle.to_bits()),
+                u64::from(st.time_s.to_bits()) << 32 | u64::from(st.head_down.to_bits()),
+            ];
             for (c, &inside) in in_cascade.iter().enumerate().take(SHADOW_CASCADES) {
                 if inside {
                     shadow_lists[c].push(((a.species as usize, variant(antlers, true)), record));
-                    self.shadow_signatures[c] = hash_words(self.shadow_signatures[c], &sig_words);
+                    let words: &[u64] = if c == 0 { &exact_words } else { &sig_words };
+                    self.shadow_signatures[c] = hash_words(self.shadow_signatures[c], words);
                 }
             }
         }

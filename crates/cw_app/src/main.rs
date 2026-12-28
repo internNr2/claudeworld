@@ -66,7 +66,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use app::{Options, StartCamera};
 use cw_data::DataPack;
 use cw_render::ViewMode;
-use cw_render_smooth::{MesherKind, TreeDetailTier};
+use cw_render_smooth::{MesherKind, QualityPreset, TreeDetailTier};
 use render_backend::RendererKind;
 use std::path::Path;
 use tracing_subscriber::EnvFilter;
@@ -108,6 +108,8 @@ claudeworld [options]
   --tree-tier TIER           smooth renderer botanical trees: game (default, ~2-5k tris) | hero (~25-50k tris)
   --mesher KIND              smooth renderer vertex placement: surface_nets (default) | dual_contouring
                              (switchable live in the Debug panel)
+  --quality PRESET           smooth renderer: high (default) | medium | low (render scale 0.70 | 0.60 | 0.50,
+                             fewer occlusion, contact shadow and reflection steps, 32 | 16 | 8 lights)
   --render-scale S           internal resolution scale, 0.25 to 1.0 (default 0.5; smooth renderer 0.70)
   --sun az,el                sun azimuth and elevation in degrees (pins the sun; without it the sun of a
                              world follows the climate's clock, a day of 40 minutes; climate_hour=H sets the
@@ -269,6 +271,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
                 opts.tree_tier = TreeDetailTier::parse(&name)
                     .ok_or_else(|| anyhow!("--tree-tier: expected game or hero, got `{name}`"))?;
             }
+            "--quality" => {
+                let name = value("--quality")?;
+                opts.quality = QualityPreset::parse(&name).ok_or_else(|| {
+                    anyhow!("--quality: expected low, medium or high, got `{name}`")
+                })?;
+            }
             "--render-scale" => {
                 let [scale] = parse_floats::<1>("--render-scale", &value("--render-scale")?)?;
                 opts.render_scale = Some((scale as f32).clamp(0.25, 1.0));
@@ -421,6 +429,15 @@ mod tests {
         let o = parse(&["--tree-tier", "hero"]).expect("valid");
         assert_eq!(o.tree_tier, TreeDetailTier::Hero);
         assert!(parse(&["--tree-tier", "nope"]).is_err());
+    }
+
+    #[test]
+    fn parses_the_quality_preset() {
+        assert_eq!(parse(&[]).expect("valid").quality, QualityPreset::High);
+        let o = parse(&["--quality", "low"]).expect("valid");
+        assert_eq!(o.quality, QualityPreset::Low);
+        assert!(parse(&["--quality", "ultra"]).is_err());
+        assert!(parse(&["--quality"]).is_err());
     }
 
     #[test]

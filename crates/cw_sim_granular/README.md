@@ -42,3 +42,9 @@ on the layer under an exposed voxel (at most 1 m, depth averages as for wedges),
 ## M7a task D: root cohesion
 
 `GranularHandle::set_root_cohesion` / `Granular::set_root_cohesion` take a `RootCohesion`. The scan adds its cohesion to the intact cohesive soil voxels (dry and submerged) when they lie within the root depth of the surface (depth <= 0: every depth); cohesionless grains and already failed voxels get nothing. `columns_signature` of the field is part of the scan memo key (a field without one is never cached), so the memo stays a pure memo. Settled chunks never rescan by themselves, so a `root_watch` list (checked every 20 ticks) wakes a chunk whose root sum dropped by 10 % or more: a rooted slope that holds comes down once the roots have decayed (`tests/granular.rs`, `roots_hold_a_saturated_slope_until_they_decay`). The public `scan_chunk` and `scan_chunk_memo` take an extra `roots: Option<&dyn RootCohesion>`.
+
+## Round 14: what is scanned
+
+Only chunks that were woken for this subsystem and that it has not settled yet (`SimContext::pending_chunks`) are scanned, not every chunk that some subsystem keeps awake. What changes the inputs of a scan wakes the chunk: edits of a material within the wake reach (also across chunk borders), jumps of the moisture (the hydro) and two watch lists for slow changes, `root_watch` and `moisture_watch` (the saturation of a chunk's columns when it went to sleep, compared every 20 ticks; a rise of 0.1 in soil wetter than field capacity wakes it).
+
+In the seed 1 survival world this leaves out only about 5 % of the scans: some 35 chunks slide in every tick, and each edit wakes about 8 neighbours for this subsystem. The memo rarely helps there, because an edit anywhere in the 3 x 3 x 13 chunks around a chunk changes its key. Scanning only the columns whose inputs changed is the open next step.

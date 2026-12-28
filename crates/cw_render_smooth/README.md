@@ -25,11 +25,12 @@ mesh, selectable with `--renderer smooth` (and `--mesher surface_nets|dual_conto
 - **Grounding (S2A):** the opaque passes write four targets (direct light, motion, octahedral
   normal as `Rg16Float`, ambient light). `gtao.rs` + `smooth_gtao.wgsl`: a half-resolution GTAO
   occludes the ambient light only; a composite pass upsamples it (depth and normal aware), adds a
-  12-step screen-space contact shadow to the direct light only, and applies the aerial
+  12-step (at high quality) screen-space contact shadow to the direct light only, and applies the aerial
   perspective once for every opaque pixel. Far clipmap vertices carry 8 baked horizon bytes
   (`far_mesh::horizon_bytes`, second vertex stream, `vs_far`) that shadow terrain beyond the last
-  cascade. The sky pass draws the clear sky; the volumetric clouds are composited over the frame.
-- **Smoke:** `set_smoke_grid` binds the atmosphere window; `smooth_smoke.wgsl` marches it after the water pass.
+  cascade. The clear sky is drawn last in the main pass, at
+  the far plane behind everything opaque; the volumetric clouds are composited over the frame.
+- **Smoke:** `set_smoke_grid` binds the atmosphere window; `smooth_smoke.wgsl` marches it after the water pass, together with the plumes, at half the internal resolution into a target of its own (`SmokeGpu::encode`); a depth aware upsample blends that over the frame, so smoke neither bleeds over near edges nor leaves halos around them.
 - **Machines:** `machines::{machine_mesh, pipe_mesh}` build a shape per machine role and the pipe between two machines as `MicroDeviceMesh`es in metres, drawn by `set_micro_devices`; `set_plumes(&[plumes::Plume])` draws their smoke and steam (at most 16) in the smoke pass.
 
 Both meshers share everything but the vertex placement: a blurred `[1, 2, 1]^3` density, one vertex
@@ -168,9 +169,19 @@ the head hangs, the idle motion stops and the visor goes dark but for a flicker.
   0.45 m under the loaded columns and its dither keep fades over 3 to 12 m. `shade_ground` uses the
   photoscan sets on the far terrain out to 200 m (fading by 340 m) and adds its hill-scale terms
   only past 200 m, so both sides of the seam share the voxel look.
-- Shadow cascades 1 and 2 are cached (`cascade_cache`): re-rendered when the sun, their slice,
-  trees/boxes or terrain inside change, at most one per frame (a sun that glides with the day
-  redraws them only every `SUN_DRIFT`, 1.2e-3 rad; a jump beyond `SUN_JUMP` at once); cascade 0 is drawn every frame.
+- The shadow cascades are cached (`cascade_cache`): re-rendered when the sun, their slice, trees or
+  terrain inside change, at most one of 1 and 2 per frame (a sun that glides with the day redraws
+  them only every `SUN_DRIFT`, 1.2e-3 rad; a jump beyond `SUN_JUMP` at once). Cascade 0's map
+  reaches 1.6 m further than its slice and is redrawn after 1.5 m of drift, so it always covers the
+  view. Edited ground redraws it in the same frame, or every sixth frame while edits keep coming.
+  Moving things (boxes, bodies, machines, animals) are drawn over a copy of the static maps of 0 and 1.
+- Terrain shading has distance tiers (`tier_projection`, `tier_materials` in `smooth_terrain.wgsl`):
+  everything up to 35 m; the dominant projection only from 50 m; the two strongest materials only
+  from 75 m, with continuous weights in between. The normal, roughness and AO maps stay at every distance: fading them
+  was measured again in Round 14 (no gain) and flattens the cliffs.
+- `set_quality(QualityPreset)` (`quality.rs`, `--quality` of the app): step counts of the GTAO, contact
+  shadows and water reflections (pipeline constants) and the number of point lights; the caller
+  sets the preset's `render_scale`. `High` is the default and what the shaders say.
 - `CW_SMOOTH_SKIP=far,water,hydro,depthcopy,sky,trees,chunks` leaves passes out for profiling.
 
 ## Goal Stage 3 (botanical trees and ground cover)
@@ -234,7 +245,7 @@ rounded, root-darkened blades; leaves get thin-surface transmission and dithered
 
 ### Sprint 3B: water SSR, bloom, sun shafts, cloud shadows
 
-- Water (`smooth_water.wgsl`): reads `hdr_copy` (copy of the opaque HDR frame) for refraction and 20-step screen-space reflections against the depth copy (sky LUT fallback), thin-film suppression below 3 cm, Toksvig-style glitter lobe.
+- Water (`smooth_water.wgsl`): reads `hdr_copy` (copy of the opaque HDR frame) for refraction and 20-step (at high quality) screen-space reflections against the depth copy (sky LUT fallback), thin-film suppression below 3 cm, Toksvig-style glitter lobe.
 - `post.rs` / `smooth_post.wgsl`: Dual-Kawase bloom (5 down, 4 up mips, soft knee 1.2 on exposed colour) and quarter-resolution radial sun shafts; `smooth_resolve.wgsl` adds `bloom * 0.045` and `shafts * 0.35` before AgX (display path only, never the TAA history). Not timed separately (counted in `total`).
 - Cloud shadows: `cloud_sun_shadow` in `smooth_terrain.wgsl` (terrain, trees, water); since R5 Stage 4 it
   reads the cloud shadow map (below).
