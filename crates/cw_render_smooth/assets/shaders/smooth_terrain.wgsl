@@ -145,6 +145,9 @@ struct Env {
     wind_prev: vec4<f32>,
     // World height (m) the water levels of the hydro surface texture count from.
     water: vec4<f32>,
+    // Lightning (lightning.rs): camera-relative position (m) of the brightest part of the channel,
+    // strength of the flash (0 without a strike .. 1).
+    lightning: vec4<f32>,
 }
 // Keep in sync with wind.rs.
 const MAX_BEND_ACTORS: u32 = 16u;
@@ -416,6 +419,22 @@ fn sun_disk(dir: vec3<f32>) -> f32 {
     return smoothstep(0.99975, 0.99992, dot(dir, frame.sun.xyz)) * 400.0 * frame.sun.w;
 }
 
+// Light of a lightning flash at full strength: irradiance / pi in the open (what an albedo
+// multiplies) and radiance of lit storm clouds and rain haze.
+const FLASH_LIGHT: vec3<f32> = vec3<f32>(1.05, 1.10, 1.55);
+const FLASH_HAZE: vec3<f32> = vec3<f32>(0.42, 0.44, 0.66);
+
+// Radiance the haze and the cloud deck send back along `dir` during a flash: a sheet over the
+// whole sky, brightest around the channel. Zero without a strike.
+fn flash_haze(dir: vec3<f32>) -> vec3<f32> {
+    let f = env.lightning.w;
+    if (f <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let c = max(dot(dir, normalize(env.lightning.xyz)), 0.0);
+    return FLASH_HAZE * (f * (0.45 + 1.3 * pow(c, 12.0)));
+}
+
 // Aerial perspective towards the camera-relative point `rel`: rgb = light scattered into the
 // view ray on the way, a = how much of the surface colour survives.
 fn aerial(rel: vec3<f32>) -> vec4<f32> {
@@ -534,7 +553,7 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     if (NIGHT_FX) {
         lights += stars(dir) + moon_disk(dir);
     }
-    return col + lights * lut.a;
+    return col + lights * lut.a + flash_haze(dir) * (1.0 - lut.a);
 }
 
 // ---- underwater ----
@@ -615,7 +634,7 @@ fn fs_sky(in: SkyOut) -> Opaque {
     let storm = max(env.weather.x, 0.8 * env.weather.y);
     if (storm > 0.0) {
         let k = storm * mix(0.8, 0.5, smoothstep(0.0, 0.6, dir.y));
-        col = mix(col, vec3<f32>(luma(col) * 0.8), k);
+        col = mix(col, vec3<f32>(luma(col) * 0.8), k) + flash_haze(dir) * k;
     }
     return make_flat(apply_underwater(col, dir * 400.0), vec3<f32>(0.0, 1.0, 0.0), vel);
 }

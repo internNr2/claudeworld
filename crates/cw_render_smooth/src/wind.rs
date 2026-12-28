@@ -19,7 +19,7 @@ pub const MIN_BREEZE_M_S: f32 = 1.8;
 const CALM_DIRECTION: Vec2 = Vec2::new(0.928_477_6, 0.371_391_04);
 /// The gust pattern repeats after this distance along the wind, m (keep in sync with
 /// `WIND_GUST_PERIOD_M` in smooth_trees_deform.wgsl). The travelled distance wraps at it.
-pub const GUST_PERIOD_M: f64 = 48.0;
+pub const GUST_PERIOD_M: f64 = 96.0;
 /// The wind clock wraps at this many seconds (keeps `f32` phases precise in long sessions).
 const CLOCK_WRAP_S: f64 = 3600.0;
 /// Time constant of the smoothing of the wind vector, s.

@@ -28,6 +28,8 @@ struct CoverVs {
     @location(5) prev_clip: vec4<f32>,
     // Snow lying at the plant's base, 0..1.
     @location(6) snow: f32,
+    // Gust band passing over the plant, 0..1.
+    @location(7) band: f32,
 }
 
 // Keep in sync with ground_cover.rs.
@@ -43,6 +45,13 @@ const COVER_LOD_QUARTER_M: vec2<f32> = vec2<f32>(16.0, 18.0);
 // Lean of a plant at full wind load, per unit of scale at the tip (falls off with the square of
 // the height fraction).
 const COVER_SWAY_M: f32 = 0.16;
+// Extra lean under a gust band, a share of the lean the wind gives anyway.
+const COVER_BAND_LEAN: f32 = 0.9;
+// Blades bent over by a gust band show their paler, shinier side: this much brighter.
+const COVER_BAND_SHEEN: f32 = 0.35;
+// How far the normal turns towards the edges of a blade (tangent of the angle, about 45 degrees):
+// a flat strip shades like a rounded blade.
+const COVER_ROUND: f32 = 1.0;
 // Ground cover translucency (thin blades and petals).
 const COVER_TRANSLUCENCY: f32 = 0.8;
 
@@ -89,7 +98,7 @@ fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>, snow: f32) -> vec3<f32> {
     let gust = wind_gust(w, v.ip.xz);
     let flutter = sin(w.time_s * 6.1 + ph * 3.1 + h * 2.0) * (0.3 + 0.7 * gust) * min(wind_load(w) + 0.3, 1.5);
     let amp = COVER_SWAY_M * scale * h * h;
-    let lean = wind_lean(w, v.ip.xz) * amp;
+    let lean = wind_lean(w, v.ip.xz) * (1.0 + COVER_BAND_LEAN * wind_band(w, v.ip.xz)) * amp;
     let sway = w.dir * lean + vec2<f32>(-w.dir.y, w.dir.x) * (0.3 * flutter * amp);
     local += vec3<f32>(sway.x, -0.25 * lean * h, sway.y);
     // Parting around the player and the animals.
@@ -101,7 +110,8 @@ fn cover_place(v: CoverIn, w: Wind, push: vec2<f32>, snow: f32) -> vec3<f32> {
 fn vs_cover(v: CoverIn) -> CoverVs {
     let push = bend_push(v.ip.xyz - frame.cam_pos.xyz);
     let snow = cover_snow(v);
-    let rel = cover_place(v, frame_wind(), push, snow);
+    let wind = frame_wind();
+    let rel = cover_place(v, wind, push, snow);
     var out: CoverVs;
     out.pos = frame.view_proj * vec4<f32>(rel, 1.0);
     out.rel = rel;
@@ -110,6 +120,7 @@ fn vs_cover(v: CoverIn) -> CoverVs {
     out.id = bitcast<u32>(v.ip.x * 13.0 + v.ip.z * 7.0);
     out.color = season_foliage(v.ic.xyz, SEASON_GRASS, tree_hash(out.id));
     out.snow = snow;
+    out.band = wind_band(wind, v.ip.xz);
     // Exact sway motion: the same vertex in the previous frame's wind, in this frame's camera space.
     out.prev_clip = frame.prev_view_proj * vec4<f32>(cover_place(v, prev_frame_wind(), push, snow), 1.0);
     return out;
@@ -133,7 +144,8 @@ fn fs_cover(in: CoverVs) -> Opaque {
     g_frag_xy = in.pos.xy;
     let h = in.data.x;
     let seed = in.id;
-    var n = normalize(in.normal);
+    let face = normalize(in.normal);
+    var n = face;
     if (dot(n, in.rel) > 0.0) {
         n = -n;
     }
@@ -163,9 +175,11 @@ fn fs_cover(in: CoverVs) -> Opaque {
         albedo = mix(petal, vec3<f32>(0.95, 0.62, 0.06), fc.y);
         n = normalize(n + vec3<f32>(0.0, 0.6, 0.0));
     } else {
-        // Blades: the normal bends across the blade width so each catches a curved highlight.
-        let side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), n) + vec3<f32>(1.0e-4, 0.0, 0.0));
-        n = normalize(n + side * (in.data.z * 0.55));
+        // Blades: the normal turns outwards towards both edges, so light wraps around the blade
+        // (Ghost of Tsushima). `side` points to the positive edge whichever face is seen: the
+        // blade is rounded on its back too.
+        let side = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), face) + vec3<f32>(1.0e-4, 0.0, 0.0));
+        n = normalize(n + side * (in.data.z * COVER_ROUND));
         n = normalize(n + vec3<f32>(0.0, 0.7, 0.0));
         // Dark at the root (the GTAO adds the contact shadow), bright at the tip.
         albedo = in.color * mix(0.25, 1.08, pow(h, 0.8));
@@ -177,6 +191,7 @@ fn fs_cover(in: CoverVs) -> Opaque {
         } else if (j < 0.11) {
             albedo = mix(albedo, vec3<f32>(0.50, 0.40, 0.17) * (lum * 2.2 + 0.03), 0.85);
         }
+        albedo *= 1.0 + COVER_BAND_SHEEN * in.band * h;
         tint = mix(0.6, 1.0, h);
     }
     // Snow dusts the plant, most at the tips that stick out of it.

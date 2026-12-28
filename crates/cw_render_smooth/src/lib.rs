@@ -28,6 +28,7 @@ pub mod ground_cover;
 mod gtao;
 mod hydro_surface;
 pub mod impostors;
+pub mod lightning;
 pub mod lights;
 mod lod_fade;
 pub mod mesh_worker;
@@ -57,6 +58,7 @@ pub mod wind;
 pub use bodies::{BodyAppearance, BodyCell, BodyFrame, BodyInstance, TreeBody};
 pub use clouds::{CloudWeather, WEATHER_SIZE, coverage_byte};
 pub use far_relief::SurfaceSampler;
+pub use lightning::LightningStrike;
 pub use mesher::{
     CellMask, ChunkMesh, MAX_LOD, MaterialEntry, MaterialTable, Vertex, WaterMesh, WaterVertex,
     mesh_chunk, mesh_chunk_lod, mesh_chunk_lod_masked, mesh_chunk_water_lod,

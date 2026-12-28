@@ -35,6 +35,8 @@ const WET_IMMERSION: f32 = 0.015;
 /// Snow cover from which the ground crunches, and the shelter under which none lies.
 const SNOWY_COVER: f32 = 0.35;
 const SHELTERED: f32 = 0.5;
+/// Share of the loudness of thunder that rock overhead takes.
+const THUNDER_MUFFLED: f32 = 0.7;
 
 /// A sound that something in the game asks for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -196,8 +198,14 @@ impl GameAudio {
         let sheltered = self.surroundings.underground > SHELTERED;
         let step = step.and_then(|s| step_cue(&self.registry, &s, outdoors, sheltered));
         for cue in step.iter().chain(&one_of_each(cues)) {
+            let gain = match cue.kind {
+                SfxKind::ThunderCrack | SfxKind::ThunderRumble => {
+                    cue.gain * (1.0 - THUNDER_MUFFLED * self.surroundings.underground)
+                }
+                _ => cue.gain,
+            };
             self.engine
-                .play_pitched(cue.kind, cue.at_m, cue.gain, cue.pitch, PITCH_JITTER);
+                .play_pitched(cue.kind, cue.at_m, gain, cue.pitch, PITCH_JITTER);
         }
     }
 

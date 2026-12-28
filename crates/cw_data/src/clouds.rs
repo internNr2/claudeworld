@@ -39,6 +39,14 @@ pub struct CloudsData {
     pub shape_scale_m: f32,
     /// Period of the erosion detail noise in metres.
     pub detail_scale_m: f32,
+    /// Altitude of the cirrus sheet in metres (world y); above the cumulus.
+    pub cirrus_altitude_m: f32,
+    /// Vertical optical depth of a dense cirrus streak (0 = no cirrus).
+    pub cirrus_optical_depth: f32,
+    /// Length of the cirrus fibre pattern along the streaks in metres.
+    pub cirrus_length_m: f32,
+    /// Width of the cirrus fibre pattern across the streaks in metres.
+    pub cirrus_width_m: f32,
 }
 
 impl Default for CloudsData {
@@ -57,6 +65,10 @@ impl Default for CloudsData {
             wind_m_s: [6.0, 2.5],
             shape_scale_m: 4000.0,
             detail_scale_m: 360.0,
+            cirrus_altitude_m: 9000.0,
+            cirrus_optical_depth: 0.5,
+            cirrus_length_m: 36000.0,
+            cirrus_width_m: 7000.0,
         }
     }
 }
@@ -107,6 +119,10 @@ impl CloudsData {
             self.wind_m_s[1],
             self.shape_scale_m,
             self.detail_scale_m,
+            self.cirrus_altitude_m,
+            self.cirrus_optical_depth,
+            self.cirrus_length_m,
+            self.cirrus_width_m,
         ];
         if !finite.iter().all(|v| v.is_finite()) {
             return Err(bad("every value must be finite"));
@@ -138,6 +154,17 @@ impl CloudsData {
         }
         if !(self.shape_scale_m > 0.0 && self.detail_scale_m > 0.0) {
             return Err(bad("noise scales must be positive"));
+        }
+        if self.cirrus_altitude_m <= self.top_m {
+            return Err(bad("the cirrus must lie above the cumulus tops"));
+        }
+        if self.cirrus_optical_depth < 0.0
+            || self.cirrus_length_m <= 0.0
+            || self.cirrus_width_m <= 0.0
+        {
+            return Err(bad(
+                "cirrus_optical_depth must not be negative, the cirrus scales must be positive",
+            ));
         }
         Ok(())
     }
@@ -177,6 +204,9 @@ mod tests {
         assert!(bad("(climatology_coverage: 1.5)"));
         assert!(bad("(powder: -1.0)"));
         assert!(bad("(shape_scale_m: 0.0)"));
+        assert!(bad("(cirrus_altitude_m: 2000.0)"));
+        assert!(bad("(cirrus_optical_depth: -0.1)"));
+        assert!(bad("(cirrus_width_m: 0.0)"));
         assert!(bad("(bogus: 1.0)"));
     }
 }

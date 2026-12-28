@@ -16,6 +16,10 @@
 //   fs_composite     full resolution: history upsampled over the finished opaque frame, skipped
 //                    where the surface is nearer than the cloud
 //
+// High above the cumulus lies a thin sheet of cirrus (`cirrus`): two samples of the shape noise,
+// stretched to streaks, behind whatever the march has left transparent. In a storm it closes
+// to a grey nimbostratus.
+//
 // Lengths are metres in world space (y up). The layer density is the coverage of the weather map
 // (the climate's cloud cover; climatology outside it) carved by the noise. Radiance is in scene
 // units: `sun.w` is the solar illuminance (pi times the sun intensity), as in smooth_atmos.wgsl.
@@ -48,11 +52,17 @@ struct Clouds {
     // x = history valid (0/1), y = aerial perspective far (m), z = camera under water 0..1,
     // w = steps of the primary march
     misc: vec4<f32>,
-    // x = storm coverage floor (rain closes the deck), y = grey share of the sky light, zw unused
+    // x = storm coverage floor (rain closes the deck), y = grey share of the sky light, z = storm
+    // strength (0..1), w unused
     storm: vec4<f32>,
     // rgb = tint of the light (white for the sun; after sunset the moon lights the layer, from
     // `sun.xyz`, silver-blue)
     tint: vec4<f32>,
+    // Cirrus: altitude (m, world y), optical depth of a dense streak, length and width (m) of the
+    // fibre pattern.
+    cirrus: vec4<f32>,
+    // Lightning: xyz = unit vector to the brightest part of the channel, w = strength (0..1)
+    flash: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> cl: Clouds;
@@ -97,6 +107,15 @@ const NEAR_M: f32 = 0.1;
 const SHADOW_SIZE: f32 = 512.0;
 // 5th and 95th percentiles of the eroded shape noise (measured on the bake).
 const BASE_LO: f32 = 0.33;
+// The cirrus sheet fades into the horizon haze between these distances (m).
+const CIRRUS_FADE_M: vec2<f32> = vec2<f32>(45000.0, 110000.0);
+// It drifts this much faster than the cumulus (jet stream).
+const CIRRUS_DRIFT: f32 = 3.0;
+// Optical depth of the storm sheet and the share of the light left under it.
+const NIMBO_DEPTH: f32 = 2.6;
+const NIMBO_LIGHT: f32 = 0.3;
+// Radiance of storm clouds lit by a flash; keep in sync with FLASH_HAZE in smooth_terrain.wgsl.
+const FLASH_HAZE: vec3<f32> = vec3<f32>(0.42, 0.44, 0.66);
 // Weight of a fresh march in the reconstructed history.
 const HISTORY_BLEND: f32 = 0.25;
 const BASE_HI: f32 = 0.91;
@@ -544,6 +563,60 @@ fn march(dir: vec3<f32>, steps: i32, jitter: f32, lt: Lighting) -> MarchOut {
     return out;
 }
 
+// The high sheet along `dir`: premultiplied radiance and transmittance, with its distance.
+fn cirrus(dir: vec3<f32>, lt: Lighting) -> MarchOut {
+    var out: MarchOut;
+    out.col = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    out.dist = 0.0;
+    let up = cl.cirrus.x - cl.cam.y;
+    if (dir.y < 0.02 || up <= 0.0) {
+        return out;
+    }
+    let t = up / dir.y;
+    let fade = 1.0 - smoothstep(CIRRUS_FADE_M.x, CIRRUS_FADE_M.y, t);
+    if (fade <= 0.0) {
+        return out;
+    }
+    let p = cl.cam.xz + dir.xz * t + cl.noise.zw * CIRRUS_DRIFT;
+    // Streaks lie along a fixed heading: turning them with the wind would spin the whole sky.
+    let q = vec2<f32>(0.93 * p.x + 0.37 * p.y, 0.93 * p.y - 0.37 * p.x);
+    let scale = 1.0 / cl.cirrus.zw;
+    // Broad fields first; they also bend the fibres into hooks.
+    let a = textureSampleLevel(shape_tex, samp_repeat, vec3<f32>(q.x * scale.x * 0.3, 0.37, q.y * scale.y * 0.16), 0.0);
+    let bend = (a.r - 0.6) * 0.35;
+    let b = textureSampleLevel(shape_tex, samp_repeat, vec3<f32>(q.x * scale.x, 0.71, q.y * scale.y + bend), 0.0);
+    let field = smoothstep(0.5, 0.85, a.r);
+    let fibre = smoothstep(0.42, 0.95, b.r);
+    let storm = cl.storm.z;
+    let depth = mix(cl.cirrus.y * field * (0.12 + 0.88 * fibre * fibre), NIMBO_DEPTH * (0.75 + 0.5 * a.r), storm);
+    // Seen at a slant the sheet is thicker (bounded: it is not flat for ever).
+    let opacity = (1.0 - exp(-depth / max(dir.y, 0.35))) * fade;
+    if (opacity <= 0.001) {
+        return out;
+    }
+    // Thin ice: single scattering with the forward glow around the sun plus an even share.
+    let sun = sun_transmittance(cl.cirrus.x * 0.001, cl.sun.y) * cl.tint.rgb * cl.sun.w;
+    let phase = 0.7 * hg(dot(dir, cl.sun.xyz), 0.6) + 0.045;
+    let light = (sun * phase + lt.sky) * mix(1.0, NIMBO_LIGHT, storm);
+    let grey = vec3<f32>(dot(light, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    let ap = aerial_at(dir, t);
+    out.col = vec4<f32>(mix(light, grey, 0.85 * storm) * (opacity * ap.a) + ap.rgb * opacity, 1.0 - opacity);
+    out.dist = t;
+    return out;
+}
+
+// The whole cloudy sky along `dir`: the cumulus of `march` with the cirrus behind them.
+fn march_sky(dir: vec3<f32>, steps: i32, jitter: f32) -> MarchOut {
+    let lt = lighting();
+    var m = march(dir, steps, jitter, lt);
+    if (m.col.a > 0.01) {
+        let c = cirrus(dir, lt);
+        m.dist = select(m.dist, c.dist, m.dist <= 0.0);
+        m.col = vec4<f32>(m.col.rgb + c.col.rgb * m.col.a, m.col.a * c.col.a);
+    }
+    return m;
+}
+
 // Interleaved gradient noise (Jimenez 2014), the per-pixel march offset.
 fn ign(p: vec2<f32>) -> f32 {
     return fract(52.9829189 * fract(dot(p, vec2<f32>(0.06711056, 0.00583715))));
@@ -581,7 +654,7 @@ fn cs_dome(@builtin(global_invocation_id) id: vec3<u32>) {
     var col = clear;
     var vis = 1.0;
     if (dir.y > 0.0) {
-        let m = march(dir, 24, 0.5, lighting());
+        let m = march_sky(dir, 24, 0.5);
         col = clear * m.col.a + m.col.rgb;
         vis = m.col.a;
     }
@@ -625,7 +698,7 @@ fn cs_march(@builtin(global_invocation_id) id: vec3<u32>) {
     m.dist = 0.0;
     if (cl.misc.z < 0.999) {
         let jitter = fract(ign(vec2<f32>(px)) + f32(k) * 0.618034);
-        m = march(dir, i32(cl.misc.w), jitter, lighting());
+        m = march_sky(dir, i32(cl.misc.w), jitter);
     }
     textureStore(march_out, vec2<i32>(id.xy), m.col);
     textureStore(march_dist_out, vec2<i32>(id.xy), vec4<f32>(m.dist, 0.0, 0.0, 1.0));
@@ -691,6 +764,21 @@ fn fs_composite(in: CompositeOut) -> @location(0) vec4<f32> {
     if (c.a >= 0.999) {
         return vec4<f32>(0.0, 0.0, 0.0, 1.0);
     }
+    var col = c.rgb;
+    if (cl.flash.w > 0.0) {
+        // A flash lights the deck from inside, brightest around the channel. It is added here, past
+        // the history, which would smear it over a quarter of a second. The light comes through
+        // the thin places between the billows of the cloud base.
+        let dir = ray_dir(in.ndc);
+        let glow = pow(max(dot(dir, cl.flash.xyz), 0.0), 12.0);
+        let p = (cl.cam.xz + dir.xz * (max(cl.layer.x - cl.cam.y, 100.0) / max(dir.y, 0.06)) + cl.noise.zw) * cl.noise.x;
+        let n = textureSampleLevel(shape_tex, samp_repeat, vec3<f32>(p.x * 0.9, 0.2, p.y * 0.9), 0.0);
+        let m = textureSampleLevel(shape_tex, samp_repeat, vec3<f32>(p.x * 2.3, 0.6, p.y * 2.3), 0.0);
+        let thin = smoothstep(0.35, 0.95, 0.6 * n.r + 0.4 * m.r);
+        // Towards the horizon the billows are too narrow to tell apart.
+        let billow = mix(0.6, 0.12 + 1.5 * thin, smoothstep(0.03, 0.2, dir.y));
+        col += FLASH_HAZE * ((1.0 - c.a) * cl.flash.w * billow * (0.45 + 1.6 * glow));
+    }
     let front = textureSampleLevel(hist_dist_in, samp_clamp, uv, 0.0).r;
     let d = textureLoad(scene_depth, vec2<i32>(in.pos.xy), 0);
     var vis = 1.0;
@@ -700,5 +788,5 @@ fn fs_composite(in: CompositeOut) -> @location(0) vec4<f32> {
         vis = smoothstep(0.85, 1.0, scene_m / max(front, 1.0));
     }
     vis *= 1.0 - cl.misc.z;
-    return vec4<f32>(c.rgb * vis, 1.0 - (1.0 - c.a) * vis);
+    return vec4<f32>(col * vis, 1.0 - (1.0 - c.a) * vis);
 }

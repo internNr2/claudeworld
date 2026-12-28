@@ -95,6 +95,8 @@ struct CloudUniform {
     misc: [f32; 4],
     storm: [f32; 4],
     tint: [f32; 4],
+    cirrus: [f32; 4],
+    flash: [f32; 4],
 }
 
 /// What the scene shaders need to sample the cloud shadow map (see `EnvUniform` in renderer.rs).
@@ -131,6 +133,8 @@ pub(crate) struct CloudFrame {
     pub aerial_far_m: f32,
     /// Storm strength 0..1 (rain, heavy snow): the deck closes, thickens and darkens.
     pub storm: f32,
+    /// Lightning: unit vector to the channel and the strength of the flash, 0..1.
+    pub flash: [f32; 4],
 }
 
 struct Stage {
@@ -452,6 +456,8 @@ impl CloudsGpu {
             label: Some("smooth clouds composite"),
             entries: &[
                 uniform_entry(),
+                tex_entry(3, D3),
+                sampler_entry(6),
                 sampler_entry(7),
                 tex_entry(16, D2),
                 tex_entry(17, D2),
@@ -672,6 +678,11 @@ impl CloudsGpu {
         &self.shadow_view
     }
 
+    /// World height of the cloud base, m.
+    pub(crate) fn base_m(&self) -> f32 {
+        self.weather.base_m
+    }
+
     /// Where the scene shaders find the cloud shadow map this frame.
     pub(crate) fn shadow_params(&self) -> ShadowParams {
         self.shadow_params
@@ -759,6 +770,8 @@ impl CloudsGpu {
                 &self.composite_bgl,
                 &[
                     entry(0, self.uniform.as_entire_binding()),
+                    entry(3, tv(&self.shape_view)),
+                    entry(6, wgpu::BindingResource::Sampler(&self.samp_repeat)),
                     entry(7, wgpu::BindingResource::Sampler(&self.samp_clamp)),
                     entry(16, tv(&hv[i])),
                     entry(17, tv(&hdv[i])),
@@ -880,8 +893,15 @@ impl CloudsGpu {
                 f.underwater,
                 MARCH_STEPS,
             ],
-            storm: [floor, STORM_GREY * storm, 0.0, 0.0],
+            storm: [floor, STORM_GREY * storm, storm, 0.0],
             tint: [f.sun_tint.x, f.sun_tint.y, f.sun_tint.z, 0.0],
+            cirrus: [
+                d.cirrus_altitude_m,
+                d.cirrus_optical_depth,
+                d.cirrus_length_m,
+                d.cirrus_width_m,
+            ],
+            flash: f.flash,
         };
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
     }
@@ -995,8 +1015,8 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_shader_layout() {
-        // 14 vec4 and one mat4x4.
-        assert_eq!(size_of::<CloudUniform>(), 14 * 16 + 64);
+        // 16 vec4 and one mat4x4.
+        assert_eq!(size_of::<CloudUniform>(), 16 * 16 + 64);
     }
 
     #[test]

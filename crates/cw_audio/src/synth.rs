@@ -117,11 +117,15 @@ pub enum SfxKind {
     ImpactSoft,
     /// A projectile clangs on metal.
     ImpactMetal,
+    /// Lightning strikes close by: a tearing crack, then the roll.
+    ThunderCrack,
+    /// Thunder from afar: a deep rolling boom.
+    ThunderRumble,
 }
 
 impl SfxKind {
     /// Every one-shot, in the order of the enum.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::StepSoft,
         Self::StepHard,
         Self::StepWood,
@@ -150,6 +154,8 @@ impl SfxKind {
         Self::ImpactRock,
         Self::ImpactSoft,
         Self::ImpactMetal,
+        Self::ThunderCrack,
+        Self::ThunderRumble,
     ];
 }
 
@@ -386,6 +392,22 @@ impl Mixer {
                 ..h
             };
             self.noise(grain, band_hz);
+        }
+    }
+
+    /// The roll of thunder from `from_s` to the end: `count` overlapping swells, one for each
+    /// farther stretch of the channel, ever softer.
+    fn roll(&mut self, from_s: f32, count: u16, gain: f32, band_hz: (f32, f32)) {
+        let span_s = 0.62 * self.out.len() as f32 / RATE - from_s;
+        for k in 0..count {
+            let share = f32::from(k) / f32::from(count);
+            let swell = Hit {
+                at_s: from_s + span_s * (share + 0.06 * self.rng.next_f32()),
+                rise_s: between(&mut self.rng, (0.05, 0.22)),
+                decay_s: between(&mut self.rng, (0.16, 0.42)),
+                gain: gain * (1.0 - 0.8 * share) * between(&mut self.rng, (0.45, 1.0)),
+            };
+            self.noise(swell, band_hz);
         }
     }
 
@@ -764,6 +786,20 @@ fn one_shot(kind: SfxKind) -> Vec<f32> {
             m.noise(hit(0.003, 1.5), (2_000.0, 13_000.0));
             m.grains(10, (0.01, 0.16), hit(0.002, 0.35), (4_000.0, 12_000.0));
         }
+        SfxKind::ThunderCrack => {
+            m = new(5.0);
+            // The nearest part of the channel tears the air, its branches crackle after it.
+            m.noise(hit(0.02, 5.0).rise(0.0005), (700.0, 12_000.0));
+            m.grains(26, (0.0, 0.34), hit(0.012, 2.6), (900.0, 9_000.0));
+            m.noise(hit(0.09, 3.5).at(0.01), (90.0, 1_800.0));
+            m.tone(hit(0.22, 1.3).at(0.02).rise(0.006), (75.0, 32.0));
+            m.roll(0.15, 9, 5.0, (28.0, 190.0));
+        }
+        SfxKind::ThunderRumble => {
+            m = new(6.5);
+            m.noise(hit(0.4, 5.0).rise(0.12), (28.0, 220.0));
+            m.roll(0.3, 13, 6.5, (24.0, 130.0));
+        }
     }
     m.finish()
 }
@@ -780,6 +816,9 @@ mod tests {
         SfxKind::OwlHoot,
         SfxKind::CaveDrip,
     ];
+
+    /// The sounds that roll on for seconds.
+    const THUNDER: [SfxKind; 2] = [SfxKind::ThunderCrack, SfxKind::ThunderRumble];
 
     /// The power of `s` at `hz` (Goertzel), relative to a full-scale sine there.
     fn power_at(s: &[f32], hz: f32) -> f64 {
@@ -868,6 +907,30 @@ mod tests {
         assert!(first.is_some_and(|i| i < samples(0.02)), "{first:?}");
     }
 
+    #[test]
+    fn near_thunder_cracks_and_far_thunder_rolls() {
+        let bank = SoundBank::generate();
+        for k in THUNDER {
+            let s = bank.sfx(k);
+            assert!(s.iter().all(|x| x.is_finite()), "{k:?}");
+            let peak = s.iter().fold(0.0f32, |p, x| p.max(x.abs()));
+            assert!((peak - PEAK).abs() < 0.02, "{k:?} peaks at {peak}");
+            assert!(rms(s) > 0.02, "{k:?} is heard");
+            // It rolls on: still there after two seconds, and softer at the end.
+            let at = |t: f32| rms(&s[samples(t)..samples(t + 0.8)]);
+            assert!(at(2.0) > 0.01, "{k:?}: {}", at(2.0));
+            assert!(at(4.1) < 0.6 * rms(&s[..samples(0.8)]), "{k:?}");
+        }
+        let (near, far) = (THUNDER[0], THUNDER[1]);
+        let start = |k| &bank.sfx(k)[..samples(0.3)];
+        let bright = |k| share_within(start(k), 1_000.0, 12_000.0);
+        assert!(bright(near) > 0.3, "{}", bright(near));
+        assert!(bright(far) < 0.02, "{}", bright(far));
+        // The crack comes at once.
+        let first = bank.sfx(near).iter().position(|x| x.abs() > 0.5 * PEAK);
+        assert!(first.is_some_and(|i| i < samples(0.05)), "{first:?}");
+    }
+
     fn rms(s: &[f32]) -> f32 {
         (s.iter().map(|x| x * x).sum::<f32>() / s.len() as f32).sqrt()
     }
@@ -883,7 +946,11 @@ mod tests {
         let bank = SoundBank::generate();
         let beds = BedKind::ALL.map(|k| (format!("{k:?}"), bank.bed(k), (2.0, 9.0)));
         let sfx = SfxKind::ALL.map(|k| {
-            let longest = if CALLS.contains(&k) { 3.0 } else { 0.6 };
+            let longest = match k {
+                k if THUNDER.contains(&k) => 7.0,
+                k if CALLS.contains(&k) => 3.0,
+                _ => 0.6,
+            };
             (format!("{k:?}"), bank.sfx(k), (0.06, longest))
         });
         for (name, s, (shortest, longest)) in beds.into_iter().chain(sfx) {
