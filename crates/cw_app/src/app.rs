@@ -302,6 +302,8 @@ struct Game {
     workbench: Option<crate::workbench::WorkbenchTool>,
     /// The player lantern, the workbench lamp and the demo lanterns.
     night_lights: crate::night_lights::NightLights,
+    /// The minimap (`None`: the test scene and the lab have no world plan).
+    minimap: Option<crate::minimap::Minimap>,
     /// Compiled micro-components placed in the world (R8 Stage 1).
     micro: crate::micro_world::MicroWorldTool,
     /// The in-world sculpting workspace (`Z`).
@@ -697,6 +699,8 @@ const FPS_CAP_KEY: &str = "fps_cap";
 /// `--set` key: with `--screenshot`, 1 renders every frame offscreen and saves the composed
 /// frame with the egui windows instead of the bare 3D image.
 const SHOT_UI_KEY: &str = "shot_ui";
+/// `--set debug_ui=0|1`: whether the debug panel is open at the start (F3 toggles it).
+const DEBUG_UI_KEY: &str = "debug_ui";
 
 /// Frame cap of interactive play when `fps_cap` is not given. The app sleeps before a frame
 /// instead of blocking in the surface acquire: while the main thread waits there (about 9 ms a
@@ -804,7 +808,7 @@ pub fn run(opts: Options) -> Result<()> {
         demo_done: false,
         controls_open: false,
         pack_open: false,
-        debug_open: None,
+        debug_open: sim_hydro::override_value(&opts_overrides, DEBUG_UI_KEY).map(|v| v > 0.5),
         resume_requested: false,
         quit_requested: false,
         recent_gpu: std::collections::VecDeque::new(),
@@ -990,6 +994,8 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || key == sim_granular::DEMO_KEY
             || key == FPS_CAP_KEY
             || key == SHOT_UI_KEY
+            || key == DEBUG_UI_KEY
+            || key == crate::minimap::MODE_KEY
             || key == SIM_THREAD_KEY
             || key == crate::gpu_bench::DUMP_KEY
             || key == SIM_GPU_DEFER_KEY
@@ -1132,6 +1138,7 @@ impl Game {
             );
         }
         if let Some(smooth) = renderer.smooth_mut() {
+            smooth.set_open_sea(world::open_sea_level_m(&setup.plan));
             smooth.set_far_surface_sampler(Some(Arc::new(world::GeneratorSurface(
                 setup.source.clone(),
             ))));
@@ -1507,6 +1514,7 @@ impl Game {
             lab: None,
             workbench: Some(world_workbench),
             night_lights: crate::night_lights::NightLights::new(&opts.overrides, None, None),
+            minimap: Some(crate::minimap::Minimap::new(&setup.plan, &opts.overrides)),
             micro: world_micro,
             sculpt: world_sculpt,
             wiring: world_wiring,
@@ -1813,6 +1821,7 @@ impl Game {
             session: None,
             workbench,
             night_lights,
+            minimap: None,
             micro: scene_micro,
             sculpt,
             wiring,
@@ -3303,6 +3312,10 @@ impl App {
                 if let Some(line) = game.prompt.line(machine, hands, fire.as_deref()) {
                     cw_ui::crosshair_prompt(&ctx, &line);
                 }
+                // The panel of the aimed machine has the corner while the pack is open.
+                if let Some(minimap) = game.minimap.as_mut().filter(|_| !pack) {
+                    minimap.ui(&ctx, &game.camera);
+                }
                 if self.controls_open {
                     let mut sound = game.audio.settings();
                     controls = cw_ui::controls_card(&ctx, &mut sound);
@@ -4326,6 +4339,11 @@ impl App {
             KeyCode::F3 => {
                 let open = self.game.as_ref().is_some_and(Game::opens_debug);
                 self.debug_open = Some(!self.debug_open.unwrap_or(open));
+            }
+            crate::minimap::MINIMAP_KEY => {
+                if let Some(minimap) = self.game.as_mut().and_then(|g| g.minimap.as_mut()) {
+                    minimap.cycle();
+                }
             }
             KeyCode::Tab if self.pack_open => self.set_grab(true),
             KeyCode::Tab => {

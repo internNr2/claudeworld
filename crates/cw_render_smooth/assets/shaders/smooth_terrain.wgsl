@@ -148,7 +148,8 @@ struct Env {
     season: vec4<f32>,
     // `wind` as the previous frame was drawn with.
     wind_prev: vec4<f32>,
-    // World height (m) the water levels of the hydro surface texture count from.
+    // x = world height (m) the water levels of the hydro surface texture count from, y = height (m)
+    // of the camera above the open sea (0: under it, or no sea).
     water: vec4<f32>,
     // Lightning (lightning.rs): camera-relative position (m) of the brightest part of the channel,
     // strength of the flash (0 without a strike .. 1).
@@ -622,46 +623,120 @@ fn finish(linear_col: vec3<f32>) -> vec4<f32> {
     return vec4<f32>(clamp(linear_col, vec3<f32>(0.0), vec3<f32>(60000.0)), 1.0);
 }
 
-// ---- sky pass ----
+// ---- the open sea ----
 
-struct SkyOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) ndc: vec2<f32>,
+// Ratio of the irradiance reflectance of a deep water body to b_b / (a + b_b) (Gordon et al.
+// 1975; Morel and Prieur 1977).
+const W_GORDON_F: f32 = 0.33;
+// Reflectance of water seen from straight above.
+const W_F0: f32 = 0.02;
+// Longest distance (m) the open sea is followed to.
+const SEA_FAR_M: f32 = 1.0e6;
+
+// A storm greys the sky `col` behind the clouds, most towards the horizon where the cloud march
+// does not reach (weather.rs).
+fn storm_sky(col: vec3<f32>, dir: vec3<f32>) -> vec3<f32> {
+    let storm = max(env.weather.x, 0.8 * env.weather.y);
+    if (storm <= 0.0) {
+        return col;
+    }
+    let k = storm * mix(0.8, 0.5, smoothstep(0.0, 0.6, dir.y));
+    return mix(col, vec3<f32>(luma(col) * 0.8), k) + flash_haze(dir) * k;
 }
 
+// The sea beyond the edge of the world at `rel`, where the view ray `dir` meets it: the deep, far
+// limit of `fs_water` (no ripples, no bed, no stars mirrored), behind the same haze. Past the last
+// haze froxel the haze goes on thickening, until the horizon has the colour of the sky above it.
+fn open_sea(dir: vec3<f32>, rel: vec3<f32>) -> vec3<f32> {
+    let sun = frame.sun.xyz;
+    var vis = 0.0;
+    if (sun.y > 0.0) {
+        vis = cloud_sun_shadow(rel);
+    }
+    let sun_c = sun_color();
+    let down_light = sun_c * (max(sun.y, 0.0) * frame.sun.w * vis) + sky_irr_up();
+    let bb = env.w_scatter.rgb * env.w_absorb.w;
+    let body = W_GORDON_F * bb / max(env.w_absorb.rgb + bb, vec3<f32>(1.0e-6)) * down_light;
+    let m = 1.0 + dir.y;
+    let fres = W_F0 + (1.0 - W_F0) * m * m * m * m * m;
+    let r = normalize(vec3<f32>(dir.x, max(-dir.y, 0.02), dir.z));
+    let mirrored = sky_lut(r);
+    let glint = sun_c * (vis * clamp(frame.sun.w, 0.0, 1.0) * pow(max(dot(r, sun), 0.0), 800.0) * 4.0);
+    let refl = mirrored.rgb + flash_haze(r) * (1.0 - mirrored.a) + glint;
+    let ap = aerial(rel);
+    let near = mix(body, refl, fres) * ap.a + ap.rgb;
+    let beyond = length(rel) / AP_FAR_M - 1.0;
+    if (beyond <= 0.0) {
+        return near;
+    }
+    let up = vec3<f32>(dir.x, 1.0e-3, dir.z);
+    let haze = storm_sky(textureSampleLevel(sky_clear, atmos_sampler, sky_uv(up), 0.0).rgb, up);
+    return mix(haze, near, pow(clamp(ap.a, 1.0e-3, 1.0), beyond));
+}
+
+// ---- sky pass ----
+
 // The sky is drawn after everything opaque at the far plane (depth 0, reverse-Z), so that only the
-// pixels nothing covers are shaded.
+// pixels nothing covers are shaded. Vertices 0 to 2 cover the screen, 3 to 14 the half of the
+// view directions above the horizon and 15 to 26 the half below it, which is the open sea's where
+// there is one (`fs_open_sea`). The halves are pyramids at infinity that share the horizon.
 @vertex
-fn vs_sky(@builtin(vertex_index) i: u32) -> SkyOut {
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    let ndc = p * 2.0 - 1.0;
-    return SkyOut(vec4<f32>(ndc, 0.0, 1.0), ndc);
+fn vs_sky(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    if (i < 3u) {
+        let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+        return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    }
+    let k = i - 3u;
+    var dir = vec3<f32>(0.0, select(1.0, -1.0, k >= 12u), 0.0);
+    if (k % 3u != 0u) {
+        let corner = ((k / 3u) + (k % 3u)) % 4u;
+        dir = vec3<f32>(select(-1.0, 1.0, corner == 0u || corner == 3u), 0.0, select(-1.0, 1.0, corner < 2u));
+    }
+    let clip = frame.view_proj * vec4<f32>(dir, 0.0);
+    return vec4<f32>(clip.xy, 0.0, clip.w);
+}
+
+// Unjittered NDC of the fragment at `frag` (framebuffer position), and its view direction.
+fn sky_ndc(frag: vec4<f32>) -> vec2<f32> {
+    let size = frame.jitter.zw;
+    return vec2<f32>(frag.x / size.x * 2.0 - 1.0, 1.0 - frag.y / size.y * 2.0) - frame.jitter.xy;
+}
+
+fn sky_dir(ndc: vec2<f32>) -> vec3<f32> {
+    let tan_y = frame.cam_fwd.w;
+    return normalize(frame.cam_fwd.xyz
+        + frame.cam_right.xyz * (ndc.x * tan_y * frame.cam_right.w)
+        + frame.cam_up.xyz * (ndc.y * tan_y));
 }
 
 @fragment
-fn fs_sky(in: SkyOut) -> Opaque {
-    g_frag_xy = in.pos.xy;
-    // The unjittered view direction of this sample.
-    let ndc = in.ndc - frame.jitter.xy;
-    let tan_y = frame.cam_fwd.w;
-    let dir = normalize(frame.cam_fwd.xyz
-        + frame.cam_right.xyz * (ndc.x * tan_y * frame.cam_right.w)
-        + frame.cam_up.xyz * (ndc.y * tan_y));
+fn fs_sky(@builtin(position) pos: vec4<f32>) -> Opaque {
+    g_frag_xy = pos.xy;
+    let ndc = sky_ndc(pos);
+    let dir = sky_dir(ndc);
     // The sky is at infinity: only the camera rotation moves it.
     let prev = frame.prev_view_proj * vec4<f32>(dir, 0.0);
     let vel = ndc - prev.xy / prev.w;
     if (frame.misc.x != 0u) {
         return make_flat(vec3<f32>(0.02), vec3<f32>(0.0, 1.0, 0.0), vel);
     }
-    var col = sky_crisp(dir);
-    // A storm greys the sky behind the clouds, most towards the horizon where the cloud march
-    // does not reach (weather.rs).
-    let storm = max(env.weather.x, 0.8 * env.weather.y);
-    if (storm > 0.0) {
-        let k = storm * mix(0.8, 0.5, smoothstep(0.0, 0.6, dir.y));
-        col = mix(col, vec3<f32>(luma(col) * 0.8), k) + flash_haze(dir) * k;
-    }
+    let col = storm_sky(sky_crisp(dir), dir);
     return make_flat(apply_underwater(col, dir * 400.0), vec3<f32>(0.0, 1.0, 0.0), vel);
+}
+
+// The open sea below the horizon (a pipeline of its own, which spares the sky its registers). Only
+// drawn while the camera is above the sea.
+@fragment
+fn fs_open_sea(@builtin(position) pos: vec4<f32>) -> Opaque {
+    let ndc = sky_ndc(pos);
+    let dir = sky_dir(ndc);
+    let rel = dir * min(env.water.y / max(-dir.y, 1.0e-9), SEA_FAR_M);
+    let prev = frame.prev_view_proj * vec4<f32>(rel, 1.0);
+    let vel = ndc - prev.xy / prev.w;
+    if (frame.misc.x != 0u) {
+        return make_flat(vec3<f32>(0.02), vec3<f32>(0.0, 1.0, 0.0), vel);
+    }
+    return make_flat(apply_underwater(open_sea(dir, rel), rel), vec3<f32>(0.0, 1.0, 0.0), vel);
 }
 
 // ---- noise ----

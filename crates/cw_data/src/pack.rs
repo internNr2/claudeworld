@@ -39,6 +39,9 @@ pub struct PackManifest {
     pub display_name: String,
     /// What the pack changes, in a sentence or two.
     pub description: String,
+    /// Who made the [map](crate::map) of the pack; shown below it unless empty.
+    #[serde(default)]
+    pub map_credit: String,
 }
 
 impl PackManifest {
@@ -367,7 +370,10 @@ mod tests {
     fn the_tuscany_pack_has_real_terrain_real_ruins_and_guards() {
         let root = crate::assets_dir().join("../packs/tuscany_2100");
         let pack = DataPack::open(Some(&root)).expect("pack");
-        assert_eq!(pack.manifest().expect("manifest").name, "tuscany_2100");
+        let manifest = pack.manifest().expect("manifest");
+        assert_eq!(manifest.name, "tuscany_2100");
+        assert!(pack.resolve(crate::MAP_FILE).is_file());
+        assert!(manifest.map_credit.contains("OpenStreetMap"));
         assert_eq!(pack.unused_files().expect("files"), Vec::<PathBuf>::new());
         let dem = crate::DemRaster::load_file(&pack.resolve(crate::TERRAIN_DEM_FILE)).expect("dem");
         assert_eq!(dem.spec.size_m, (4000.0, 4000.0));

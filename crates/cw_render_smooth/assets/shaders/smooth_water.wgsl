@@ -36,15 +36,11 @@ struct WaterDraw {
 @group(1) @binding(3) var hdr_samp: sampler;
 
 const NEAR_M: f32 = 0.1;
-// Ratio of the irradiance reflectance of a deep water body to b_b / (a + b_b) (Gordon et al.
-// 1975; Morel and Prieur 1977).
-const W_GORDON_F: f32 = 0.33;
 // Backscattered share of the scattering of mineral sediment (Babin et al. 2003: 0.01 to 0.03).
 const W_SED_BACKSCATTER: f32 = 0.02;
 // Mean cosine of the downwelling light under the surface (the diffuse attenuation is
 // (a + b_b) / mu_d; Kirk 1994).
 const W_MU_DOWN: f32 = 0.8;
-const W_F0: f32 = 0.02;
 const W_FOAM_ALBEDO: vec3<f32> = vec3<f32>(0.85, 0.87, 0.90);
 // Longest path (m) followed through water; deeper water is opaque for all practical purposes.
 const W_MAX_PATH_M: f32 = 8.0;

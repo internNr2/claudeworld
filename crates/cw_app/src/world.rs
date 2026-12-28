@@ -190,6 +190,22 @@ pub fn far_terrain(setup: &WorldSetup) -> FarTerrainData {
     }
 }
 
+/// The level of the sea if it reaches the edge of the world, and so goes on beyond it.
+pub fn open_sea_level_m(plan: &WorldPlan) -> Option<f32> {
+    let sea_m = plan.config().sea_level_m;
+    let (ground, water) = (plan.height_grid(), plan.water_grid());
+    reaches_the_edge(plan.cells(), |i, j| {
+        // Lakes and rivers at the edge lie higher.
+        ground.at(i, j) < sea_m && (water.at(i, j) - sea_m).abs() < 0.5
+    })
+    .then_some(sea_m)
+}
+
+/// Whether any of the cells along the four edges of a `(w, h)` map is `wet`.
+fn reaches_the_edge((w, h): (usize, usize), wet: impl Fn(usize, usize) -> bool) -> bool {
+    (0..w).any(|i| wet(i, 0) || wet(i, h - 1)) || (0..h).any(|j| wet(0, j) || wet(w - 1, j))
+}
+
 /// The chunk generator's ground surface (plan height, cliff terraces and detail), which the
 /// smooth renderer's finest far ring follows so the distant silhouette matches the voxels.
 pub struct GeneratorSurface(pub Arc<PlanChunkSource>);
@@ -416,6 +432,15 @@ mod tests {
         let third = open_or_create(&dir.0, None, &registry, small_config()).expect("third");
         assert!(third.plan_generated, "the stale cache must be replaced");
         assert_eq!(third.plan.content_hash(), hash);
+    }
+
+    #[test]
+    fn the_sea_goes_on_only_where_it_reaches_the_edge() {
+        let size = (8, 5);
+        assert!(!reaches_the_edge(size, |i, j| i == 3 && j == 2));
+        for at in [(3, 0), (3, 4), (0, 2), (7, 2)] {
+            assert!(reaches_the_edge(size, |i, j| (i, j) == at), "{at:?}");
+        }
     }
 
     #[test]

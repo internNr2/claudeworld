@@ -35,6 +35,7 @@ mod mech_demo;
 mod micro_sculpt;
 mod micro_wiring;
 mod micro_world;
+mod minimap;
 mod nature;
 mod needs_world;
 mod night_lights;
@@ -144,6 +145,9 @@ claudeworld [options]
                              O works its vent, J at two machines links or parts them; saved in
                              <world>/machines.ron; industry_off=1; industry_world_demo=1 builds a bloomery, a
                              boiler and a turbine that lights a micro-lamp ahead of the camera
+                             minimap=0|1|2 starts with the minimap hidden, near (default) or of the whole world
+                             (F2 cycles)
+                             debug_ui=0|1 starts with the debug panel closed or open (F3)
                              shot_ui=1 keeps the HUD in a --screenshot; hud_demo=1 puts a worn sculpted axe and
                              some materials into the player's hands; hearth_demo=1 builds a hut with a burning
                              furnace around the camera and puts raw food into the pack (2: a hut of wood,
