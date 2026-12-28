@@ -3,9 +3,13 @@
 //! every port. Built on the CPU each frame as a few hundred quads and lines, drawn over the lit
 //! frame and depth tested against it; the terminals also shine through what covers them.
 //! Without an overlay nothing is built, uploaded or drawn.
+//!
+//! The ghost of a building piece ([`PieceGhost`], R18 stage 2) is drawn by the same pass: the
+//! faces of its voxels as translucent quads with the silhouette as lines.
 
 use super::srgb_to_linear;
 use crate::trees::Bucket;
+use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::glam::{DVec3, Quat, Vec3};
 use std::collections::BTreeSet;
 
@@ -49,6 +53,22 @@ pub struct SculptOverlay {
     /// Terminal cells of every port, in port order.
     pub terminals: Vec<Vec<SculptCell>>,
 }
+
+/// A building piece that is not there yet, drawn translucent where it would stand.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PieceGhost {
+    /// Minimum corner of its box, world metres.
+    pub min_m: DVec3,
+    /// Its world voxels, counted from that corner.
+    pub cells: BTreeSet<SculptCell>,
+    /// Display colour (sRGB).
+    pub color_srgb: [u8; 3],
+}
+
+/// Opacity of the faces and the lines of a ghost, and the width of the lines.
+const GHOST_FILL: f32 = 0.3;
+const GHOST_LINE: f32 = 0.95;
+const GHOST_LINE_PX: f32 = 2.0;
 
 /// One quad (`width_px == 0`) or line of the pass (`SculptIn` of `smooth_sculpt.wgsl`).
 #[repr(C)]
@@ -94,6 +114,16 @@ impl Space {
         }
     }
 
+    /// World voxels counted from the corner `min_m`.
+    fn of_voxels(min_m: DVec3, cam: DVec3) -> Self {
+        let rel = (min_m - cam).as_vec3();
+        Self {
+            origin: rel,
+            axes: [Vec3::X, Vec3::Y, Vec3::Z].map(|a| a * VOXEL_SIZE_M),
+            eye: -rel / VOXEL_SIZE_M,
+        }
+    }
+
     fn dir(&self, v: Vec3) -> Vec3 {
         self.axes[0] * v.x + self.axes[1] * v.y + self.axes[2] * v.z
     }
@@ -128,8 +158,14 @@ struct ShellStyle {
 /// The faces of `cells` that look at the eye, and the outline around them (no lines between
 /// neighbouring cells of the set).
 fn shell(space: &Space, cells: &BTreeSet<SculptCell>, style: ShellStyle, out: &mut Vec<Guide>) {
+    let n = usize::from(DIM);
+    let index = |p: [usize; 3]| (p[1] * n + p[2]) * n + p[0];
+    let mut filled = vec![false; n * n * n];
+    for c in cells.iter().filter(|c| c.iter().all(|&v| v < DIM)) {
+        filled[index(c.map(usize::from))] = true;
+    }
     let inside = |p: [i32; 3]| {
-        p.iter().all(|v| (0..i32::from(DIM)).contains(v)) && cells.contains(&p.map(|v| v as u8))
+        p.iter().all(|v| (0..i32::from(DIM)).contains(v)) && filled[index(p.map(|v| v as usize))]
     };
     for c in cells {
         let at = c.map(i32::from);
@@ -249,6 +285,17 @@ fn build(overlay: Option<&SculptOverlay>, cam: DVec3) -> Guides {
     g
 }
 
+/// The faces and the silhouette of `ghost` seen from `cam`.
+fn build_ghost(ghost: &PieceGhost, cam: DVec3, out: &mut Vec<Guide>) {
+    let style = ShellStyle {
+        fill: (ghost.color_srgb, GHOST_FILL),
+        outline: (ghost.color_srgb, GHOST_LINE),
+        width_px: GHOST_LINE_PX,
+    };
+    let space = Space::of_voxels(ghost.min_m, cam);
+    shell(&space, &ghost.cells, style, out);
+}
+
 /// WGSL of the pass.
 fn overlay_wgsl(terrain: &str) -> String {
     format!("{terrain}\n{SCULPT_WGSL}")
@@ -257,6 +304,7 @@ fn overlay_wgsl(terrain: &str) -> String {
 /// The pass.
 pub(crate) struct SculptOverlayGpu {
     overlay: Option<SculptOverlay>,
+    ghost: Option<PieceGhost>,
     guides: Bucket,
     /// Instances of the depth-tested draw; the rest shine through.
     tested: u32,
@@ -366,6 +414,7 @@ impl SculptOverlayGpu {
         };
         Self {
             overlay: None,
+            ghost: None,
             guides: Bucket::default(),
             tested: 0,
             exposure_bind: device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -386,9 +435,14 @@ impl SculptOverlayGpu {
         self.overlay = overlay;
     }
 
+    /// Replaces the ghost of the next frames.
+    pub(crate) fn set_ghost(&mut self, ghost: Option<PieceGhost>) {
+        self.ghost = ghost;
+    }
+
     /// Whether there is anything to draw.
     pub(crate) fn active(&self) -> bool {
-        self.overlay.is_some()
+        self.overlay.is_some() || self.ghost.is_some()
     }
 
     /// Builds and uploads this frame's guides (nothing at all without an overlay).
@@ -397,6 +451,9 @@ impl SculptOverlayGpu {
             return;
         }
         let mut g = build(self.overlay.as_ref(), cam);
+        if let Some(ghost) = &self.ghost {
+            build_ghost(ghost, cam, &mut g.tested);
+        }
         self.tested = g.tested.len() as u32;
         g.tested.append(&mut g.through);
         self.guides.upload_bytes(
@@ -486,6 +543,29 @@ mod tests {
         let high = SculptHighlight::Carve([16, 9, 16]);
         let g = build(Some(&overlay(Some(high))), EYE);
         assert_eq!(g.tested.len() - bare, 16);
+    }
+
+    #[test]
+    fn a_ghost_piece_has_one_silhouette_and_no_lines_between_its_voxels() {
+        let ghost = PieceGhost {
+            min_m: DVec3::new(100.0, 12.0, -40.0),
+            cells: (0..20u8)
+                .flat_map(|x| (0..20).flat_map(move |y| (0..3).map(move |z| [x, y, z])))
+                .collect(),
+            color_srgb: [60, 255, 200],
+        };
+        let mut out = Vec::new();
+        // In front of the middle of the wall one sees its front alone.
+        build_ghost(&ghost, DVec3::new(101.0, 13.0, -45.0), &mut out);
+        let faces = out.iter().filter(|g| g.width_px == 0.0).count();
+        assert_eq!((faces, out.len() - faces), (20 * 20, 4 * 20));
+        let first = Vec3::from_array(out[0].origin);
+        assert!((first - Vec3::new(-1.0, -1.0, 5.0)).length() < 1e-4);
+        out.clear();
+        // From the front, right and above: three sides.
+        build_ghost(&ghost, DVec3::new(104.0, 16.0, -45.0), &mut out);
+        let faces = out.iter().filter(|g| g.width_px == 0.0).count();
+        assert_eq!(faces, 20 * 20 + 2 * 20 * 3);
     }
 
     #[test]

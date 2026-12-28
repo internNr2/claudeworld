@@ -3,6 +3,7 @@
 //! ([`pack`]) can replace any of the files.
 
 pub mod animal;
+pub mod building;
 pub mod clouds;
 pub mod dem;
 pub mod error;
@@ -27,6 +28,10 @@ pub mod tools;
 pub use animal::{
     AnimalBody, AnimalId, AnimalRegistry, AnimalSpecies, AnimalsError, AnimalsFile, Diet, GaitKind,
     QuadrupedAnatomy,
+};
+pub use building::{
+    BuildingPieceDef, BuildingPieceRegistry, BuildingPiecesError, MAX_PIECE_VOXELS, PieceShape,
+    QUARTER_TURNS, piece_voxels,
 };
 pub use clouds::CloudsData;
 pub use dem::{DemError, DemRaster, MAX_DEM_DETAIL_M, TERRAIN_DEM_FILE, TerrainDem};

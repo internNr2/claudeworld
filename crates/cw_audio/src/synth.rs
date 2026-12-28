@@ -95,6 +95,8 @@ pub enum SfxKind {
     ToolBreak,
     /// A machine is set down.
     MachinePlace,
+    /// A building piece settles into its place.
+    PiecePlace,
     /// Food hisses on a fire.
     Sizzle,
     /// A woodland bird sings a falling phrase.
@@ -125,7 +127,7 @@ pub enum SfxKind {
 
 impl SfxKind {
     /// Every one-shot, in the order of the enum.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::StepSoft,
         Self::StepHard,
         Self::StepWood,
@@ -143,6 +145,7 @@ impl SfxKind {
         Self::FusePop,
         Self::ToolBreak,
         Self::MachinePlace,
+        Self::PiecePlace,
         Self::Sizzle,
         Self::BirdChirpA,
         Self::BirdChirpB,
@@ -660,6 +663,14 @@ fn one_shot(kind: SfxKind) -> Vec<f32> {
             m.tone(hit(0.08, 1.4).rise(0.004), (85.0, 42.0));
             m.noise(hit(0.03, 1.2), (80.0, 900.0));
             m.ring(hit(0.05, 0.2), 410.0, &[1.0, 1.7, 2.9]);
+        }
+        SfxKind::PiecePlace => {
+            m = new(0.34);
+            // Block on block: a dry knock over a short thump, and a little grit.
+            m.tone(hit(0.045, 1.1).rise(0.002), (135.0, 70.0));
+            m.ring(hit(0.03, 0.45), 640.0, &[1.0, 1.83, 2.9]);
+            m.noise(hit(0.009, 1.2), (500.0, 5_500.0));
+            m.grains(10, (0.05, 0.22), hit(0.005, 0.3), (1_200.0, 5_000.0));
         }
         SfxKind::Sizzle => {
             m = new(0.6);

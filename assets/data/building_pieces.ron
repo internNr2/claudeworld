@@ -1,0 +1,65 @@
+// Pieces of the modular building tool. Lengths are in voxels of 10 cm: size (width x, height y,
+// depth z) before the piece is turned. The tool moves a piece on a grid of `snap_voxels` and turns
+// it by quarter turns within a square slot: its longer side, rounded up to the grid. A thin piece
+// lies at one edge of its slot, so the four turns of a wall are the four edges of a floor slab, and
+// the four turns of a pillar its corners.
+//
+// Shapes:
+//   Box                                            filled
+//   Opening(min_voxels: (x, y), size_voxels: (w, h))  a wall with a hole right through it
+//   Stairs(steps: n, thickness_voxels: t)          climbs towards +z; the flight is t thick
+//   Slope(thickness_voxels: t)                     a 45 degree pitch that rises towards +z
+(
+    pieces: [
+        (
+            name: "wall",
+            display_name: "Wall",
+            size_voxels: (20, 20, 3),
+            snap_voxels: 5,
+            shape: Box,
+        ),
+        (
+            name: "doorway",
+            display_name: "Doorway",
+            size_voxels: (20, 20, 3),
+            snap_voxels: 5,
+            shape: Opening(min_voxels: (5, 0), size_voxels: (10, 18)),
+        ),
+        (
+            name: "window_wall",
+            display_name: "Window wall",
+            size_voxels: (20, 20, 3),
+            snap_voxels: 5,
+            shape: Opening(min_voxels: (5, 9), size_voxels: (10, 8)),
+        ),
+        (
+            name: "floor_slab",
+            display_name: "Floor slab",
+            size_voxels: (20, 2, 20),
+            snap_voxels: 5,
+            shape: Box,
+        ),
+        (
+            name: "pillar",
+            display_name: "Pillar",
+            size_voxels: (3, 20, 3),
+            snap_voxels: 5,
+            shape: Box,
+        ),
+        // Steps of 0.2 m, below the 0.3 m a body steps up.
+        (
+            name: "stairs",
+            display_name: "Stairs",
+            size_voxels: (12, 20, 20),
+            snap_voxels: 5,
+            shape: Stairs(steps: 10, thickness_voxels: 5),
+        ),
+        (
+            name: "roof_slope",
+            display_name: "Roof slope",
+            size_voxels: (20, 20, 20),
+            snap_voxels: 5,
+            shape: Slope(thickness_voxels: 3),
+        ),
+    ],
+)

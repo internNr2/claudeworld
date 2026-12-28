@@ -11,6 +11,8 @@ const MARGIN_PT: f32 = 14.0;
 const BAR_PT: Vec2 = Vec2::new(120.0, 7.0);
 /// Edge of a material slot, points.
 const SLOT_PT: f32 = 24.0;
+/// Height kept free for the tool and the materials of the walking player, points.
+const HANDS_PT: f32 = 78.0;
 /// The air bar shows below this share.
 const AIR_SHOWN_BELOW: f32 = 0.95;
 /// A bar turns red below this share.
@@ -220,6 +222,10 @@ pub const CONTROLS: [(&str, &[(&str, &str)]); 4] = [
     (
         "Build",
         &[
+            ("Y", "Build Mode: walls, floors, stairs, roofs"),
+            ("  Shift+Y [ ]", "Other piece (or the mouse wheel)"),
+            ("  R", "Turn the piece by 90 degrees"),
+            ("  Right click", "Stamp the piece"),
             ("Z", "3D sculpt tools and devices"),
             ("K", "Wire devices (Shift+K unwire)"),
             ("U", "Flip a switch"),
@@ -240,6 +246,53 @@ pub const CONTROLS: [(&str, &[(&str, &str)]); 4] = [
         ],
     ),
 ];
+
+/// What the strip of Build Mode shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BuildStripData<'a> {
+    /// Name of the piece.
+    pub piece: &'a str,
+    /// Name of the material and mass of the piece there, kg.
+    pub price: Option<(&'a str, f64)>,
+    /// Why it cannot be stamped.
+    pub refused: Option<&'a str>,
+    /// Leave room for the hands of the walking player below.
+    pub above_hands: bool,
+}
+
+/// The strip of Build Mode at the bottom of the screen: the piece, its price or what is in the
+/// way, and the keys.
+pub fn build_strip(ctx: &Context, data: &BuildStripData<'_>) {
+    let up = MARGIN_PT + if data.above_hands { HANDS_PT } else { 0.0 };
+    let offset = Vec2::new(0.0, -up);
+    panel(ctx, "build_strip", Align2::CENTER_BOTTOM, offset, |ui| {
+        ui.horizontal(|ui| {
+            let piece = match data.price {
+                Some((material, kg)) => {
+                    format!(
+                        "Build: {} ({}, {kg:.0} kg)",
+                        data.piece,
+                        material.to_lowercase()
+                    )
+                }
+                None => format!("Build: {}", data.piece),
+            };
+            ui.add(egui::Label::new(RichText::new(piece).strong()).extend());
+            if let Some(why) = data.refused {
+                ui.add(egui::Label::new(RichText::new(why).color(RED).strong()).extend());
+            }
+            for keys in [
+                "[R] Rotate",
+                "[Scroll / Shift+Y] Piece",
+                "[RMB] Stamp",
+                "[Y] Close",
+            ] {
+                ui.separator();
+                ui.add(egui::Label::new(RichText::new(keys).color(SOFT)).extend());
+            }
+        });
+    });
+}
 
 /// Draws the vitals, the tool strip, the work line under the crosshair and the notice.
 pub fn player_hud(ctx: &Context, data: &PlayerHudData<'_>) {
@@ -589,6 +642,34 @@ mod tests {
                 .collect();
         }
         out
+    }
+
+    #[test]
+    fn the_build_strip_names_the_piece_its_price_and_what_is_missing() {
+        let ready = BuildStripData {
+            piece: "Window wall",
+            price: Some(("Limestone", 142.4)),
+            ..BuildStripData::default()
+        };
+        let text = texts(|ctx| build_strip(ctx, &ready));
+        assert!(text.contains("Build: Window wall (limestone, 142 kg)"));
+        assert!(text.contains("[R] Rotate") && text.contains("[RMB] Stamp"));
+        let short = BuildStripData {
+            refused: Some("Need 142 kg Limestone"),
+            above_hands: true,
+            ..ready
+        };
+        assert!(texts(|ctx| build_strip(ctx, &short)).contains("Need 142 kg"));
+    }
+
+    #[test]
+    fn no_key_stands_twice_on_the_controls_card() {
+        let keys = CONTROLS.iter().flat_map(|(_, rows)| rows.iter());
+        let mut keys: Vec<&str> = keys.map(|(key, _)| *key).collect();
+        let n = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n);
     }
 
     #[test]

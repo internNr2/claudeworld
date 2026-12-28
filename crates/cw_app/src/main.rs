@@ -6,6 +6,8 @@ mod ballistics;
 mod ballistics_demo;
 mod bench;
 mod body_proxies;
+mod build_demo;
+mod build_mode;
 mod camera;
 mod camera_smoother;
 mod cloud_weather;
@@ -147,6 +149,9 @@ claudeworld [options]
                              boiler and a turbine that lights a micro-lamp ahead of the camera
                              minimap=0|1|2 starts with the minimap hidden, near (default) or of the whole world
                              (F2 cycles)
+                             building: Y opens Build Mode (Shift+Y, the wheel or [ ] take another piece, R turns it,
+                             right click stamps it, 1-9 the material; on foot it costs its mass); build_demo=1
+                             builds a cabin of pieces ahead of the camera and holds the ghost of its next wall
                              debug_ui=0|1 starts with the debug panel closed or open (F3)
                              shot_ui=1 keeps the HUD in a --screenshot; hud_demo=1 puts a worn sculpted axe and
                              some materials into the player's hands; hearth_demo=1 builds a hut with a burning

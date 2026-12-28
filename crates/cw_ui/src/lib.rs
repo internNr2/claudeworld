@@ -20,9 +20,9 @@ pub use minimap::{
     LOCAL_VIEW_M, MINIMAP_PT, MapWindow, MinimapData, MinimapMode, bearing_rad, map_uv, minimap,
 };
 pub use player_hud::{
-    CONTROLS, ControlsOutput, HandTool, PlaceSlot, PlayerHudData, PlayerVitals, SoundSettings,
-    WeatherAlert, WeatherEvent, controls_card, controls_hint, crosshair_prompt, crosshair_toast,
-    player_hud, weather_badge,
+    BuildStripData, CONTROLS, ControlsOutput, HandTool, PlaceSlot, PlayerHudData, PlayerVitals,
+    SoundSettings, WeatherAlert, WeatherEvent, build_strip, controls_card, controls_hint,
+    crosshair_prompt, crosshair_toast, player_hud, weather_badge,
 };
 pub use sculpt_hud::{
     SculptHudData, SculptHudOutput, SculptLive, SculptMode, SculptToolFigures, sculpt_hud,

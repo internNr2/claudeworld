@@ -13,6 +13,7 @@
 //! `cw_physics::character`). Everything here is headless and tested without a window.
 
 mod ballistics;
+mod building;
 mod crafting;
 mod death;
 mod exposure;
@@ -29,6 +30,10 @@ mod water;
 pub use ballistics::{
     ActorId, BALLISTICS_DT_S, BALLISTICS_STEPS_PER_TICK, CarvedVoxel, FlightSegment, ImpactEvent,
     ImpactKind, Projectile, ProjectileWorld, TargetHitbox, line_of_fire_m,
+};
+pub use building::{
+    GROUND_SNAP_VOXELS, PiecePose, StampBlock, StampEnv, StampPlan, can_pay, pick_support,
+    plan_stamp, snap_piece, stamp_piece,
 };
 pub use crafting::{
     CraftError, advance as advance_craft, can_craft, cancel as cancel_craft, craftable,

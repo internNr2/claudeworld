@@ -2725,6 +2725,14 @@ impl SmoothRenderer {
         self.sculpt.set(overlay);
     }
 
+    /// Sets the translucent building piece of the building tool; `None` costs nothing.
+    pub fn set_piece_ghost(
+        &mut self,
+        ghost: Option<crate::micro_devices::sculpt_overlay::PieceGhost>,
+    ) {
+        self.sculpt.set_ghost(ghost);
+    }
+
     /// Sets the local point lights (lanterns, fires, hot machines, lamps). Each frame the nearest
     /// [`crate::lights::MAX_POINT_LIGHTS`] whose reach touches the view are shaded on every
     /// surface: terrain, trees, scatter, ground cover, water, animals, bodies and boxes.
