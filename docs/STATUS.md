@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–13 complete, Round 14 (60 fps and simulation sprint): Stage 1 merged, Stage 2 on `feat/r14-s2-smooth-lod-transitions` · **1,479 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-28 · Rounds 1–13 complete, Round 14 (60 fps and simulation sprint): Stages 1 and 2 merged, Stage 3 on `feat/r14-s3-superstorm-lightning-gtao` · **1,492 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -118,9 +118,29 @@ Live survival world, seed 1, ticks 900 to 1200 (AC power, 3 interleaved pairs; t
 - Bound for `granular`: some 14,000 to 18,000 columns a tick at 0.8 us are 11 to 15 ms of CPU time, about 2 ms on 8 cores; 3.4 ms (median) is reached.
 - GPU with a standing camera, so without fades (3 interleaved pairs, median change): woodland 17.0 -> 16.7 ms (-0.35), lake 22.7 -> 22.6 ms (0.0).
 
+**Stage 3: multi-bounce occlusion, lightning and thunder, cirrus, rounded grass**
+- **Occlusion with bounced light:** cavities keep the colour of their walls instead of going grey (`multi_bounce` in `smooth_gtao.wgsl`, a closed form in place of the usual cubic fit; no new G-buffer target).
+- **Lightning** in superstorms and heavy rain, 80 to 350 m away every 6 to 18 s, from a fixed seed: a forked channel for 0.18 s with a second stroke, whose flash lights the clouds, rain, haze and ground. **Thunder** follows at 343 m/s, a crack within 180 m and a rumble beyond, both synthesised. `--set lightning_demo=1` (with `--set weather_rain=1`).
+- **Cirrus** at 9 km behind the cumulus, drifting with the wind, lit by sun and moon, thickening to a dark veil in a storm (`cirrus_*` in `clouds.ron`).
+- **Grass** with rounded normals on both faces, and gust bands that travel with the live wind (from 2.5 m/s).
+
+GPU frame, p50 in ms (AC power, 3200x1800 output, `--bench-gpu-headless`, 3 interleaved pairs, medians; "change" is the median of the paired differences):
+
+| Scene | Before | After | Change | Range of the pairs |
+|---|---|---|---|---|
+| Meadow, fair | 17.13 | 17.41 | +0.23 | +0.21 to +0.47 |
+| Heavy rain, between strikes | 17.46 | 17.65 | +0.24 | +0.05 to +0.38 |
+| Heavy rain, during a flash (0.18 s per strike) | 17.46 | 17.85 | +0.39 | +0.13 to +0.63 |
+
+- The budget of 0.3 ms holds except in the frames of a flash. The passes account for +0.04 ms (composite) and +0.03 ms (clouds) in the meadow, against a bound of about 0.03 and 0.02 ms.
+- **The cloud pass misses its 0.25 ms target:** 1.87 ms p50, of which 1.85 ms were there before this stage.
+
 ---
 
 ## Known Open Loops & Future Candidates
+- **The cloud pass takes 1.85 ms p50** in fair weather at 3200x1800, far over the 0.25 ms once aimed for. Shaving samples will not get there; it needs a cheaper design (a lower march resolution, or a march spread over more frames).
+- **The thunder has only been checked by numbers** (length, level, spectrum, delay), not by ear.
+- The lightning strikes the terrain of the world plan, not trees or buildings, sets nothing on fire and harms nobody.
 - **The simulation has little headroom at 1.0x in the seed 1 survival world.** Tick p50 is 38 to 46 ms against a deadline of 50 ms and p95 about 60 ms, so a busy stretch still falls behind for a while (0.96x in one of three runs). `fluid3d` (16 to 18 ms) and `hydro` (10 to 18 ms) are now the largest parts.
 - **The river of seed 1 keeps eating its banks.** The landslides that never end there are erosion undercutting steep soil, not a fault of `granular`. If it should come to rest, that is a question of erosion rates and bank strength in the data.
 - **60 fps at `high` needs less geometry, not cheaper pixels:** culling hidden regions, or clusters with their own level of detail, for the 2.3 M terrain triangles in view.

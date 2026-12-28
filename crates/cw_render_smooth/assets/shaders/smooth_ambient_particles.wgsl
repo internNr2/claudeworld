@@ -9,6 +9,8 @@
 //           the brightest up).
 //   role 3  tracers and sparks (ballistic_fx.rs): glowing capsules along an axis, turned towards the
 //           camera, fading from the head to the tail; light added to the frame.
+//   role 4  lightning (lightning.rs): straight pieces of a channel, a white-hot core in a violet
+//           halo, evenly bright from end to end.
 // Specks smaller than a pixel are drawn a pixel wide with their light spread over it, so distant
 // motes dim instead of flickering.
 
@@ -96,7 +98,7 @@ fn vs_ambient(@builtin(vertex_index) vi: u32, p: PIn) -> POut {
         }
     }
     var world = rel + (au * corner.x + av * corner.y) * half;
-    if (role == 3u) {
+    if (role >= 3u) {
         // Across: square to the axis and the line of sight (any way if one looks along it).
         let view = normalize(rel);
         let across = cross(n, view);
@@ -109,6 +111,13 @@ fn vs_ambient(@builtin(vertex_index) vi: u32, p: PIn) -> POut {
         aspect = p.orient.w * seen / half;
         // Widening a thin line spreads its light across it only.
         gain = sqrt(gain);
+        if (role == 4u) {
+            // The channel keeps its width; the fragment needs it in pixels.
+            let depth = max(dot(rel, frame.cam_fwd.xyz), 0.05);
+            aspect = half * frame.jitter.w / (2.0 * depth * frame.cam_fwd.w);
+            // No caps: they would add up to beads where two pieces meet.
+            world = rel + n * along + au * (corner.x * half);
+        }
     }
     var out: POut;
     out.pos = frame.view_proj * vec4<f32>(world, 1.0);
@@ -175,6 +184,15 @@ fn fs_ambient(in: POut) -> FOut {
         let glow = (core + 0.25 * (1.0 - d2) * (1.0 - d2)) * fade;
         let col = vec4<f32>(hue * (BOLT_RADIANCE * alpha * glow * in.gain), 0.0);
         return particle_out(in, col, glow * 3.0);
+    }
+    if (role == 4u) {
+        // `aspect`: half width of the strip in pixels. The core is a tenth of it, at least a pixel.
+        let x = abs(in.uv.x);
+        let w = max(0.1, 1.0 / max(in.aspect, 1.0));
+        let core = exp(-(x * x) / (w * w));
+        let halo = (1.0 - x) * (1.0 - x) * 0.05;
+        let col = mix(albedo, vec3<f32>(1.0), 0.75 * core) * (BOLT_RADIANCE * alpha * (core + halo));
+        return particle_out(in, vec4<f32>(col, 0.0), core * 3.0);
     }
     if (r2 >= 1.0) {
         discard;

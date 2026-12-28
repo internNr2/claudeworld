@@ -36,4 +36,11 @@
     // detail of their edges.
     shape_scale_m: 4000.0,
     detail_scale_m: 360.0,
+    // Cirrus fibratus: ice cloud at 8 to 10 km in mid-latitudes with a visible optical depth of
+    // 0.03 (just visible) to 3, typically below 1 (Sassen and Cho 1992; check). The pattern scales
+    // are artistic: periods of the noise along and across the streaks.
+    cirrus_altitude_m: 9000.0,
+    cirrus_optical_depth: 0.5,
+    cirrus_length_m: 36000.0,
+    cirrus_width_m: 7000.0,
 )

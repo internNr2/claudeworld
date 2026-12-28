@@ -244,6 +244,8 @@ struct Game {
     cloud_bridge: crate::cloud_weather::CloudWeatherBridge,
     /// `--set` and debug panel overrides of the weather and season the renderer draws.
     weather_bridge: crate::weather::WeatherBridge,
+    /// Lightning and its thunder.
+    lightning: crate::lightning::LightningTool,
     /// The sun of the climate's day, unless it is pinned.
     day_sun: crate::day_sun::DaySun,
     /// The plants and the soil nutrients.
@@ -986,6 +988,7 @@ fn make_settings(opts: &Options) -> RenderSettings {
             || sim_hydro::KEYS.contains(&key.as_str())
             || sim_climate::KEYS.contains(&key.as_str())
             || crate::weather::KEYS.contains(&key.as_str())
+            || crate::lightning::KEYS.contains(&key.as_str())
             || sim_plants::KEYS.contains(&key.as_str())
             || sim_animals::KEYS.contains(&key.as_str())
             || sim_industry::KEYS.contains(&key.as_str())
@@ -1438,6 +1441,7 @@ impl Game {
             climate,
             cloud_bridge: Default::default(),
             weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
+            lightning: crate::lightning::LightningTool::from_overrides(&opts.overrides),
             day_sun: crate::day_sun::DaySun::new(sun_is_pinned(opts)),
             plants,
             animals,
@@ -1751,6 +1755,7 @@ impl Game {
             climate: None,
             cloud_bridge: Default::default(),
             weather_bridge: crate::weather::WeatherBridge::from_overrides(&opts.overrides),
+            lightning: crate::lightning::LightningTool::from_overrides(&opts.overrides),
             day_sun: crate::day_sun::DaySun::new(sun_is_pinned(opts)),
             plants,
             animals,
@@ -1944,15 +1949,16 @@ impl Game {
         }
     }
 
-    /// Plays what happened in this frame, and the ambient sound around the camera; `dt_s` is
-    /// the time since the last frame.
-    fn play_sounds(&mut self, dt_s: f32) {
+    /// Plays what happened in this frame, and the ambient sound around the camera; `now_s`
+    /// is the clock of the frame and `dt_s` the time since the last one.
+    fn play_sounds(&mut self, now_s: f64, dt_s: f32) {
         let (step, mut cues) = self.player.take_sounds();
         cues.append(&mut self.brush_cues);
         cues.append(&mut self.micro.cues);
         cues.append(&mut self.build.cues);
         cues.append(&mut self.understory.cues);
         cues.append(&mut self.ballistics.cues);
+        cues.extend(self.lightning.cues(now_s, self.camera.position_m));
         let outdoors = self.outdoors();
         let ears = (self.camera.position_m, self.camera.forward());
         self.audio
@@ -2494,6 +2500,22 @@ impl App {
                 self.started.elapsed().as_secs_f64(),
             );
             smooth.set_weather(game.weather_bridge.apply(weather));
+            let extreme = game.climate.as_ref().map(|c| c.handle.extreme());
+            let severity = crate::lightning::severity(
+                smooth.weather().rain_intensity,
+                extreme.unwrap_or_default(),
+            );
+            let eye = crate::lightning::Eye {
+                pos_m: game.camera.position_m,
+                forward: game.camera.forward(),
+            };
+            let plan = game.session.as_ref().map(|s| &s.setup.plan);
+            smooth.set_lightning(game.lightning.frame(
+                self.started.elapsed().as_secs_f64(),
+                severity,
+                eye,
+                |x, z| plan.map_or(0.0, |p| f64::from(p.height_m(x as f32, z as f32))),
+            ));
         }
         if let Some(hydro) = game.hydro.as_mut() {
             let hydro_started = Instant::now();
@@ -2979,7 +3001,7 @@ impl App {
         let targets = (game.animals.as_ref()).map_or_else(Vec::new, AnimalsTool::positions_m);
         game.micro.set_nearby_targets(&targets);
         game.micro.step(game.industry.as_ref(), demo_dt_s);
-        game.play_sounds(demo_dt_s as f32);
+        game.play_sounds(self.started.elapsed().as_secs_f64(), demo_dt_s as f32);
         game.micro.append_lights(&mut point_lights);
         let mut micro_instances = game.micro.instances();
         if let Some(smooth) = game.renderer.smooth_mut() {

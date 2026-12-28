@@ -686,6 +686,8 @@ struct EnvUniform {
     wind_prev: [f32; 4],
     /// World height (m) the water levels of the hydro surface texture count from.
     water: [f32; 4],
+    /// Camera-relative place (m) and strength (0..1) of a lightning flash.
+    lightning: [f32; 4],
 }
 
 /// The environment resources of the frame bind group (bindings 21 to 23).
@@ -900,6 +902,8 @@ pub struct SmoothRenderer {
     bend_actors: Vec<crate::wind::BendActor>,
     point_lights: Vec<PointLight>,
     bolts: Vec<crate::ballistic_fx::Bolt>,
+    /// The lightning strike of the moment.
+    lightning: crate::lightning::Lightning,
     /// Point lights the last prepared frame shades.
     point_lights_drawn: usize,
     /// The last prepared frame has water to draw (opaque depth is copied and the water drawn).
@@ -1828,6 +1832,7 @@ impl SmoothRenderer {
             bend_actors: Vec::new(),
             point_lights: Vec::new(),
             bolts: Vec::new(),
+            lightning: Default::default(),
             point_lights_drawn: 0,
             water_active: false,
             smoke_active: false,
@@ -2667,6 +2672,12 @@ impl SmoothRenderer {
     pub fn set_bolts(&mut self, bolts: &[crate::ballistic_fx::Bolt]) {
         self.bolts.clear();
         self.bolts.extend_from_slice(bolts);
+    }
+
+    /// Sets the lightning strike seen this frame (see [`crate::lightning`]); `None`, or a strike
+    /// that is over, draws nothing.
+    pub fn set_lightning(&mut self, strike: Option<crate::lightning::LightningStrike>) {
+        self.lightning.set(strike);
     }
 
     /// Time the last sync took, in milliseconds.
@@ -4615,6 +4626,9 @@ impl SmoothRenderer {
         );
         let cloud_light =
             crate::celestial::cloud_light(true_sun, std::f32::consts::PI * settings.sun_intensity);
+        let lightning_flash = self.lightning.prepare(self.clouds.base_m(), cam);
+        let [fx, fy, fz, flash] = lightning_flash;
+        let to_flash = Vec3::new(fx, fy, fz).normalize_or(Vec3::Y);
         self.clouds.prepare(
             queue,
             &CloudFrame {
@@ -4634,6 +4648,7 @@ impl SmoothRenderer {
                 underwater,
                 aerial_far_m: AERIAL_FAR_M,
                 storm,
+                flash: to_flash.extend(flash).to_array(),
             },
         );
         let water_grid = self.water.grid().cloned();
@@ -4675,6 +4690,7 @@ impl SmoothRenderer {
             season: weather_u.season,
             wind_prev: wind.prev,
             water: [surface.reference_m, 0.0, 0.0, 0.0],
+            lightning: lightning_flash,
         };
         queue.write_buffer(&self.env_buffer, 0, bytemuck::bytes_of(&env));
         let uniform = FrameUniform {
@@ -5254,7 +5270,9 @@ impl SmoothRenderer {
         } else {
             (&[][..], &[][..])
         };
-        self.ambient_gpu.upload(queue, (bolts, cam), drawn);
+        let lightning = self.lightning.drawn().filter(|_| lit);
+        self.ambient_gpu
+            .upload(queue, (bolts, cam), lightning, drawn);
         self.ambient_active = !self.ambient_gpu.is_empty();
     }
 

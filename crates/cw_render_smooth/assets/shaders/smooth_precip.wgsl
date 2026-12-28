@@ -181,7 +181,8 @@ fn fs_precip(in: PrecipVs) -> PrecipOut {
             discard;
         }
         let glint = 0.15 + 1.6 * hg_phase(dot(view, frame.sun.xyz));
-        let light = sky_irr_up() * 0.9 + precip_sun(in.rel) * (0.08 * glint);
+        // A lightning flash behind or beside the drops lights every streak.
+        let light = sky_irr_up() * 0.9 + precip_sun(in.rel) * (0.08 * glint) + flash_haze(view) * 3.0;
         o.color = vec4<f32>(light * cover, cover * 0.35);
         o.velocity = vec4<f32>(motion_vector(in.pos, in.prev_clip), 0.0, clamp(cover * 4.0, 0.0, 1.0));
         return o;
@@ -193,7 +194,7 @@ fn fs_precip(in: PrecipVs) -> PrecipOut {
     }
     let cover = (1.0 - smoothstep(0.35, 1.0, r2)) * in.alpha * (0.75 + 0.25 * precip.clock.w);
     let phase = 0.35 + 0.6 * hg_phase(dot(view, frame.sun.xyz));
-    let light = SNOW_ALBEDO * (precip_sun(in.rel) * phase + 1.3 * sky_irr_up());
+    let light = SNOW_ALBEDO * (precip_sun(in.rel) * phase + 1.3 * sky_irr_up() + flash_haze(view));
     o.color = vec4<f32>(light * cover, cover);
     o.velocity = vec4<f32>(motion_vector(in.pos, in.prev_clip), 0.0, clamp(cover * 2.0, 0.0, 1.0));
     return o;

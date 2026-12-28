@@ -235,3 +235,123 @@ impl GtaoPass {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `multi_bounce` of the shader itself, run on the GPU for every pair of `ao` and grey
+    /// `albedo` in 0..=1 in steps of 1 / (n - 1); row-major by `ao`.
+    fn multi_bounce(gpu: &cw_gpu::HeadlessGpu, n: u32) -> Vec<f32> {
+        let from = GTAO_WGSL.find("fn multi_bounce").expect("the function");
+        let len = GTAO_WGSL[from..].find("\n}").expect("its end") + 2;
+        let source = format!(
+            "{}
+            @group(0) @binding(0) var<storage, read_write> out: array<f32>;
+            @compute @workgroup_size(1)
+            fn cs(@builtin(global_invocation_id) id: vec3<u32>) {{
+                let v = vec2<f32>(id.xy) / {}.0;
+                out[id.x * {n}u + id.y] = multi_bounce(v.x, vec3<f32>(v.y)).g;
+            }}",
+            &GTAO_WGSL[from..from + len],
+            n - 1,
+        );
+        let module = gpu
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("multi bounce"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+        let pipeline = gpu
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("multi bounce"),
+                layout: None,
+                module: &module,
+                entry_point: Some("cs"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                cache: None,
+            });
+        let size = u64::from(n * n) * 4;
+        let buffer = |usage| {
+            gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("multi bounce"),
+                size,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        let out = buffer(wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let read = buffer(wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ);
+        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: out.as_entire_binding(),
+            }],
+        });
+        let mut encoder = gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(n, n, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out, 0, &read, 0, size);
+        gpu.queue.submit([encoder.finish()]);
+        let slice = read.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |r| r.expect("map"));
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll");
+        bytemuck::cast_slice(&slice.get_mapped_range()).to_vec()
+    }
+
+    #[test]
+    fn bounced_light_brightens_cavities_and_leaves_the_ends_alone() {
+        let Ok(gpu) = cw_gpu::HeadlessGpu::new_blocking(cw_gpu::GpuConfig::default()) else {
+            eprintln!("no GPU: skipped");
+            return;
+        };
+        let n = 21usize;
+        let lit = multi_bounce(&gpu, n as u32);
+        let at = |ao: usize, albedo: usize| lit[ao * n + albedo];
+        // Black walls bounce nothing. White ones (never reached: BOUNCE_MAX_ALBEDO) are left out.
+        for albedo in 0..n - 1 {
+            assert_eq!(at(0, albedo), 0.0);
+            assert!((at(n - 1, albedo) - 1.0).abs() < 1e-6);
+            for ao in 1..n - 1 {
+                let plain = ao as f32 / (n - 1) as f32;
+                let v = at(ao, albedo);
+                assert!(v >= plain - 1e-6 && v < 1.0, "{ao} {albedo}: {v}");
+                assert!(v > at(ao - 1, albedo), "rises with the visibility");
+                if albedo > 0 {
+                    assert!(v > plain && v > at(ao, albedo - 1), "and with the albedo");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_bounce_is_near_the_fit_of_jimenez_et_al() {
+        for (ao, albedo) in [
+            (0.3f32, 0.2f32),
+            (0.5, 0.2),
+            (0.5, 0.5),
+            (0.7, 0.5),
+            (0.8, 0.7),
+        ] {
+            let (a, b, c) = (
+                2.0404 * albedo - 0.3324,
+                -4.7951 * albedo + 0.6417,
+                2.7552 * albedo + 0.6903,
+            );
+            let fit = ao.max(((ao * a + b) * ao + c) * ao);
+            let series = ao / (1.0 - albedo * (1.0 - ao));
+            assert!((fit - series).abs() < 0.04, "{ao} {albedo}: {fit} {series}");
+        }
+    }
+}

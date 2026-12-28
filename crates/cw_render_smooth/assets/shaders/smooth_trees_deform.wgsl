@@ -79,7 +79,7 @@ struct Wind {
 }
 
 // The gust pattern repeats after this distance along the wind (keep in sync with wind.rs).
-const WIND_GUST_PERIOD_M: f32 = 48.0;
+const WIND_GUST_PERIOD_M: f32 = 96.0;
 // Lean of a tree crown at full load, m per square root of a metre of tree height.
 const TREE_SWAY_M: f32 = 0.05;
 
@@ -94,9 +94,22 @@ fn wind_gust(w: Wind, xz: vec2<f32>) -> f32 {
     let along = dot(xz, w.dir) - w.travel_m;
     let across = dot(xz, vec2<f32>(-w.dir.y, w.dir.x));
     let k = 6.2831853 / WIND_GUST_PERIOD_M;
-    let fine = sin(along * k * 3.0 + 1.3 * sin(across * 0.09));
-    let swell = sin(along * k + 0.8 * sin(across * 0.05 + 1.0));
+    let fine = sin(along * k * 6.0 + 1.3 * sin(across * 0.09));
+    let swell = sin(along * k * 2.0 + 0.8 * sin(across * 0.05 + 1.0));
     return clamp(0.5 + 0.3 * fine + 0.2 * swell, 0.0, 1.0);
+}
+
+// Gust band at world (x, z), 0..1: a broad front every WIND_GUST_PERIOD_M that rolls downwind over
+// open ground, steep on its leading side with a long tail behind it. It needs some wind (from
+// 2.5 m/s, full at 7 m/s), so a calm meadow stays calm.
+fn wind_band(w: Wind, xz: vec2<f32>) -> f32 {
+    let along = dot(xz, w.dir) - w.travel_m;
+    let across = dot(xz, vec2<f32>(-w.dir.y, w.dir.x));
+    let bend = 0.9 * sin(across * 0.031) + 0.5 * sin(across * 0.083 + 2.0);
+    // 0 just behind the front, growing upwind; the front itself is the wrap from 1 to 0.
+    let s = fract(-along / WIND_GUST_PERIOD_M + bend * 0.15915494);
+    let front = smoothstep(0.0, 0.1, s) * (1.0 - smoothstep(0.1, 0.6, s));
+    return front * smoothstep(2.5, 7.0, w.speed_m_s);
 }
 
 // Bending load relative to a 6 m/s breeze: drag grows with the square of the speed, softened at

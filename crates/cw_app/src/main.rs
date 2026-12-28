@@ -22,6 +22,7 @@ mod hud_demo;
 mod industry_demo;
 mod lab;
 mod lab_reload;
+mod lightning;
 mod m5_demo;
 mod m6_demo;
 mod machine_bodies;
@@ -150,6 +151,8 @@ claudeworld [options]
                              stone and wood ahead of the camera and shoots at it; mech_demo=1 puts a hostile
                              machine before a broken wall ahead of the camera (2: stunned; with --survival it
                              attacks)
+                             lightning_demo=1 holds a lightning strike ahead of the camera (add weather_rain=1 for the
+                             storm; otherwise lightning comes with superstorms and rain over 0.65)
                              body: at a fire within 4 m C roasts food; weather_rain=0..1 also wets the player
                              saved in the world directory now and then and on exit: plants_state.ron,
                              animals_state.ron, player.ron; audio_settings.ron when the sound settings change

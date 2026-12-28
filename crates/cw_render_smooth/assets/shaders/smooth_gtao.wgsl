@@ -5,7 +5,8 @@
 //                 upscaler integrates the noise. Writes the visibility to an R8 target.
 //   fs_composite  full resolution: depth and normal aware upsample of the half-resolution GTAO,
 //                 a short screen-space contact shadow march towards the sun, then
-//                 `direct * contact + ambient * gtao` followed by the aerial perspective (and the
+//                 `direct * contact + ambient * gtao` (the occlusion with the light that bounces
+//                 between the walls of a cavity, tinted by their colour) followed by the aerial perspective (and the
 //                 under-water fog), once for every opaque surface. Sky pixels and the debug views
 //                 pass through untouched.
 // The occlusion therefore darkens the ambient light only (never the direct sun) and the contact
@@ -212,6 +213,35 @@ fn contact_vis(p: vec3<f32>, nv: vec3<f32>, z: f32, px: vec2<f32>) -> f32 {
     return 1.0 - 0.9 * occ * fade;
 }
 
+// Brightest albedo the bounce assumes: lamps and wet gloss in the ambient light would read as
+// white walls.
+const BOUNCE_MAX_ALBEDO: f32 = 0.75;
+
+// Albedo of the surface with normal `n` that sends out `ambient`: what is left after dividing by
+// the light that reaches an open surface. In caves and under roofs, where less arrives, it comes
+// out darker, so the bounce fades there instead of glowing.
+fn surface_albedo(ambient: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let a = ambient / max(ambient_light(n), vec3<f32>(1.0e-4));
+    let top = max(a.r, max(a.g, a.b));
+    return a * min(BOUNCE_MAX_ALBEDO / max(top, 1.0e-4), 1.0);
+}
+
+// Visibility with multiple bounces (Jimenez et al. 2016): of the light a cavity blocks, its walls
+// send a share `albedo` on, again and again: the geometric series ao * sum((albedo * (1 - ao))^k).
+// Close to their cubic fit, but exact at ao = 0 and 1 and never below `ao`.
+fn multi_bounce(ao: f32, albedo: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(ao) / (1.0 - albedo * (1.0 - ao));
+}
+
+// Light of a lightning flash on a surface at `rel`: the lit clouds from above and the channel
+// itself from its side.
+fn flash_light(rel: vec3<f32>, n: vec3<f32>, ao: f32) -> vec3<f32> {
+    let to = env.lightning.xyz - rel;
+    let d2 = dot(to, to);
+    let channel = max(dot(n, to) / sqrt(max(d2, 1.0)), 0.0) / (1.0 + d2 / 40000.0);
+    return FLASH_LIGHT * (env.lightning.w * (0.3 * (0.5 + 0.5 * n.y) * ao + 1.4 * channel * mix(ao, 1.0, 0.5)));
+}
+
 @fragment
 fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     g_frag_xy = pos.xy;
@@ -227,6 +257,14 @@ fn fs_composite(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let rel = frame.cam_right.xyz * p.x + frame.cam_up.xyz * p.y + frame.cam_fwd.xyz * p.z;
     let ao = upsample_ao(ic, z, n);
     let contact = contact_vis(p, to_view(n), z, pos.xy);
-    let col = direct * contact + ambient * ao;
-    return finish(apply_underwater(apply_aerial(col, rel), rel));
+    let albedo = surface_albedo(ambient, n);
+    var col = direct * contact + ambient * multi_bounce(ao, albedo);
+    let ap = aerial(rel);
+    if (env.lightning.w > 0.0) {
+        col += albedo * flash_light(rel, n, ao);
+        col = col * ap.a + ap.rgb + flash_haze(normalize(rel)) * (1.0 - ap.a);
+    } else {
+        col = col * ap.a + ap.rgb;
+    }
+    return finish(apply_underwater(col, rel));
 }

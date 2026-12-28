@@ -5,13 +5,20 @@
 
 use super::{PARTICLE_COUNT, ParticleInstance};
 use crate::ballistic_fx::{Bolt, MAX_BOLTS};
-use cw_core::glam::DVec3;
+use crate::lightning::{ChannelPiece, MAX_PIECES};
+use cw_core::glam::{DVec3, Vec3};
 
-/// Instances the buffer holds: every ambient particle, a flame glow per point light, and the
-/// tracers and sparks.
-const CAPACITY: usize = PARTICLE_COUNT + crate::lights::MAX_POINT_LIGHTS + MAX_BOLTS;
+/// Instances the buffer holds: every ambient particle, a flame glow per point light, the tracers
+/// and sparks, and the channel of a lightning strike.
+const CAPACITY: usize = PARTICLE_COUNT + crate::lights::MAX_POINT_LIGHTS + MAX_BOLTS + MAX_PIECES;
 /// `misc.x` of a tracer or spark, after the ambient roles.
 const BOLT_ROLE: f32 = 3.0;
+/// `misc.x` of a piece of a lightning channel.
+const LIGHTNING_ROLE: f32 = 4.0;
+/// Linear colour of a lightning channel: violet-white.
+const LIGHTNING_COLOR: [f32; 3] = [0.62, 0.60, 1.0];
+/// Radiance of the channel at full flash, in units of a tracer's.
+const LIGHTNING_RADIANCE: f32 = 2.2;
 use bytemuck::{Pod, Zeroable};
 
 const TERRAIN_WGSL: &str = include_str!("../../assets/shaders/smooth_terrain.wgsl");
@@ -55,6 +62,23 @@ impl ParticleGpu {
             color_alpha: [b.color[0], b.color[1], b.color[2], b.radiance],
             orient: b.axis.extend(b.half_length_m).to_array(),
             misc: [BOLT_ROLE, b.step_m.x, b.step_m.y, b.step_m.z],
+        }
+    }
+
+    /// A piece of a lightning channel whose foot lies at `foot` (camera relative), at `light` of
+    /// its full brightness.
+    fn lightning(p: &ChannelPiece, foot: Vec3, light: f32) -> Self {
+        let along = p.to_m - p.from_m;
+        let centre = foot + 0.5 * (p.from_m + p.to_m);
+        let [r, g, b] = LIGHTNING_COLOR;
+        Self {
+            pos_size: centre.extend(p.half_width_m).to_array(),
+            color_alpha: [r, g, b, LIGHTNING_RADIANCE * p.radiance * light],
+            orient: along
+                .normalize_or(Vec3::NEG_Y)
+                .extend(0.5 * along.length())
+                .to_array(),
+            misc: [LIGHTNING_ROLE, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -170,17 +194,24 @@ impl ParticlesGpu {
         }
     }
 
-    /// Uploads this frame's tracers and sparks (at most [`MAX_BOLTS`]) as seen from `cam`, and
-    /// the particles (as many as fit).
+    /// Uploads this frame's tracers and sparks (at most [`MAX_BOLTS`]) and the lightning (its foot,
+    /// brightness and pieces) as seen from `cam`, and the particles (as many as fit).
     pub(crate) fn upload(
         &mut self,
         queue: &wgpu::Queue,
         (bolts, cam): (&[Bolt], DVec3),
+        lightning: Option<(DVec3, f32, &[ChannelPiece])>,
         particles: &[ParticleInstance],
     ) {
         let bolts = bolts.iter().take(MAX_BOLTS);
         let data: Vec<ParticleGpu> = bolts
             .map(|b| ParticleGpu::bolt(b, cam))
+            .chain(lightning.into_iter().flat_map(|(foot, light, pieces)| {
+                let foot = (foot - cam).as_vec3();
+                pieces
+                    .iter()
+                    .map(move |p| ParticleGpu::lightning(p, foot, light))
+            }))
             .chain(particles.iter().map(ParticleGpu::from))
             .take(CAPACITY)
             .collect();
@@ -227,6 +258,7 @@ mod tests {
         assert_eq!(super::super::Role::Firefly as u8, 2);
         let after = f32::from(super::super::Role::Firefly as u8) + 1.0;
         assert_eq!(BOLT_ROLE, after);
+        assert_eq!(LIGHTNING_ROLE, after + 1.0);
     }
 
     #[test]
