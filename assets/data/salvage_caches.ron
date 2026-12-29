@@ -1,0 +1,34 @@
+// Salvage caches: what one of the crates that stand in the ruins of a world holds, and what it is
+// made of. The app places one per ruin and gives it a kind by the ruin's own key, so the same
+// world always offers the same crates.
+//
+// Materials are named as in `assets/data/materials/`; `crate_material` must be a solid (it is what
+// the crate is drawn of), and every drop is a material and the mass it gives, in kg.
+(
+    caches: [
+        (
+            name: "toolbox",
+            display_name: "Rusted toolbox",
+            crate_material: "iron_ingot",
+            drops: [("iron_ingot", 0.9), ("copper", 0.4)],
+        ),
+        (
+            name: "scrap_heap",
+            display_name: "Heap of scrap",
+            crate_material: "iron_ingot",
+            drops: [("iron_ingot", 1.8)],
+        ),
+        (
+            name: "wiring_bundle",
+            display_name: "Bundle of wiring",
+            crate_material: "copper",
+            drops: [("copper", 1.2)],
+        ),
+        (
+            name: "salvage_chest",
+            display_name: "Half-buried salvage chest",
+            crate_material: "iron_ingot",
+            drops: [("copper", 0.6), ("iron_ingot", 1.4)],
+        ),
+    ],
+)

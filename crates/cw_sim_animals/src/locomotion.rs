@@ -4,17 +4,23 @@
 //! through grass and foliage and under tree crowns, but not through trunks or rock. An animal
 //! steps up or down at most `step_voxels`, needs free space above its feet, stays out of deep
 //! water and never leaves the loaded part of the world.
+//!
+//! The same reading of a voxel decides what stops a sight ([`Terrain::has_line_of_sight`]): a
+//! ruin wall or a barricade hides what stands behind it, a window, a doorway, water and foliage
+//! do not.
 
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::VoxelPos;
 use cw_data::{MaterialRegistry, Phase};
 use cw_sim::SoilMoisture;
-use cw_voxel::{Voxel, VoxelWorld};
+use cw_voxel::{UnloadedPolicy, Voxel, VoxelWorld};
 use glam::{DVec2, DVec3};
 
 const VOXEL_M: f64 = VOXEL_SIZE_M as f64;
 /// Longest distance probed in one go, m.
 const SUBSTEP_M: f64 = 0.2;
+/// Longest sight line cast, m: beyond it the unloaded world decides, not the ray.
+pub const MAX_SIGHT_M: f64 = 512.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Class {
@@ -85,6 +91,45 @@ impl Terrain<'_> {
 
     fn free_above(&self, vx: i32, gy: i32, vz: i32, clearance: i32) -> bool {
         (1..=clearance).all(|k| self.class(vx, gy + k, vz) != Class::Ground)
+    }
+
+    /// Whether voxel `v` stops a sight: solid or granular matter that is not a plant's canopy, the
+    /// same reading that makes it ground to walk on. Air, water and foliage let the sight through.
+    fn blocks_sight(&self, v: Voxel) -> bool {
+        if v == Voxel::AIR {
+            return false;
+        }
+        match self.registry.get(v.material()) {
+            Some(m) => matches!(m.phase, Phase::Solid | Phase::Granular) && !m.canopy_permeable,
+            None => false,
+        }
+    }
+
+    /// Whether the segment from `from_m` to `to_m` runs through no wall: a 3D voxel walk from one
+    /// eye to the other, stopped by the first voxel that [`Terrain::blocks_sight`] calls opaque.
+    /// Unloaded chunks read as air, exactly as they do to the ground probe: what an animal can walk
+    /// through it can see through.
+    pub fn has_line_of_sight(&self, from_m: DVec3, to_m: DVec3) -> bool {
+        let delta = to_m - from_m;
+        let length_m = delta.length();
+        if !length_m.is_finite() {
+            return false;
+        }
+        if length_m <= 1.0e-9 {
+            return true;
+        }
+        if length_m > MAX_SIGHT_M {
+            return false;
+        }
+        let hit = cw_voxel::raycast_with(
+            self.world,
+            from_m.as_vec3(),
+            delta.as_vec3(),
+            length_m as f32,
+            |v| self.blocks_sight(v),
+            UnloadedPolicy::Air,
+        );
+        hit.is_none()
     }
 
     /// Where an animal at ground level `ref_ground_y` can stand in the column, if anywhere:

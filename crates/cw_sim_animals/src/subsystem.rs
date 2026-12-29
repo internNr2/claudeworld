@@ -452,10 +452,14 @@ impl Subsystem for Animals {
                 a.health,
                 a.stun_remaining_s,
                 a.attack_cooldown_s,
+                a.aggro_memory_s,
             ] {
                 h.u64(u64::from(v.to_bits()));
             }
             h.u64(u64::from(a.state.code()));
+            for v in (a.last_seen_player_m).map_or([0.0; 3], |p| p.to_array()) {
+                h.u64(v.to_bits());
+            }
             for e in a.elements_ug {
                 h.u64(e);
             }

@@ -66,7 +66,13 @@ impl Animals {
             return;
         }
         if let Some(player_m) = self.quarry(i, env) {
-            self.pursue(i, env, player_m);
+            self.pursue(i, env, player_m, true);
+            return;
+        }
+        // Out of sight behind a wall or a barricade: it goes to where it last saw them, without
+        // striking at what it cannot see, and gives up when the memory runs out.
+        if let Some(seen_m) = self.remembered(i, env) {
+            self.pursue(i, env, seen_m, false);
             return;
         }
         let id = self.agents[i].id;

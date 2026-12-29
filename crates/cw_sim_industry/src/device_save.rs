@@ -69,6 +69,12 @@ pub struct MicroDeviceSave {
     /// A target was in range.
     #[serde(default)]
     pub triggered: bool,
+    /// Fires an EMP pulse of this reach while energized, m (`None`: it fires none).
+    #[serde(default)]
+    pub emp_range_m: Option<f32>,
+    /// Seconds until it may fire again.
+    #[serde(default)]
+    pub emp_cooldown_s: f32,
     /// Compiled hash when saved (the state is restored only if it matches).
     pub compiled_hash: u64,
     /// Node temperatures, K.
@@ -272,6 +278,8 @@ impl MicroDeviceWorld {
                         tripped: d.tripped,
                         sense_range_m: d.sense_range_m,
                         triggered: d.triggered,
+                        emp_range_m: d.emp_range_m,
+                        emp_cooldown_s: d.emp_cooldown_s,
                         compiled_hash: d.compiled.compiled_hash,
                         node_temp_k: s.node_temp_k.clone(),
                         blown: s.blown,
@@ -343,6 +351,9 @@ impl MicroDeviceWorld {
             // What a sensor sees has nothing to do with its heat: kept whatever the model.
             device.sense_range_m = d.sense_range_m;
             device.triggered = d.triggered && d.sense_range_m.is_some();
+            // What a device fires, and how long it has rested, are kept just the same.
+            device.emp_range_m = d.emp_range_m;
+            device.emp_cooldown_s = d.emp_cooldown_s;
             if same_model {
                 Self::restore_state(
                     device,

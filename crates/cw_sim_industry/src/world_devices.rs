@@ -19,6 +19,10 @@
 //! **Proximity.** A device with a `sense_range_m` is an open switch until a target comes that near
 //! ([`MicroDeviceWorld::set_nearby_targets`]).
 //!
+//! **EMP.** A device with an `emp_range_m` fires an [`EmpPulse`] while its coil carries power,
+//! once per [`EMP_COOLDOWN_S`]; the app takes the pulses and stuns what they reach. The pulse is a
+//! signal: it costs the books nothing.
+//!
 //! **Books.** `generator_in + bench_in = device_in + wire_loss + source_loss + dumped +
 //! buffered` exactly,
 //! and every device's own ledger closes (`electrical in = light + heat to ambient + stored`).
@@ -47,6 +51,10 @@ pub const MAX_DEVICE_STEP_S: f32 = 0.1;
 /// A tripped device closes again this far below its trip point, K: the band a thermostat keeps
 /// its hot spot in.
 pub const TRIP_HYSTERESIS_K: f32 = 30.0;
+/// Seconds between two EMP pulses of one device.
+pub const EMP_COOLDOWN_S: f32 = 8.0;
+/// Electrical power a device needs to fire an EMP pulse, W.
+pub const EMP_MIN_POWER_W: f64 = 1.0;
 /// Margin kept below the buffer when the bus voltage is clamped, so rounding never draws a
 /// buffer below zero.
 const CLAMP_MARGIN: f64 = 1.0e-12;
@@ -97,6 +105,17 @@ pub struct DevicePose {
     pub yaw_rad: f32,
     /// World length of the 32-cell grid edge, m.
     pub scale_m: f32,
+}
+
+/// One EMP pulse of a placed device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmpPulse {
+    /// The device that fired it.
+    pub device_id: u32,
+    /// Where it fired from, world metres.
+    pub pos_m: DVec3,
+    /// How far it reaches, m.
+    pub range_m: f32,
 }
 
 /// One step of a placed device.
@@ -158,6 +177,11 @@ pub struct PlacedMicroDevice {
     /// A target was in range at the last [`MicroDeviceWorld::set_nearby_targets`]. Without a
     /// `sense_range_m` it means nothing and stays false.
     pub triggered: bool,
+    /// It fires an EMP pulse of this reach while its coil carries power, m (`None`: it fires
+    /// none).
+    pub emp_range_m: Option<f32>,
+    /// Seconds until it may fire again.
+    pub emp_cooldown_s: f32,
     /// Its terminals in grid edges from the foot of the device (`None`: no such port).
     pins: [Option<Vec3>; 2],
     node: BlackBoxNode,
@@ -356,6 +380,8 @@ pub struct MicroDeviceWorld {
     buses: BTreeMap<u64, Bus>,
     ledger: WorldLedger,
     ambient_k: f32,
+    /// The EMP pulses fired since the last [`MicroDeviceWorld::take_emp_pulses`].
+    emp_pulses: Vec<EmpPulse>,
     pub(crate) net: WireNet,
 }
 
@@ -369,6 +395,7 @@ impl MicroDeviceWorld {
             buses: BTreeMap::new(),
             ledger: WorldLedger::default(),
             ambient_k,
+            emp_pulses: Vec::new(),
             net: WireNet::default(),
         }
     }
@@ -452,6 +479,8 @@ impl MicroDeviceWorld {
             tripped: false,
             sense_range_m: None,
             triggered: false,
+            emp_range_m: None,
+            emp_cooldown_s: 0.0,
             grid,
             compiled,
             mesh,
@@ -533,6 +562,7 @@ impl MicroDeviceWorld {
         for d in &mut self.devices {
             d.node.reset();
             d.tripped = false;
+            d.emp_cooldown_s = 0.0;
             d.reading = DeviceReading::default();
         }
         self.net.cool(self.ambient_k);
@@ -566,6 +596,11 @@ impl MicroDeviceWorld {
                 da.total_cmp(&db).then(a.id.cmp(&b.id))
             })
             .map(|g| g.id)
+    }
+
+    /// The EMP pulses fired since the last call, oldest first, and forgets them.
+    pub fn take_emp_pulses(&mut self) -> Vec<EmpPulse> {
+        std::mem::take(&mut self.emp_pulses)
     }
 
     /// Advances every device by `dt_s` (at most [`MAX_DEVICE_STEP_S`]): takes in what the
@@ -673,6 +708,28 @@ impl MicroDeviceWorld {
                 }
             }
         }
+        // The EMP emitters fire while their coils carry power, then rest for their cooldown.
+        let mut fired: Vec<EmpPulse> = Vec::new();
+        for d in &mut self.devices {
+            d.emp_cooldown_s = (d.emp_cooldown_s - dt_s).max(0.0);
+            let Some(range_m) = d.emp_range_m else {
+                continue;
+            };
+            let live = d.emp_cooldown_s <= 0.0
+                && !d.state().blown
+                && !d.is_open()
+                && d.reading.power_w >= EMP_MIN_POWER_W;
+            if !live {
+                continue;
+            }
+            d.emp_cooldown_s = EMP_COOLDOWN_S;
+            fired.push(EmpPulse {
+                device_id: d.id,
+                pos_m: d.pose.pos_m,
+                range_m,
+            });
+        }
+        self.emp_pulses.extend(fired);
         // Next demand: the devices' power plus a refill of the buffer; the excess is dumped.
         for (id, bus) in &mut self.buses {
             let w = wanted_w.get(id).copied().unwrap_or(0.0);

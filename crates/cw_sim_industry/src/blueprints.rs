@@ -22,6 +22,8 @@ pub const THERMAL_RELAY_TRIP_TEMP_K: f32 = 420.0;
 pub const BEACON_STROBE_TRIP_TEMP_K: f32 = 1000.0;
 /// How far the proximity sensor sees, m.
 pub const PROXIMITY_SENSOR_RANGE_M: f32 = 6.0;
+/// How far the EMP emitter throws its pulse, m.
+pub const EMP_RANGE_M: f32 = 8.0;
 
 /// A starter component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,11 +61,15 @@ pub enum Blueprint {
     /// Two conductor pads on a refractory base, joined by an indicator strip. A device of it with
     /// [`Blueprint::sense_range_m`] set conducts only while a target is that near.
     ProximitySensor,
+    /// A coil of the heater element wound through the whole block above a refractory base,
+    /// between two conductor terminals and their capacitor plates. A live device of it with
+    /// [`Blueprint::emp_range_m`] set fires a pulse at its own power.
+    EmpDischarge,
 }
 
 impl Blueprint {
     /// Every blueprint, in menu order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::ResistorBar,
         Self::FuseHeater,
         Self::MicroLamp,
@@ -77,9 +83,10 @@ impl Blueprint {
         Self::HeaterCoil,
         Self::BeaconStrobe,
         Self::ProximitySensor,
+        Self::EmpDischarge,
     ];
     /// The circuits (with ports) among [`Blueprint::ALL`].
-    pub const CIRCUITS: [Self; 8] = [
+    pub const CIRCUITS: [Self; 9] = [
         Self::ResistorBar,
         Self::FuseHeater,
         Self::MicroLamp,
@@ -88,6 +95,7 @@ impl Blueprint {
         Self::HeaterCoil,
         Self::BeaconStrobe,
         Self::ProximitySensor,
+        Self::EmpDischarge,
     ];
     /// The tools (without ports) among [`Blueprint::ALL`].
     pub const TOOLS: [Self; 5] = [
@@ -114,6 +122,7 @@ impl Blueprint {
             Self::HeaterCoil => "Heater coil",
             Self::BeaconStrobe => "Beacon strobe",
             Self::ProximitySensor => "Proximity sensor",
+            Self::EmpDischarge => "EMP emitter",
         }
     }
 
@@ -135,6 +144,14 @@ impl Blueprint {
         }
     }
 
+    /// How far a device built from `self` throws an EMP pulse, m (`None`: it fires none).
+    pub fn emp_range_m(self) -> Option<f32> {
+        match self {
+            Self::EmpDischarge => Some(EMP_RANGE_M),
+            _ => None,
+        }
+    }
+
     /// Builds the grid from the materials of `registry`.
     pub fn build(self, registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
         match self {
@@ -148,6 +165,7 @@ impl Blueprint {
             Self::HeaterCoil => heater_coil(registry),
             Self::BeaconStrobe => beacon_strobe(registry),
             Self::ProximitySensor => proximity_sensor(registry),
+            Self::EmpDischarge => emp_discharge(registry),
             Self::ResistorBar | Self::FuseHeater | Self::MicroLamp => self.build_circuit(registry),
         }
     }
@@ -356,6 +374,63 @@ fn beacon_strobe(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintErro
         let port = g.add_port(name)?;
         g.add_port_box(port, (x, 3, z), (x + 1, 6, z + ROD))?;
     }
+    Ok(g)
+}
+
+/// The EMP emitter: one strand of the heater element wound to and fro through the block above a
+/// refractory base, between two conductor terminals.
+///
+/// The strand is what the supply sees: 5.4 m of a cell across is about 6 ohm, so on 12 V it draws
+/// some 2 A and sheds a couple of dozen watts over a tenth of a square metre — warm, bright
+/// orange at most and far from the melt of the element, never a glowing filament. The coil is the
+/// capacitor: a device with an [`Blueprint::emp_range_m`] fires the charge of its last step.
+///
+/// The terminals stand in the corners of z at the two ends of the strand, so no run touches one
+/// anywhere but at its ends. Base, terminals and strand hang together, so the grid compiles as
+/// one body and reads as no tool: every slice the shape compiler takes is at least two cells
+/// thick.
+fn emp_discharge(registry: &MaterialRegistry) -> Result<MicroGrid, BlueprintError> {
+    const LAYERS: u8 = 13;
+    const RUNS: u8 = 16;
+    let (near, far) = (3u8, 29u8);
+    let mut g = MicroGrid::new(BLUEPRINT_CELL_M)?;
+    let conductor = Some(best_conductor(registry)?);
+    let element = Some(heater_element(registry)?);
+    g.fill_box(
+        (0, 0, 0),
+        (32, 2, 32),
+        Some(refractory_insulator(registry)?),
+    );
+    // The terminal the strand starts at, and the tall one it ends at.
+    g.fill_box((0, 2, 0), (2, 6, 4), conductor);
+    g.fill_box((0, 2, 28), (2, 32, 32), conductor);
+    for layer in 0..LAYERS {
+        let y = 3 + 2 * layer;
+        for run in 0..RUNS {
+            // Every other layer is wound back.
+            let z = if layer % 2 == 0 {
+                2 * run
+            } else {
+                2 * (RUNS - 1 - run)
+            };
+            g.fill_box((near, y, z), (far, y + 1, z + 1), element);
+            // The turn into the next run, or up into the next layer.
+            let x = if run % 2 == 0 { far - 1 } else { near };
+            if run + 1 < RUNS {
+                let between = if layer % 2 == 0 { z + 1 } else { z - 1 };
+                g.set((x, y, between), element)?;
+            } else if layer + 1 < LAYERS {
+                g.set((x, y + 1, z), element)?;
+            }
+        }
+    }
+    // The ends of the strand reach the terminals.
+    g.set((near - 1, 3, 0), element)?;
+    g.set((near - 1, 3 + 2 * (LAYERS - 1), 2 * (RUNS - 1)), element)?;
+    let a = g.add_port("A")?;
+    g.add_port_box(a, (0, 2, 0), (1, 6, 4))?;
+    let b = g.add_port("B")?;
+    g.add_port_box(b, (0, 2, 28), (1, 32, 32))?;
     Ok(g)
 }
 

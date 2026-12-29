@@ -16,6 +16,12 @@ use glam::DVec3;
 /// Most attacks kept for a reader that does not take them; the oldest are dropped first (an
 /// attack nobody looked at for that long has missed).
 pub(crate) const MAX_PENDING_ATTACKS: usize = 256;
+/// Seconds a hostile unit keeps going for the place it last saw the player after losing sight.
+pub const AGGRO_MEMORY_S: f32 = 4.0;
+/// Height of a hostile unit's eyes above its feet, as a share of its body height.
+const EYE_HEIGHT_FRAC: f64 = 0.85;
+/// Height of the player's eyes above their feet, m.
+const PLAYER_EYE_HEIGHT_M: f64 = 1.55;
 
 /// The volume a projectile can hit: an upright cylinder around the body.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,18 +156,61 @@ impl Animals {
         self.remove_body(i, DeathCause::Destroyed, false);
     }
 
-    /// The player's position, if agent `i` is hostile and notices them.
-    pub(crate) fn quarry(&self, i: usize, env: &Env<'_>) -> Option<DVec3> {
+    /// Where hostile unit `i` saw the player with a clear sight line: within its detect range, both
+    /// eyes above the ground and no wall between them. Seeing them refreshes how long it remembers
+    /// them and where they were.
+    pub(crate) fn quarry(&mut self, i: usize, env: &Env<'_>) -> Option<DVec3> {
+        let spec = &self.species[self.agents[i].species.index()].spec;
+        if !spec.hostile_to_player {
+            return None;
+        }
+        let player_m = env.player_m?;
         let a = &self.agents[i];
-        let spec = &self.species[a.species.index()].spec;
-        env.player_m.filter(|p| {
-            spec.hostile_to_player && p.distance(a.pos_m) <= f64::from(spec.detect_range_m)
-        })
+        let distance_m = player_m.distance(a.pos_m);
+        let (eye_height_m, reach_m) = (
+            EYE_HEIGHT_FRAC * f64::from(spec.body.height_m),
+            f64::from(spec.detect_range_m),
+        );
+        if distance_m > reach_m {
+            return None;
+        }
+        let eyes = a.pos_m + DVec3::Y * eye_height_m;
+        let head = player_m + DVec3::Y * PLAYER_EYE_HEIGHT_M;
+        if !env.terrain.has_line_of_sight(eyes, head) {
+            return None;
+        }
+        let a = &mut self.agents[i];
+        a.last_seen_player_m = Some(player_m);
+        a.aggro_memory_s = AGGRO_MEMORY_S;
+        Some(player_m)
     }
 
-    /// Hostile unit `i` runs at the player and strikes, once per attack interval, from its
-    /// attack range.
-    pub(crate) fn pursue(&mut self, i: usize, env: &Env<'_>, player_m: DVec3) {
+    /// Where hostile unit `i` still remembers the player, if its memory has not run out; the
+    /// memory is counted down one tick and dropped when it is spent. It never turns into the
+    /// player's true position: a unit that lost sight goes to where they vanished.
+    pub(crate) fn remembered(&mut self, i: usize, env: &Env<'_>) -> Option<DVec3> {
+        if !self.species[self.agents[i].species.index()]
+            .spec
+            .hostile_to_player
+        {
+            return None;
+        }
+        let a = &mut self.agents[i];
+        if a.aggro_memory_s <= 0.0 {
+            a.last_seen_player_m = None;
+            return None;
+        }
+        a.aggro_memory_s = count_down(a.aggro_memory_s, env.dt_s);
+        let seen = a.last_seen_player_m;
+        if a.aggro_memory_s <= 0.0 {
+            a.last_seen_player_m = None;
+        }
+        seen
+    }
+
+    /// Hostile unit `i` runs at `target_m` and, when `may_attack` says that what stands there is
+    /// the player in plain sight, strikes once per attack interval from its attack range.
+    pub(crate) fn pursue(&mut self, i: usize, env: &Env<'_>, target_m: DVec3, may_attack: bool) {
         let spec = &self.species[self.agents[i].species.index()].spec;
         let (run, range, damage, interval) = (
             f64::from(spec.run_speed_m_s),
@@ -174,13 +223,13 @@ impl Animals {
         a.target = None;
         a.goal_m = None;
         a.chase_s = 0.0;
-        let to = xz(player_m) - xz(a.pos_m);
-        if player_m.distance(a.pos_m) > range {
+        let to = xz(target_m) - xz(a.pos_m);
+        if target_m.distance(a.pos_m) > range {
             // Up to the edge of the range, not into the player; closer to one who stands higher.
-            let up = player_m.y - a.pos_m.y;
+            let up = target_m.y - a.pos_m.y;
             let stop_m = 0.9 * (range * range - up * up).max(0.0).sqrt();
             let speed = run.min((to.length() - stop_m).max(0.0) / env.dt_s);
-            self.walk(i, env, Some(xz(player_m)), speed);
+            self.walk(i, env, Some(xz(target_m)), speed);
             return;
         }
         if to.length() > 1.0e-6 {
@@ -188,7 +237,8 @@ impl Animals {
             let diff = wrap_pi(to.x.atan2(to.y) - f64::from(a.yaw_rad));
             a.yaw_rad = wrap_pi(f64::from(a.yaw_rad) + diff.clamp(-turn, turn)) as f32;
         }
-        if a.attack_cooldown_s > 0.0 {
+        // Where the player vanished there is nobody to strike: it waits and looks about.
+        if !may_attack || a.attack_cooldown_s > 0.0 {
             return;
         }
         a.attack_cooldown_s = interval;
@@ -197,7 +247,7 @@ impl Animals {
             attacker: a.id,
             species: a.species,
             pos_m: a.pos_m,
-            target_m: player_m,
+            target_m,
             damage,
         };
         let mut shared = lock(&self.shared);

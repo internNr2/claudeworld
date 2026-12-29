@@ -65,6 +65,11 @@ struct AnimalSave {
     stun_remaining_s: f32,
     #[serde(default)]
     attack_cooldown_s: f32,
+    /// `None` in saves from before machines remembered the player: it lost them, or never saw them.
+    #[serde(default)]
+    last_seen_player_m: Option<DVec3>,
+    #[serde(default)]
+    aggro_memory_s: f32,
     /// `None` in saves from before there were machines: where it stands.
     #[serde(default)]
     home_m: Option<DVec2>,
@@ -136,6 +141,8 @@ fn is_sound(a: &Animal) -> bool {
         && a.health > 0.0
         && timer(a.stun_remaining_s)
         && timer(a.attack_cooldown_s)
+        && timer(a.aggro_memory_s)
+        && a.last_seen_player_m.is_none_or(DVec3::is_finite)
         && a.home_m.is_finite()
         && [a.goal_m, a.food_memory_m, a.water_memory_m]
             .into_iter()
@@ -166,6 +173,8 @@ impl Animals {
             health: Some(a.health),
             stun_remaining_s: a.stun_remaining_s,
             attack_cooldown_s: a.attack_cooldown_s,
+            last_seen_player_m: a.last_seen_player_m,
+            aggro_memory_s: a.aggro_memory_s,
             home_m: Some(a.home_m),
             grounded: a.grounded,
         });
@@ -209,6 +218,8 @@ impl Animals {
                 rest_s: s.rest_s,
                 stun_remaining_s: s.stun_remaining_s,
                 attack_cooldown_s: s.attack_cooldown_s,
+                last_seen_player_m: s.last_seen_player_m,
+                aggro_memory_s: s.aggro_memory_s,
                 home_m: s.home_m.unwrap_or(DVec2::new(s.pos_m.x, s.pos_m.z)),
                 grounded: s.grounded,
                 ..Animal::new(

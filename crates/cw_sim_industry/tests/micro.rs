@@ -344,9 +344,10 @@ fn mesh_is_watertight_and_greedy() {
     }
     for bp in Blueprint::CIRCUITS {
         let m = bake_micro_mesh(&bp.build(&reg).expect("bp"), &reg);
-        // The heater coil's 240 separate runs of wire have more faces than anything else.
+        // The heater coil's 240 separate runs of wire have more faces than anything else; the EMP
+        // emitter is the same kind of winding through the whole block.
         let most = match bp {
-            Blueprint::HeaterCoil => 5000,
+            Blueprint::HeaterCoil | Blueprint::EmpDischarge => 5000,
             _ => 2000,
         };
         assert!(
