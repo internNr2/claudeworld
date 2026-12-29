@@ -94,6 +94,8 @@ pub mod stream {
     pub const STRUCTURE_CHIPS: u64 = 38;
     /// Relief between the pixels of a real elevation model.
     pub const DEM_DETAIL: u64 = 39;
+    /// Worn edges of the real roads.
+    pub const ROAD_WEAR: u64 = 40;
 }
 
 /// Builds an OpenSimplex2 noise source.

@@ -7,8 +7,8 @@ use cw_core::coords::{ChunkPos, VoxelPos};
 use cw_core::glam::{IVec3, UVec3};
 use cw_data::pack::read_ron;
 use cw_data::{
-    DataPack, DemRaster, MaterialRegistry, PinnedStructure, StructureKind, StructureRegistry,
-    TerrainDem,
+    DataPack, DemRaster, MaterialRegistry, PinnedStructure, RoadRegistry, StructureKind,
+    StructureRegistry, TerrainDem,
 };
 use cw_sim::{Sim, SimEvent, VoxelBox};
 use cw_sim_structural::Structural;
@@ -634,4 +634,38 @@ fn the_tuscany_pack_makes_a_world() {
         loose.len(),
         sample.len()
     );
+
+    // Round 19: the real streets of Porto Santo Stefano are paved into the terrain.
+    let roads = RoadRegistry::load_file(&file(cw_data::ROADS_FILE), &registry).expect("roads");
+    let paved = source.with_roads(&roads, &registry).expect("roads");
+    assert!(
+        paved.road_segments() > 900,
+        "{} segments",
+        paved.road_segments()
+    );
+    // A street in the middle of the town that no building stands on, on dry land.
+    let street = (roads.roads.iter())
+        .flat_map(|r| r.points_m.iter().map(move |p| (r, p)))
+        .filter(|(_, p)| (p.0 - 2000.0).abs() < 300.0 && (p.1 - 2000.0).abs() < 300.0)
+        .find(|(_, p)| {
+            let (x, z) = (((p.0 / 0.1) as i32), ((p.1 / 0.1) as i32));
+            let (xm, zm) = ((x as f32 + 0.5) * 0.1, (z as f32 + 0.5) * 0.1);
+            paved.surface_height_m(xm, zm) > config.sea_level_m + 1.0
+                && plan.water_level_m(xm, zm).is_nan()
+                && !sample.iter().any(|s| s.contains_xz(x, z))
+        })
+        .expect("a street in the middle of the town");
+    let (road, (px, pz)) = street;
+    let (vx, vz) = ((px / 0.1) as i32, (pz / 0.1) as i32);
+    let bed = registry.id_of(&road.material).expect("material");
+    let mut vox = Voxels::new(&paved);
+    let mut laid = 0;
+    for dz in -2..=2 {
+        for dx in -2..=2 {
+            let (x, z) = (vx + dx, vz + dz);
+            let j = ground_j(&paved, x, z);
+            laid += usize::from(vox.get(x, j, z).material() == bed);
+        }
+    }
+    assert!(laid >= 9, "{laid} of 25 columns of the street are paved");
 }

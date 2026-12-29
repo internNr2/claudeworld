@@ -19,6 +19,7 @@ pub mod projectiles;
 pub mod reaction;
 pub mod recipes;
 pub mod registry;
+pub mod roads;
 pub mod scatter;
 pub mod stamp;
 pub mod structures;
@@ -70,6 +71,10 @@ pub use recipes::{
     PartKind, RecipeDef, RecipeInput, RecipeOutput, RecipeTime, RecipesData, RecipesError,
 };
 pub use registry::{MaterialRegistry, voxel_mass_mg};
+pub use roads::{
+    MAX_ROAD_WIDTH_M, MIN_ROAD_LENGTH_M, MIN_ROAD_WIDTH_M, ROAD_GRID_M, ROADS_FILE, ResolvedRoad,
+    RoadDef, RoadError, RoadKind, RoadRegistry,
+};
 pub use scatter::{
     MAX_CLUSTER_COUNT, MAX_CLUSTER_RADIUS_M, MAX_NEAR_M, MAX_STYLE_LAYERS, MIN_PHYSICAL_SCALE,
     PhysicalProp, ResolvedPickup, ResolvedScatterRule, ScatterKind, ScatterPickup, ScatterRegistry,

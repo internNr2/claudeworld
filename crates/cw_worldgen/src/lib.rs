@@ -13,6 +13,7 @@ pub mod grid;
 pub mod lab;
 pub mod noise;
 pub mod plan;
+pub mod roads;
 pub mod structures;
 pub mod test_scene;
 

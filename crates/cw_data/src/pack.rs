@@ -24,7 +24,11 @@ pub const MANIFEST_FILE: &str = "pack.ron";
 /// The directory of `assets/data` that is read as a whole: a pack may add files to it.
 const MATERIALS: &str = "materials";
 /// Files a pack may add at its root though `assets/data` has none.
-const PACK_ONLY: [&str; 2] = [MANIFEST_FILE, crate::dem::TERRAIN_DEM_FILE];
+const PACK_ONLY: [&str; 3] = [
+    MANIFEST_FILE,
+    crate::dem::TERRAIN_DEM_FILE,
+    crate::roads::ROADS_FILE,
+];
 
 /// The pack this process loads its data through.
 static ACTIVE: OnceLock<DataPack> = OnceLock::new();
