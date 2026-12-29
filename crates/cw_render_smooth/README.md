@@ -528,3 +528,7 @@ Voxels stay the truth; meshes here are proxies of them.
 ## R18 stage 2: ghosts of building pieces
 
 `SmoothRenderer::set_piece_ghost(Option<PieceGhost>)` draws a piece that is not there yet: the faces of its voxels that look at the eye as translucent quads, its silhouette as lines. It shares the pass, pipeline and shader of the sculpting guides (`micro_devices/sculpt_overlay.rs`); without a ghost nothing is built, uploaded or drawn. The voxel renderer has no ghost.
+
+## R19: anti-tiling breakup of large faces
+
+`smooth_terrain.wgsl` `wall_breakup(wp, k)` breaks the visible repeat of the photoscan tiles on big planes (ruin walls, player cabins, cliffs): three world-space octaves (about 3 m and 8 m, plus stain bands in the height whose phase moves with the horizontal position) drive `+-12 %` of warm/cool albedo and `+-0.08` of roughness. It is pure ALU — three value-noise lattices, no texture fetch and no new binding — and returns at once where `k = steep * detail_range` is zero, so level ground pays nothing and the Metal register budget is unchanged. Applied in `shade_chunk` and `shade_ground` between the existing rain-streak stains and the 60 m / 250 m macro tint.

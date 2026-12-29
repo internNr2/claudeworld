@@ -55,6 +55,9 @@ pub enum WorldgenError {
     /// The structure rules (`structures.ron`) could not be loaded or resolved.
     #[error("cannot load structure rules: {0}")]
     Structures(#[from] cw_data::StructureError),
+    /// The real roads (`roads.ron`) could not be loaded or resolved.
+    #[error("cannot load roads: {0}")]
+    Roads(#[from] cw_data::RoadError),
     /// A cached plan file is corrupt, truncated or from another format version.
     #[error("bad plan file {}: {reason}", path.display())]
     BadPlanFile {

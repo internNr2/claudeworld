@@ -1,6 +1,6 @@
 # Claudeworld — Project Status
 
-> Last updated: 2026-12-28 · Rounds 1–17 complete, Round 18 Stages 1 (sharp architecture) and 2 (Build Mode, on `feat/r18-s2-modular-building-tool`) · **1,568 passing tests**, 0 clippy warnings.
+> Last updated: 2026-12-29 · Rounds 1–18 complete, Round 19 (real OSM roads, anti-tiling wall weathering, on `feat/r19-osm-roads-arch-textures`) · **1,587 passing tests**, 0 clippy warnings.
 > Target hardware: MacBook Pro M1 Pro (10 cores, 32 GB unified memory, macOS Metal).
 
 ---
@@ -20,7 +20,8 @@ cargo run --release -p cw_app -- --renderer smooth --world /tmp/cw_factory_demo 
 # Survive on the real Monte Argentario: its terrain, coves and ruined buildings
 cargo run --release -p cw_app -- --renderer smooth --pack packs/tuscany_2100 --world worlds/tuscany --survival
 
-# Make a pack of any other place (needs uv; writes the heightmap, terrain_dem.ron, structures.ron and map.png)
+# Make a pack of any other place (needs uv; writes the heightmap, terrain_dem.ron, structures.ron,
+# roads.ron and map.png)
 uv run scripts/fetch_region.py --lat 42.422 --lon 11.115 --size-km 4.0 --out packs/tuscany_2100
 
 # Run the full quality gate (fmt, clippy -D warnings, nextest, doc tests)
@@ -213,6 +214,17 @@ GPU frame, p50 in ms (hillside above Porto Santo Stefano, AC power, 3200x1800 ou
 - **Mass is exact in survival:** only voxels that were free are paid for, plants that make way go into the pack, water is pushed aside, and a stamp that cannot be paid changes nothing. Flying builds for free.
 - Pieces are ordinary placed voxels: they can be dug, shot and brought down. A test walks a body through the doorway and up the stairs.
 - `--set build_demo=1` builds a cabin and holds the ghost of its next wall.
+
+### Real Roads & Weathered Walls (Round 19)
+
+**Stage 1: the real streets of the map are in the terrain**
+- **`roads.ron` of a pack:** the OSM `highway` ways of the square (secondary, tertiary, residential, unclassified, service, track, path, footway) as polylines in metres, each with a kind (`Paved`, `Track`, `Footpath`), a width (4.5 / 2.8 / 1.5 m), a roadbed and a shoulder material. `scripts/fetch_region.py` writes it (`--roads-only`: nothing else), simplified to 2 m (Douglas–Peucker): `packs/tuscany_2100/roads.ron` is 195 KB, 940 pieces, 165 km. Validation refuses unknown materials and impossible numbers; a world whose data has no file has no roads at all (`RoadRegistry::load_optional_bundled`).
+- **O(1) per chunk:** the runs between the points of every polyline are indexed in a 64 m grid when the generator is built, so a chunk tests only the few that can reach it, in file order; chunk order and thread count cannot change a voxel. The top two surface voxels (one at the worn rim) become the roadbed and the outer fifth of the width gives way to the shoulder material in organic clumps, so a road is a weathered ribbon and not a clean stripe. Water and the footprints of ruins keep their own ground.
+- **The corridor stays open:** trees keep their crown radius plus 0.8 m off it, boulders their radius plus 0.5 m, and the plant cover on the bed is cleared. A chunk that holds either bed row stamps its share, so the two-voxel bed runs on across the 3.2 m chunk border.
+- **Procedural worlds are untouched:** with no `roads.ron` every test short-circuits and `chunk_content_hashes_match_the_recorded_values` still matches. The real town has its streets now (a test walks the columns of a street in the middle of Porto Santo Stefano and finds the roadbed).
+
+**Stage 2: large walls stop looking tiled**
+- **`wall_breakup` in `smooth_terrain.wgsl`:** three world-space octaves (about 3 m and 8 m, plus stain bands in the height whose phase moves with the horizontal position) drive ±12 % warm/cool albedo and ±0.08 roughness on steep, near faces: ruin shells, player cabins and cliffs lose the printed grid of the photoscan tile and gain the damp bands and dusty patches of old stone. Pure ALU — three value-noise lattices, no texture fetch and no new binding — with an early return where the share is zero, so level ground pays nothing and the Metal register budget is unchanged.
 
 ---
 

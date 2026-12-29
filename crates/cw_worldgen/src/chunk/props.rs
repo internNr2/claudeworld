@@ -11,6 +11,7 @@
 //! air (the downhill side). The renderer's proxy test checks exactly that state.
 
 use super::{CS, PlanChunkSource};
+use crate::roads;
 use crate::structures;
 use cw_core::consts::{CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
@@ -246,6 +247,10 @@ impl PlanChunkSource {
             return None;
         }
         if self.tree_trunk_near(xm, zm, scale * 0.6 + TREE_CLEARANCE_M) {
+            return None;
+        }
+        // Neither may a boulder sit on a roadbed or its verge.
+        if self.road_near(xm, zm, scale + roads::PROP_CLEARANCE_M) {
             return None;
         }
         let up = Vec3::Y.lerp(normal, rule.align_to_normal).normalize();

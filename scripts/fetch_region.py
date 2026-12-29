@@ -2,13 +2,13 @@
 # requires-python = ">=3.11"
 # dependencies = ["numpy>=2", "pillow>=11", "scipy>=1.14"]
 # ///
-"""Fetches real elevation and buildings of a region into a data pack.
+"""Fetches real elevation, buildings and roads of a region into a data pack.
 
     uv run scripts/fetch_region.py --lat 42.422 --lon 11.115 --size-km 4.0 --out packs/tuscany_2100
 
-Writes heightmap.png, terrain_dem.ron, structures.ron and map.png (the real map of the same square,
-for the minimap; alone with --map-only); other files of the pack are left alone. The map must be
-credited: set `map_credit` in pack.ron.
+Writes heightmap.png, terrain_dem.ron, structures.ron, roads.ron and map.png (the real map of the
+same square, for the minimap; alone with --map-only, or alone with --roads-only); other files of the
+pack are left alone. The map must be credited: set `map_credit` in pack.ron.
 World axes: x runs east, z runs south, the origin is the north-west corner of the region.
 """
 
@@ -43,6 +43,23 @@ SHORE_M = 1.5  # lowest ground that is built on
 LANDMARKS = {"church", "chapel", "cathedral", "castle", "tower", "monastery", "villa", "ruins"}
 TOWERS = {"church", "cathedral", "tower", "castle"}
 SHEDS = {"shed", "garage", "garages", "hut", "roof", "farm_auxiliary", "greenhouse", "ruins"}
+# The highway classes that survived as roads (Overpass extended regex): the ones people walk and
+# drive on, not motorways and not the steps of a stairway.
+ROAD_CLASSES = "^(secondary|tertiary|residential|unclassified|service|track|path|footway)$"
+# highway class -> (kind, width_m, material, shoulder_material) of `cw_data::roads`.
+ROAD_STYLES = {
+    "secondary": ("Paved", 4.5, "basalt", "gravel"),
+    "tertiary": ("Paved", 4.5, "basalt", "gravel"),
+    "residential": ("Paved", 4.5, "gravel", "gravel"),
+    "unclassified": ("Paved", 4.5, "gravel", "gravel"),
+    "service": ("Paved", 4.5, "gravel", "gravel"),
+    "track": ("Track", 2.8, "gravel", "loam"),
+    "path": ("Footpath", 1.5, "sand", "loam"),
+    "footway": ("Footpath", 1.5, "sand", "loam"),
+}
+ROAD_SIMPLIFY_M = 2.0  # Douglas-Peucker tolerance of the polylines, m
+ROAD_MARGIN_M = 30.0  # how far outside the square a way may run before it is cut, m
+ROAD_MIN_LENGTH_M = 5.0  # shortest piece that is worth keeping, m
 
 
 def get(url, data=None):
@@ -167,6 +184,101 @@ def fetch_buildings(bounds, to_xz, elevation, size_m, limit):
     return kept
 
 
+def simplify(points, tolerance_m):
+    """Douglas-Peucker: the vertices that stay within `tolerance_m` of the polyline are dropped.
+
+    Dense OSM geometry (a vertex every few metres) would make roads.ron ten times larger for no
+    visible gain at the 0.1 m voxel: two metres of tolerance keeps every bend a road shows.
+    """
+    if len(points) < 3:
+        return list(points)
+    keep = [False] * len(points)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(points) - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j <= i + 1:
+            continue
+        (x0, z0), (x1, z1) = points[i], points[j]
+        dx, dz = x1 - x0, z1 - z0
+        span2 = dx * dx + dz * dz
+        best, at = -1.0, -1
+        for k in range(i + 1, j):
+            px, pz = points[k]
+            if span2 <= 0.0:
+                d = math.hypot(px - x0, pz - z0)
+            else:
+                t = max(0.0, min(1.0, ((px - x0) * dx + (pz - z0) * dz) / span2))
+                d = math.hypot(px - (x0 + t * dx), pz - (z0 + t * dz))
+            if d > best:
+                best, at = d, k
+        if best > tolerance_m:
+            keep[at] = True
+            stack.append((i, at))
+            stack.append((at, j))
+    return [p for p, k in zip(points, keep) if k]
+
+
+def length_m(points):
+    return sum(math.hypot(*np.subtract(b, a)) for a, b in zip(points, points[1:]))
+
+
+def fetch_roads(bounds, to_xz, size_m):
+    """The real roads of the region: (kind, width_m, material, shoulder, points, way) each."""
+    query = (
+        f'[out:json][timeout:180];way["highway"~"{ROAD_CLASSES}"]'
+        f'({",".join(f"{b:.6f}" for b in bounds)});out geom;'
+    )
+    ways = json.loads(get(OVERPASS, urllib.parse.urlencode({"data": query}).encode()))["elements"]
+    roads = []
+    for way in ways:
+        style = ROAD_STYLES.get(way.get("tags", {}).get("highway"))
+        geometry = way.get("geometry") or []
+        if style is None or len(geometry) < 2:
+            continue
+        # Ways run in and out of the square: keep the runs of nodes that are inside (plus a margin).
+        runs, run = [], []
+        for node in geometry:
+            x, z = to_xz(node["lat"], node["lon"])
+            inside = -ROAD_MARGIN_M <= x <= size_m + ROAD_MARGIN_M and -ROAD_MARGIN_M <= z <= size_m + ROAD_MARGIN_M
+            if inside:
+                run.append((min(max(x, 0.0), size_m), min(max(z, 0.0), size_m)))
+                continue
+            if run:
+                runs.append(run)
+            run = []
+        if run:
+            runs.append(run)
+        for piece in runs:
+            points = simplify(piece, ROAD_SIMPLIFY_M)
+            if len(points) >= 2 and length_m(points) >= ROAD_MIN_LENGTH_M:
+                roads.append((*style, [(round(x, 1), round(z, 1)) for x, z in points], way["id"]))
+    kinds = {}
+    for kind, *_ in roads:
+        kinds[kind] = kinds.get(kind, 0) + 1
+    total = sum(length_m(r[4]) for r in roads) / 1000
+    print(f"{len(ways)} highways in OpenStreetMap, {len(roads)} pieces kept, {total:.1f} km {kinds}")
+    return roads
+
+
+def write_roads(path, source, roads):
+    """Writes roads.ron (`cw_data::roads`): one line per road, compact so the file stays small."""
+    lines = []
+    for kind, width, material, shoulder, points, way in roads:
+        pts = ",".join(f"({x:g},{z:g})" for x, z in points)
+        lines.append(
+            f'(kind:{kind},width_m:{width:g},material:"{material}",'
+            f'shoulder_material:"{shoulder}",points_m:[{pts}]), // way {way}\n'
+        )
+    body = source + (
+        "// Roads (c) OpenStreetMap contributors, Open Database License (ODbL) 1.0,\n"
+        "// https://www.openstreetmap.org/copyright. The centreline of every highway of the square,\n"
+        "// simplified to 2 m; classes map to the width and the wear of the roadbed.\n"
+        "// Format: `cw_data::roads`.\n(\n    roads: [\n"
+    )
+    path.write_text(body + "        " + "        ".join(lines) + "    ],\n)\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--lat", type=float, required=True, help="centre, degrees north")
@@ -175,6 +287,7 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--max-buildings", type=int, default=220)
     parser.add_argument("--map-only", action="store_true", help="write map.png and nothing else")
+    parser.add_argument("--roads-only", action="store_true", help="write roads.ron and nothing else")
     args = parser.parse_args()
 
     size_m = args.size_km * 1000
@@ -183,6 +296,13 @@ def main():
     to_latlon = lambda x, z: (args.lat - (z - size_m / 2) / lat_m, args.lon + (x - size_m / 2) / lon_m)
     to_xz = lambda lat, lon: (size_m / 2 + (lon - args.lon) * lon_m, size_m / 2 - (lat - args.lat) * lat_m)
     args.out.mkdir(parents=True, exist_ok=True)
+    source = f"// Written by scripts/fetch_region.py: {args.size_km:g} km around {args.lat} N, {args.lon} E.\n"
+
+    if args.roads_only:
+        (south, west), (north, east) = to_latlon(0, size_m), to_latlon(size_m, 0)
+        roads = fetch_roads((south, west, north, east), to_xz, size_m)
+        write_roads(args.out / "roads.ron", source, roads)
+        return
 
     fetch_map(to_latlon, size_m).save(args.out / "map.png", optimize=True)
     if args.map_only:
@@ -192,7 +312,6 @@ def main():
     lo, hi = math.floor(elevation.min()), math.ceil(elevation.max())
     grey = np.round((elevation - lo) / (hi - lo) * 65535).astype(np.uint16)
     Image.fromarray(grey).save(args.out / "heightmap.png", optimize=True)
-    source = f"// Written by scripts/fetch_region.py: {args.size_km:g} km around {args.lat} N, {args.lon} E.\n"
     (args.out / "terrain_dem.ron").write_text(
         f"""{source}// Elevation: AWS Terrain Tiles (Mapzen / Tilezen and their sources, see
 // https://github.com/tilezen/joerd/blob/master/docs/attribution.md);
@@ -230,6 +349,9 @@ def main():
 )
 """
     )
+
+    roads = fetch_roads((south, west, north, east), to_xz, size_m)
+    write_roads(args.out / "roads.ron", source, roads)
 
 
 if __name__ == "__main__":

@@ -796,6 +796,30 @@ fn macro_tint(mn: vec2<f32>) -> vec3<f32> {
     return (1.0 + 0.12 * clamp(m * 1.5, -1.0, 1.0)) * vec3<f32>(1.0 + 0.05 * h, 1.0, 1.0 - 0.05 * h);
 }
 
+// ---- anti-tiling breakup of large faces (ruin walls, cabins, cliffs) ----
+// A photoscan tile repeats every few metres; on one big sandstone wall that reads as a printed
+// grid. Three world-space octaves (about 3 m and 8 m, plus bands in the height) break the repeat
+// up: pure ALU (three hash lattices, no texture fetch), so the register budget of Metal is
+// untouched. `k` is the share of the effect (steepness times the detail range): 0 on level ground,
+// where the early return also skips the whole cost.
+fn wall_breakup(wp: vec3<f32>, k: f32) -> vec3<f32> {
+    if (k <= 0.0) {
+        return vec3<f32>(1.0, 0.0, 0.0);
+    }
+    let fine = vnoise3(wp * 0.33 + vec3<f32>(11.3, 0.0, 5.1)) - 0.5;
+    let broad = vnoise3(wp * 0.13 + vec3<f32>(0.0, 3.7, 23.9)) - 0.5;
+    // Bands in the height, their phase moved by the horizontal position so that two neighbouring
+    // walls never share a stain: damp near the foot, washed stone higher up (the mesh ambient
+    // occlusion already darkens the corners and the base of every wall).
+    let damp = vnoise2(vec2<f32>(wp.y * 0.21, (wp.x + wp.z) * 0.06)) - 0.5;
+    let wash = 0.62 * fine + 0.38 * broad;
+    // x: albedo scale (+-12 %, and up to 6 % darker where the damp bands run), y: warm/cool
+    // balance of the stone, z: roughness offset (+-0.08: wet-looking stains, dusty patches).
+    return vec3<f32>(1.0 + k * (0.24 * wash - 0.12 * max(damp, 0.0)),
+        k * 1.4 * wash,
+        k * (0.12 * damp - 0.05 * wash));
+}
+
 // Weights of the three planar projections (x: faces along x, uv = zy; y: from above, uv = xz;
 // z: faces along z, uv = xy) for a surface normal `n`. Gentle slopes use the top-down projection
 // alone; steeper faces blend all three.
@@ -2257,6 +2281,11 @@ fn shade_ground(in: VsOut, s: FarSurf) -> Opaque {
         albedo *= 1.0 - 0.30 * steep * df * stain_gate * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
         rough = clamp(rough - 0.06 * steep * df * stain_gate * streak.y, 0.05, 1.0);
     }
+    // The tile repeat of a large face: warm/cool patches at 3 to 9 m and the damp bands that run
+    // up it (see `wall_breakup`). Level ground skips it.
+    let face = wall_breakup(wp, steep * df);
+    albedo *= face.x * vec3<f32>(1.0 + 0.08 * face.y, 1.0, 1.0 - 0.08 * face.y);
+    rough = clamp(rough + face.z, 0.05, 1.0);
     let mn = macro_noise(wp);
     albedo *= macro_tint(mn);
     // Gullies, rock beds and geological tones of the hills beyond the voxels.
@@ -2426,6 +2455,11 @@ fn shade_chunk(in: VsOut) -> Opaque {
         albedo *= 1.0 - 0.30 * steep * df * stain_gate * clamp((streak.y - 0.35) * 2.2, 0.0, 1.0);
         rough = clamp(rough - 0.06 * steep * df * stain_gate * streak.y, 0.05, 1.0);
     }
+    // The tile repeat of a large face: warm/cool patches at 3 to 9 m and the damp bands that run
+    // up it (see `wall_breakup`). Level ground skips it.
+    let face = wall_breakup(wp, steep * df);
+    albedo *= face.x * vec3<f32>(1.0 + 0.08 * face.y, 1.0, 1.0 - 0.08 * face.y);
+    rough = clamp(rough + face.z, 0.05, 1.0);
     albedo *= macro_variation(wp);
     let carpet = grass_w * smoothstep(30.0, 60.0, dist) * (1.0 - steep);
     let ndv_c = clamp(dot(n, -d), 0.0, 1.0);

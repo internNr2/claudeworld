@@ -9,6 +9,7 @@ use super::{CS, PlanChunkSource};
 use crate::data::TreeData;
 use crate::error::WorldgenError;
 use crate::noise::smoothstep;
+use crate::roads;
 use cw_core::consts::VOXEL_SIZE_M;
 use cw_core::coords::ChunkPos;
 use cw_core::glam::IVec3;
@@ -436,6 +437,10 @@ impl PlanChunkSource {
         let crown_m =
             species.shape.radius_per_height * species.morph.max_height_m * growth_t.powf(0.85);
         if self.structure_near(xm, zm, crown_m + TREE_STRUCTURE_CLEARANCE_M) {
+            return None;
+        }
+        // Nor a tree whose crown would straddle a road: the corridor stays walkable and open.
+        if self.road_near(xm, zm, crown_m + roads::TREE_CLEARANCE_M) {
             return None;
         }
         Some(TreeSite {

@@ -27,11 +27,12 @@ use crate::data::{BiomeData, PatchConditions, RegolithData, WorldgenData};
 use crate::error::WorldgenError;
 use crate::noise::{Fractal, simplex, smoothstep, stream};
 use crate::plan::{FLAG_LAKE, FLAG_OCEAN, WorldPlan};
+use crate::roads::{RoadColumn, Roads};
 use crate::structures::{GroundColumn, GroundSample, StructureSite, Structures};
 use cliffs::{Cliffs, Terraced};
 use cw_core::consts::{BRICK_SIZE, CHUNK_BRICKS, CHUNK_SIZE, VOXEL_SIZE_M};
 use cw_core::coords::ChunkPos;
-use cw_data::{MaterialRegistry, PlantRegistry, StructureRegistry};
+use cw_data::{MaterialRegistry, PlantRegistry, RoadRegistry, StructureRegistry};
 use cw_voxel::{Brick, BrickArray, Chunk, ChunkSource, Voxel};
 use fastnoise_lite::FastNoiseLite;
 use ores::{OreContext, OreIndex};
@@ -230,6 +231,8 @@ pub struct PlanChunkSource {
     props: props::PropsRt,
     /// The structure rules (ruins).
     structures: Structures,
+    /// The real roads (`roads.ron`) of the world, empty when the data has none.
+    roads: Roads,
 }
 
 fn voxel_of(
@@ -437,6 +440,11 @@ impl PlanChunkSource {
                 &StructureRegistry::load_bundled(registry)?,
                 registry,
             )?,
+            roads: Roads::new(
+                seed,
+                &RoadRegistry::load_optional_bundled(registry)?,
+                registry,
+            )?,
             plan,
         };
         source.place_pinned();
@@ -466,6 +474,24 @@ impl PlanChunkSource {
         Ok(self)
     }
 
+    /// Replaces the roads of the world (those of `roads.ron`) by `roads`: another road pack, or an
+    /// empty registry for a world without roads.
+    pub fn with_roads(
+        mut self,
+        roads: &RoadRegistry,
+        registry: &MaterialRegistry,
+    ) -> Result<Self, WorldgenError> {
+        self.roads = Roads::new(self.plan.config().seed, roads, registry)?;
+        // The cached trees kept clear of the old corridors.
+        self.tree_cache = Mutex::new(trees::TreeCache::default());
+        Ok(self)
+    }
+
+    /// Number of indexed road segments, 0 for a world without roads (exposed for tests).
+    pub fn road_segments(&self) -> usize {
+        self.roads.len()
+    }
+
     /// The structures whose footprint overlaps the rectangle `min_m ..= max_m` (`(x, z)`, metres),
     /// pinned ones included, ordered by grid row, then column. A pure function of the seed, the
     /// plan and the data.
@@ -480,6 +506,12 @@ impl PlanChunkSource {
     fn structure_near(&self, x_m: f32, z_m: f32, radius_m: f32) -> bool {
         self.structures
             .near((x_m, z_m), radius_m, |x, z| self.ground_sample(x, z))
+    }
+
+    /// Whether a road corridor (its roadbed or the verge it wears into) lies within `radius_m`
+    /// (horizontally) of `(x_m, z_m)`.
+    fn road_near(&self, x_m: f32, z_m: f32, radius_m: f32) -> bool {
+        self.roads.near(x_m, z_m, radius_m)
     }
 
     /// What the placement of structures asks about the ground at a point.
@@ -1228,6 +1260,16 @@ impl PlanChunkSource {
                     top_j: columns[c].top_j,
                     wet: columns[c].water_j > columns[c].top_j,
                 });
+        }
+        // The roadbeds go over the ruins' own columns: no ruin is drawn on, but the street it
+        // stands in is paved right up to its walls. Boulders come after, so they keep out of it.
+        if !self.roads.is_empty() {
+            let corridor = self.roads.corridor_of_chunk(pos.0.x, pos.0.z);
+            corridor.stamp(pos, &set.structures, &mut buf, |c| RoadColumn {
+                top_j: columns[c].top_j,
+                cover_top_j: columns[c].top_j + i32::from(columns[c].bush_height),
+                wet: columns[c].water_j > columns[c].top_j,
+            });
         }
         // Physical props last: nothing after them may change the voxels their proxy stands for.
         props::stamp_props(&set.props, pos, &mut buf);
