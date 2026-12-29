@@ -61,5 +61,29 @@
             snap_voxels: 5,
             shape: Slope(thickness_voxels: 3),
         ),
+        // One voxel thin: an eighth of the stone of a wall, for the first shelters and the cover
+        // of a fight.
+        (
+            name: "thin_wall",
+            display_name: "Thin wall",
+            size_voxels: (20, 20, 1),
+            snap_voxels: 5,
+            shape: Box,
+        ),
+        // Waist high (1.0 m): what a body crouches behind.
+        (
+            name: "barricade",
+            display_name: "Barricade",
+            size_voxels: (20, 10, 1),
+            snap_voxels: 5,
+            shape: Box,
+        ),
+        (
+            name: "thin_floor",
+            display_name: "Thin floor",
+            size_voxels: (20, 1, 20),
+            snap_voxels: 5,
+            shape: Box,
+        ),
     ],
 )

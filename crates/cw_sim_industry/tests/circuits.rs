@@ -47,12 +47,14 @@ impl Rig {
         (r, ids)
     }
 
-    /// Like [`Rig::with`], each device with the trip point and the sensing range of its blueprint.
+    /// Like [`Rig::with`], each device with the trip point, the sensing range and the EMP reach
+    /// of its blueprint.
     fn armed(parts: &[Blueprint]) -> (Self, Vec<u32>) {
         let (mut r, ids) = Self::with(parts);
         for (id, bp) in ids.iter().zip(parts) {
             let d = r.world.device_mut(*id).expect("device");
             (d.trip_temp_k, d.sense_range_m) = (bp.trip_temp_k(), bp.sense_range_m());
+            d.emp_range_m = bp.emp_range_m();
         }
         (r, ids)
     }
@@ -900,4 +902,101 @@ fn the_save_keeps_the_sensor_s_range_and_state() {
     let mut world = MicroDeviceWorld::from_save(&plain, &r.reg, AMBIENT_K).expect("load");
     world.step(&[], DT_S);
     assert!(world.device(lamp).expect("lamp").reading().current_a > 0.0);
+}
+
+#[test]
+fn a_proximity_sensor_in_series_with_an_emp_emitter_stuns_what_comes_near() {
+    let (mut r, ids) = Rig::armed(&[Blueprint::ProximitySensor, Blueprint::EmpDischarge]);
+    r.chain(&ids);
+    let (sensor, emp) = (ids[0], ids[1]);
+    assert_eq!(
+        r.world.device(emp).expect("emitter").emp_range_m,
+        Blueprint::EmpDischarge.emp_range_m()
+    );
+    assert_eq!(Blueprint::EmpDischarge.emp_range_m(), Some(8.0));
+    let foot = r.world.device(sensor).expect("sensor").pose.pos_m;
+    let at = |distance_m: f64| (foot + DVec3::new(0.0, 0.0, distance_m)).to_array();
+    // Nobody near: the sensor is open, nothing is fired, and nothing is taken from the battery.
+    r.run(120);
+    assert!(r.world.take_emp_pulses().is_empty());
+    assert_eq!(r.reading(emp).power_w, 0.0);
+    assert_eq!(r.world.ledger().bench_in_j, 0.0);
+    // A target comes within the sensing range: the circuit closes and the emitter fires once.
+    r.world.set_nearby_targets(&[at(5.0)]);
+    r.run(1);
+    let pulses = r.world.take_emp_pulses();
+    assert_eq!(pulses.len(), 1, "{pulses:?}");
+    assert_eq!(
+        (pulses[0].device_id, pulses[0].range_m),
+        (emp, 8.0),
+        "the pulse of the emitter, not of the sensor"
+    );
+    assert_eq!(
+        pulses[0].pos_m,
+        r.world.device(emp).expect("emitter").pose.pos_m,
+        "it fires from the emitter, not from the sensor"
+    );
+    assert!(r.reading(emp).power_w >= 1.0, "{:?}", r.reading(emp));
+    // It rests for eight seconds: the same target in range fires nothing more until then.
+    let cooldown = (f64::from(cw_sim_industry::EMP_COOLDOWN_S) / f64::from(DT_S)) as usize;
+    for step in 0..cooldown + 60 {
+        r.run(1);
+        let fired = r.world.take_emp_pulses();
+        assert_eq!(
+            fired.len(),
+            usize::from(step + 1 > cooldown - 20 && step < cooldown + 20 && step >= cooldown),
+            "step {step}: {fired:?}"
+        );
+        if !fired.is_empty() {
+            break;
+        }
+    }
+    r.world.invariants().expect("the books close");
+}
+
+#[test]
+fn the_save_keeps_the_emp_emitter_and_an_older_save_still_loads() {
+    let (mut r, ids) = Rig::armed(&[Blueprint::ProximitySensor, Blueprint::EmpDischarge]);
+    r.chain(&ids);
+    let emp = ids[1];
+    let near = [r
+        .world
+        .device(ids[0])
+        .expect("sensor")
+        .pose
+        .pos_m
+        .to_array()];
+    r.world.set_nearby_targets(&near);
+    r.run(2);
+    assert!(!r.world.take_emp_pulses().is_empty());
+    let text = r.world.to_save(&r.reg).to_ron().expect("ron");
+    let parsed = MicroWorldSave::from_ron(&text).expect("parse");
+    let loaded = MicroDeviceWorld::from_save(&parsed, &r.reg, AMBIENT_K).expect("load");
+    let d = loaded.device(emp).expect("emitter");
+    assert_eq!(
+        (d.emp_range_m, d.emp_cooldown_s),
+        (
+            Some(8.0),
+            r.world.device(emp).expect("emitter").emp_cooldown_s
+        )
+    );
+    // A save from before there were emitters loads: its devices fire nothing.
+    let mut plain = r.world.to_save(&r.reg);
+    for d in &mut plain.devices {
+        (d.emp_range_m, d.emp_cooldown_s) = (None, 0.0);
+    }
+    let old: String = (plain.to_ron().expect("ron").lines())
+        .filter(|l| {
+            !["emp_range_m:", "emp_cooldown_s:"]
+                .iter()
+                .any(|k| l.contains(k))
+        })
+        .collect();
+    assert_eq!(MicroWorldSave::from_ron(&old).expect("old save"), plain);
+    let mut world = MicroDeviceWorld::from_save(&plain, &r.reg, AMBIENT_K).expect("load");
+    world.set_nearby_targets(&near);
+    for _ in 0..10 {
+        world.step(&[], DT_S);
+    }
+    assert!(world.take_emp_pulses().is_empty());
 }

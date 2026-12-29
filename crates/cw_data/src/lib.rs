@@ -20,6 +20,7 @@ pub mod reaction;
 pub mod recipes;
 pub mod registry;
 pub mod roads;
+pub mod salvage;
 pub mod scatter;
 pub mod stamp;
 pub mod structures;
@@ -74,6 +75,10 @@ pub use registry::{MaterialRegistry, voxel_mass_mg};
 pub use roads::{
     MAX_ROAD_WIDTH_M, MIN_ROAD_LENGTH_M, MIN_ROAD_WIDTH_M, ROAD_GRID_M, ROADS_FILE, ResolvedRoad,
     RoadDef, RoadError, RoadKind, RoadRegistry,
+};
+pub use salvage::{
+    MAX_CACHE_DROP_KG, MAX_CACHE_DROPS, ResolvedSalvageCache, SalvageCacheDef, SalvageCacheError,
+    SalvageCacheRegistry, kind_for_key,
 };
 pub use scatter::{
     MAX_CLUSTER_COUNT, MAX_CLUSTER_RADIUS_M, MAX_NEAR_M, MAX_STYLE_LAYERS, MIN_PHYSICAL_SCALE,

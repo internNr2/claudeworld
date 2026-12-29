@@ -45,6 +45,7 @@ mod png;
 mod power;
 mod render_backend;
 mod root_water;
+mod salvage_caches;
 mod sim_animals;
 mod sim_atmos;
 mod sim_climate;

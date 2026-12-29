@@ -16,7 +16,7 @@ use cw_data::{MaterialRegistry, MicroShape, Phase};
 use cw_render::PointLight;
 use cw_render_smooth::{MaterialGlow, MicroDeviceInstance, MicroDeviceMesh, WireMeshes, WireSpan};
 use cw_sim_industry::{
-    BenchSupply, Blueprint, CompiledBlackBox, DEFAULT_DEVICE_SCALE_M, DevicePose, Feed,
+    BenchSupply, Blueprint, CompiledBlackBox, DEFAULT_DEVICE_SCALE_M, DevicePose, EmpPulse, Feed,
     MicroDeviceWorld, MicroGrid, MicroMesh, MicroWorldSave, Pin, PinRef, REFERENCE_AMBIENT_K,
     WireStock, bake_micro_mesh, compile_blackbox, knife_switch,
 };
@@ -86,6 +86,8 @@ pub struct MicroWorldTool {
     trip_grids: BTreeMap<u64, f32>,
     /// The grids of the proximity switches, and how far they sense, m.
     sense_grids: BTreeMap<u64, f32>,
+    /// The grids of the EMP emitters, and how far they throw a pulse, m.
+    emp_grids: BTreeMap<u64, f32>,
     /// What there is to hear of the devices, their sculpting and wiring, until the app plays it.
     pub cues: Vec<Cue>,
     /// Last placement or fuse message, for the panel.
@@ -124,6 +126,7 @@ impl MicroWorldTool {
         let switch_grids = switch_grids(&registry);
         let trip_grids = grids_with(&registry, Blueprint::trip_temp_k);
         let sense_grids = grids_with(&registry, Blueprint::sense_range_m);
+        let emp_grids = grids_with(&registry, Blueprint::emp_range_m);
         Self {
             world,
             registry,
@@ -140,6 +143,7 @@ impl MicroWorldTool {
             switch_grids,
             trip_grids,
             sense_grids,
+            emp_grids,
             cues: Vec::new(),
             status,
         }
@@ -185,13 +189,26 @@ impl MicroWorldTool {
         self.world.set_nearby_targets(positions_m);
     }
 
-    /// Gives device `id` the trip point and the sensing range of the blueprint its grid is.
+    /// Gives device `id` the trip point, the sensing range and the EMP reach of the blueprint its
+    /// grid is.
     fn set_switching(&mut self, id: u32) {
         if let Some(d) = self.world.device_mut(id) {
             let grid = d.grid.content_hash();
             d.trip_temp_k = self.trip_grids.get(&grid).copied();
             d.sense_range_m = self.sense_grids.get(&grid).copied();
+            d.emp_range_m = self.emp_grids.get(&grid).copied();
         }
+    }
+
+    /// The EMP pulses the emitters fired since the last call.
+    pub fn take_emp_pulses(&mut self) -> Vec<EmpPulse> {
+        self.world.take_emp_pulses()
+    }
+
+    /// The flash and the crack of an EMP pulse at `pos_m`.
+    pub fn emp_flash(&mut self, pos_m: DVec3) {
+        self.sparks.push((pos_m + DVec3::Y * 0.05, 0.0));
+        self.cues.push(Cue::at(SfxKind::EmpFire, pos_m));
     }
 
     /// Takes device `id` and its wires out of the world.

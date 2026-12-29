@@ -226,10 +226,30 @@ GPU frame, p50 in ms (hillside above Porto Santo Stefano, AC power, 3200x1800 ou
 **Stage 2: large walls stop looking tiled**
 - **`wall_breakup` in `smooth_terrain.wgsl`:** three world-space octaves (about 3 m and 8 m, plus stain bands in the height whose phase moves with the horizontal position) drive ±12 % warm/cool albedo and ±0.08 roughness on steep, near faces: ruin shells, player cabins and cliffs lose the printed grid of the photoscan tile and gain the damp bands and dusty patches of old stone. Pure ALU — three value-noise lattices, no texture fetch and no new binding — with an early return where the share is zero, so level ground pays nothing and the Metal register budget is unchanged.
 
+### Stealth, Salvage & the Wired EMP (Round 20)
+
+**Stage 1: machines see, and remember**
+- **Line of sight in the voxels:** a hostile unit notices the player only within `detect_range_m` *and* with a clear sight line between their eyes (`0.85` of the body height) and the player's (`1.55 m`). It is a 3D voxel walk (`cw_voxel::raycast`), so a ruin wall, a barricade or a hillside hides; a window, a doorway, water and foliage do not. Unloaded chunks read as air, exactly as they do to the ground probe, so what an animal can walk through it can see through.
+- **Aggro memory:** seeing the player refreshes where it last saw them and four seconds of memory. Behind cover it walks to that spot, **never to the player's hidden position**, and never strikes what it cannot see: a hit needs the live player in range *and* in sight that tick. When the memory runs out the spot is forgotten and the unit goes back to its patrol. A player behind a wall from the start is never noticed at all.
+- **Tests:** open ground (it closes in and strikes), a solid wall (it wanders past and strikes nothing), a window in that wall (it sees through and strikes), and cover taken mid-fight (no strike behind the wall, aggro gone two seconds after the memory is spent). Both new fields are in the save with `#[serde(default)]`, so older worlds load and simply never aggroed.
+
+**Stage 2: what the ruins hold**
+- **`salvage_caches.ron`** names the kinds of crate (a toolbox, a heap of scrap, a bundle of wiring, a half-buried chest), the solid each is drawn of and the masses it gives, in kilograms. `cw_data::SalvageCacheRegistry::resolve` turns them into ids and milligrams, so no material is named in Rust.
+- **One crate per ruin, deterministically:** the app asks the world plan for the ruins around the player and hashes each footprint, floor, doorway and rule into a key (FNV-1a); the key picks the kind of crate and puts it a stride inside the doorway, on the floor. The same seed places the same crates, and a picked ruin stays empty (`salvage_caches.ron` in the world directory, set aside rather than overwritten when unreadable).
+- **Seen and picked:** a crate is a 0.64 m box of its own material (12 triangles, drawn by the pass that draws the micro-devices, so it is lit, shadowed and culled like everything else). Aiming at it within 3 m shows `[E] Scavenge <name>`; `E` or `H` gives the exact masses to the inventory, plays the rustle, tells what was salvaged and saves. A test walks a real `earth_2100` world and finds every crate inside the walls of its own ruin, on its floor.
+
+**Stage 3: thin pieces for the first night**
+- **`thin_wall`, `barricade`, `thin_floor`** join the seven pieces in `building_pieces.ron`: one voxel (10 cm) thick instead of three, so a wall of the same face costs a third of the stone (a limestone `thin_wall` is 1,040 kg against the wall's 3,120 kg, and the waist-high 1.0 m `barricade` 520 kg), and the barricade is cover the new sight lines respect.
+
+**Stage 4: a trap that fires by itself**
+- **`Blueprint::EmpDischarge`** (`EMP emitter`): 5.4 m of heater element wound through the block above a ceramic base between two conductor terminals — 0.55 ohm, 21 A and 246 W on 12 V, settling near 660 K, never glowing. It appears in the Workbench list like any other circuit.
+- **Pulses:** a device with an `emp_range_m` (8 m) that is energized (over 1 W, fuse closed, not open) fires an `EmpPulse` once per 8 s; `MicroDeviceWorld::take_emp_pulses` hands them over and the books are unchanged (a pulse is a signal). Saves keep the reach and the rest of the cooldown; older saves load and fire nothing.
+- **The trap:** a `ProximitySensor` wired in series with the emitter on the bench battery is armed against the machines of the world. A pulse stuns every mechanical body within its reach (`apply_damage(id, 0, true)`), flashes a spark, cracks with `SfxKind::EmpFire` and tells the player how many it caught. Tests: the sensor opens and closes the circuit, the books close, the save round-trips, and a hound that walks up to a wired emitter is stunned.
+
 ---
 
 ## Known Open Loops & Future Candidates
-- **Pieces are heavy in survival.** At real densities a limestone window wall takes 2,028 kg, far more than a player gathers by hand early on. If that is too hard, the choice is thinner or framed pieces in the data, or a way to build from a stockpile.
+- **A stone window wall is still heavy in survival:** 2,028 kg of limestone at full thickness, which is what the new thin pieces are for. A way to build from a stockpile would help more than thinner pieces.
 - The roof has no piece that closes the triangle of a gable.
 - **Logs of felled trees carry the placed mark** and are now drawn as blocks once they lie still. A mark of their own would let them stay round.
 - **Ruins in chunks that were changed and saved before Round 18 carry no mark** and stay rounded; new worlds and untouched chunks are sharp.
@@ -249,7 +269,10 @@ GPU frame, p50 in ms (hillside above Porto Santo Stefano, AC power, 3200x1800 ou
 - The waterline shading misses its 0.1 ms budget where a lake bed fills the view (+0.53 ms, see the `cw_render_smooth` README). Half of that is the larger terrain shader: a separate pass over the bed, or shading it in the water pass, would be the next design to try.
 - Waterline effects need the hydro grid: the Lab has none, so it shows no wet band, algae or caustics. Logs and plants in the water do not get them either.
 - Plants pushed aside by an actor use its current position for their previous one, so their motion vectors miss the actor's own movement.
-- Machines guard the ruins of **new** `earth_2100` worlds only, within 400 m of the start; older saves and ruins farther out have none. They notice the player by distance alone, also through walls.
+- Machines guard the ruins of **new** `earth_2100` worlds only, within 400 m of the start; older saves and ruins farther out have none. They now need a clear sight line, but they have no pathfinding: behind enough cover they walk into the wall they last saw the player through.
+- **Every ruin of the plan holds a crate:** a walk through the 216 real ruins of Tuscany 2100 passes a few kilograms of metal at each. How often a ruin holds one is not in the data yet, and the ruin's own key alone decides the kind (two ruins may hold the same chest).
+- Crate boxes are drawn wherever the plan has a ruin within 64 m, without asking whether its chunk is streamed in: at the edge of the loaded world a crate can appear before its walls do.
+- **The EMP trap fires at its own coil's power**, not at a capacitor's stored charge: the emitter is a resistor to the solver, so its pulse costs the books nothing and its 660 K coil is the only heat it makes.
 - The sun of a heatwave asks for a roof: the shade of trees and walls does not count. The heat of the air itself is as strong indoors unless the atmosphere cools it.
 - Projectile craters remove their mass from the world, and a thrown stone is gone (`ImpactKind::Voxel::carved_voxels` lists what was carved, for rubble later); falling debris is not hit by projectiles.
 - Wood laid before Round 11 Stage 5 carries no placed mark and stays invisible in the smooth renderer until it is laid again.

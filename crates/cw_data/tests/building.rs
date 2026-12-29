@@ -63,7 +63,10 @@ fn every_bundled_piece_is_one_solid_body_in_all_four_turns() {
             "floor_slab",
             "pillar",
             "stairs",
-            "roof_slope"
+            "roof_slope",
+            "thin_wall",
+            "barricade",
+            "thin_floor"
         ]
     );
     for def in reg.iter() {
@@ -208,4 +211,49 @@ fn bad_pieces_are_refused_by_name() {
     let e = BuildingPieceRegistry::parse(&twice, Path::new("t")).expect_err("twice");
     assert!(e.to_string().contains("twice"));
     assert!(BuildingPieceRegistry::parse("(pieces: [])", Path::new("t")).is_err());
+}
+
+/// The mass of a piece stamped in the stone of `density_kg_m3`, kg.
+fn mass_kg(def: &BuildingPieceDef, density_kg_m3: f32) -> f64 {
+    let voxel_m3 = f64::from(cw_core::consts::VOXEL_SIZE_M).powi(3);
+    cells(def, 0).len() as f64 * voxel_m3 * f64::from(density_kg_m3)
+}
+
+#[test]
+fn the_thin_pieces_cost_a_fraction_of_the_stone_of_a_wall() {
+    let materials = cw_data::MaterialRegistry::load_bundled().expect("materials");
+    let stone = materials
+        .id_of("limestone")
+        .and_then(|id| materials.get(id))
+        .expect("a stone to price the pieces in");
+    let mass = |name: &str| mass_kg(&piece(name), stone.density_kg_m3);
+    let voxels = |name: &str| cells(&piece(name), 0).len();
+    // One voxel thick against three: a wall of the same face for a third of its voxels.
+    let thin = piece("thin_wall");
+    assert_eq!(thin.size_voxels, (20, 20, 1));
+    assert_eq!(voxels("thin_wall") * 3, voxels("wall"));
+    assert!((mass("thin_wall") - mass("wall") / 3.0).abs() < 1.0e-6);
+    assert!(mass("thin_wall") < 0.5 * mass("window_wall"));
+    // The barricade stands 1.0 m high and halves that again.
+    let barricade = piece("barricade");
+    assert_eq!(barricade.size_voxels, (20, 10, 1));
+    assert_eq!(extent(&cells(&barricade, 0))[1], (0, 10));
+    assert_eq!(voxels("barricade") * 2, voxels("thin_wall"));
+    assert!((mass("barricade") - 0.5 * mass("thin_wall")).abs() < 1.0e-6);
+    assert!(
+        (mass("barricade") - 520.0).abs() < 1.0e-2,
+        "{} kg",
+        mass("barricade")
+    );
+    // A floor as thin as the wall, of the same footprint as the slab.
+    assert_eq!(piece("thin_floor").size_voxels, (20, 1, 20));
+    assert_eq!(voxels("thin_floor") * 2, voxels("floor_slab"));
+    // All three are one solid body in every turn, like the rest.
+    for name in ["thin_wall", "barricade", "thin_floor"] {
+        let def = piece(name);
+        for rot in 0..4 {
+            let set = cells(&def, rot);
+            assert_eq!(connected(&set), set.len(), "{name} {rot}");
+        }
+    }
 }

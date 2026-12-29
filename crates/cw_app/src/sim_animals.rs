@@ -760,6 +760,21 @@ impl AnimalsTool {
         snap.animals.iter().map(|a| a.pos_m.to_array()).collect()
     }
 
+    /// Stuns every machine within `range_m` of `pos_m` with an EMP hit at the next tick; returns
+    /// how many it caught. A machine is what the EMP of a wired emitter is for; an animal of flesh
+    /// has nothing to burn out.
+    pub fn emp_stun(&self, pos_m: DVec3, range_m: f32) -> usize {
+        let reach_m = f64::from(range_m);
+        let mut caught = 0;
+        for hitbox in self.handle.hitboxes() {
+            if hitbox.mechanical && hitbox.center_m.distance(pos_m) <= reach_m {
+                self.handle.apply_damage(hitbox.id, 0.0, true);
+                caught += 1;
+            }
+        }
+        caught
+    }
+
     /// The species data.
     pub fn registry(&self) -> &Arc<AnimalRegistry> {
         &self.registry

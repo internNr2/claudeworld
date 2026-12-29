@@ -105,7 +105,8 @@ fn a_stamp_takes_the_exact_mass_and_marks_every_voxel() {
     pack.add(stone, start_mg).expect("room");
     let mut laid = 0;
     for (i, name) in names.iter().enumerate() {
-        let at = (10 + 30 * i as i32, GROUND, 50);
+        // One slot apart: the widest piece is 20 voxels across.
+        let at = (10 + 24 * i as i32, GROUND, 50);
         let rot = i as u8;
         let (count, event) = site.stamp(name, at, rot, Some(&mut pack)).expect("stamped");
         let cells = piece_voxels(&site.piece(name), rot);

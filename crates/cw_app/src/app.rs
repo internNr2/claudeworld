@@ -318,6 +318,8 @@ struct Game {
     prompt: crate::crosshair::Prompt,
     /// Harvests of the understory and their save (R8 stage 3).
     understory: crate::understory::UnderstoryTool,
+    /// The salvage caches of the ruins and what was collected of them (R20).
+    salvage: crate::salvage_caches::SalvageCacheTool,
     /// Everything that sounds.
     audio: GameAudio,
     /// What the debug brush did, until it is played.
@@ -1435,6 +1437,7 @@ impl Game {
             crate::workbench::WorkbenchTool::new(Arc::clone(&registry), &opts.overrides);
         world_workbench.visible = false;
         let understory = crate::understory::UnderstoryTool::new(Some(&dir), renderer.smooth_mut());
+        let salvage = crate::salvage_caches::SalvageCacheTool::new(&registry, Some(&dir));
         let world_sculpt =
             crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
         let world_wiring =
@@ -1529,6 +1532,7 @@ impl Game {
             sculpt: world_sculpt,
             wiring: world_wiring,
             understory,
+            salvage,
             prompt: Default::default(),
             micro_place_requested: false,
             sim_gpu,
@@ -1765,6 +1769,8 @@ impl Game {
             crate::micro_world::MicroWorldTool::new(Arc::clone(&registry), None, &opts.overrides);
         let sculpt = crate::micro_sculpt::SculptTool::new(Arc::clone(&registry), &opts.overrides);
         let wiring = crate::micro_wiring::WiringTool::new(Arc::clone(&registry), &opts.overrides);
+        // The Lab has no world plan: it places no crates and writes nothing down.
+        let salvage = crate::salvage_caches::SalvageCacheTool::new(&registry, None);
         let build_registry = Arc::clone(&registry);
         let audio = start_audio(opts, &registry, None);
         Ok(Self {
@@ -1841,6 +1847,7 @@ impl Game {
             sculpt,
             wiring,
             understory: Default::default(),
+            salvage,
             prompt: Default::default(),
             micro_place_requested: false,
             lab,
@@ -1972,6 +1979,17 @@ impl Game {
         true
     }
 
+    /// Scavenges the salvage crate under the crosshair, if one stands within reach; returns
+    /// whether there was one.
+    fn scavenge(&mut self) -> bool {
+        let forward = self.camera.forward().as_dvec3();
+        let Some(cache) = self.salvage.aimed(self.camera.position_m, forward) else {
+            return false;
+        };
+        self.salvage.collect(cache, &self.player, &self.registry);
+        true
+    }
+
     /// Looks for shelter, foliage and water around the camera, for the ambient sound.
     fn listen_around(&mut self, world: &VoxelWorld) {
         let water = self.hydro.as_ref().map(|h| h.handle.moisture_source());
@@ -2009,6 +2027,7 @@ impl Game {
         cues.append(&mut self.build.cues);
         cues.append(&mut self.build_mode.cues);
         cues.append(&mut self.understory.cues);
+        cues.append(&mut self.salvage.cues);
         cues.append(&mut self.ballistics.cues);
         cues.extend(self.lightning.cues(now_s, self.camera.position_m));
         let outdoors = self.outdoors();
@@ -2031,7 +2050,7 @@ impl Game {
             world,
             &self.registry,
             view,
-            &self.micro,
+            (&self.micro, &self.salvage),
             (smooth, reach_m),
             &|at| player.is_under_water(at),
         );
@@ -3025,6 +3044,10 @@ impl App {
                 &game.player.sculpt_hands(game.lab.is_some()),
                 demo_dt_s as f32,
             );
+            // The crates of the ruins around the player, now and then.
+            if let Some(source) = game.session.as_ref().map(|s| Arc::clone(&s.setup.source)) {
+                game.salvage.look(&source, game.camera.position_m);
+            }
             game.look_ahead(l.world());
             game.listen_around(l.world());
             if std::mem::take(&mut game.micro_place_requested) {
@@ -3117,9 +3140,21 @@ impl App {
         let targets = (game.animals.as_ref()).map_or_else(Vec::new, AnimalsTool::positions_m);
         game.micro.set_nearby_targets(&targets);
         game.micro.step(game.industry.as_ref(), demo_dt_s);
+        // A wired emitter that fires stuns every machine its pulse reaches.
+        for pulse in game.micro.take_emp_pulses() {
+            game.micro.emp_flash(pulse.pos_m);
+            let caught =
+                (game.animals.as_ref()).map_or(0, |a| a.emp_stun(pulse.pos_m, pulse.range_m));
+            tracing::info!(device = pulse.device_id, caught, "EMP pulse");
+            if caught > 0 {
+                game.player.tell(format!("EMP pulse: {caught} stunned"));
+            }
+        }
         game.play_sounds(self.started.elapsed().as_secs_f64(), demo_dt_s as f32);
         game.micro.append_lights(&mut point_lights);
         let mut micro_instances = game.micro.instances();
+        game.salvage
+            .append_instances(game.camera.position_m, &mut micro_instances);
         if let Some(smooth) = game.renderer.smooth_mut() {
             if let Some(industry) = game.industry.as_ref() {
                 game.machine_visuals.append(
@@ -3379,6 +3414,7 @@ impl App {
                 }
             }
             game.understory.hud(&ctx, dt_s);
+            game.salvage.hud(&ctx, dt_s);
             game.ballistics.hud(&ctx, dt_s);
             if let Some(lab) = game.lab.as_mut().filter(|_| !sculpting && debug_open) {
                 lab.ui(
@@ -4522,7 +4558,9 @@ impl App {
                 }
             }
             crate::vegetation::HARVEST_KEY => {
-                if let Some(g) = self.game.as_mut() {
+                if let Some(g) = self.game.as_mut()
+                    && !g.scavenge()
+                {
                     let sim = Arc::clone(&g.sim);
                     if let Ok(mut lease) = sim.lease() {
                         g.harvest_understory(&mut lease, false);
@@ -4532,11 +4570,16 @@ impl App {
             // Away from machines (they took the key already): a loose item, else drinking.
             crate::machine_build::USE_KEY => {
                 if let Some(g) = self.game.as_mut() {
-                    let sim = Arc::clone(&g.sim);
-                    if let Ok(mut lease) = sim.lease()
-                        && g.harvest_understory(&mut lease, true)
-                    {
+                    let scavenged = g.scavenge();
+                    if scavenged {
                         self.input.keys.remove(&key);
+                    } else {
+                        let sim = Arc::clone(&g.sim);
+                        if let Ok(mut lease) = sim.lease()
+                            && g.harvest_understory(&mut lease, true)
+                        {
+                            self.input.keys.remove(&key);
+                        }
                     }
                 }
             }

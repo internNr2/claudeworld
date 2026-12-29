@@ -275,6 +275,63 @@ mod tests {
         assert_eq!(watch(&rig, &mut micro), (0.0, 0));
     }
 
+    /// A hound out of the player's sight, and a sensor wired in series with an EMP emitter beside
+    /// it: the machine that comes within six metres is what closes the circuit.
+    #[test]
+    fn an_emp_pulse_of_a_wired_emitter_stuns_the_machine_that_comes_near() {
+        let mut rig = Rig::new(DVec3::new(50.0, 0.0, 0.0));
+        let mut micro = MicroWorldTool::new(Arc::clone(&rig.materials), None, &[]);
+        let place = |micro: &mut MicroWorldTool, bp, at_m: DVec3| {
+            let pose = cw_sim_industry::DevicePose {
+                pos_m: at_m,
+                yaw_rad: 0.0,
+                scale_m: cw_sim_industry::DEFAULT_DEVICE_SCALE_M,
+            };
+            let supply = cw_sim_industry::BenchSupply {
+                emf_v: 12.0,
+                source_resistance_ohm: cw_sim_industry::DEFAULT_SOURCE_RESISTANCE_OHM,
+            };
+            let part = crate::micro_world::build_part(bp, &rig.materials).expect("part");
+            micro.place(part, pose, supply)
+        };
+        use cw_sim_industry::{Blueprint, Pin};
+        let near_m = DVec3::new(52.0, 0.0, 0.0);
+        let sensor = place(&mut micro, Blueprint::ProximitySensor, near_m);
+        let emitter = place(
+            &mut micro,
+            Blueprint::EmpDischarge,
+            near_m + DVec3::new(0.6, 0.0, 0.0),
+        );
+        let pin = |device, pin| cw_sim_industry::PinRef { device, pin };
+        for (from, to) in [(Pin::B, Pin::A), (Pin::A, Pin::B)] {
+            micro
+                .connect(pin(sensor, from), pin(emitter, to))
+                .expect("wired");
+        }
+        micro.set_power(emitter, true);
+        let mut pulses = Vec::new();
+        for _ in 0..2 {
+            micro.set_nearby_targets(&rig.animals.positions_m());
+            micro.step(None, 1.0 / 60.0);
+            pulses.extend(micro.take_emp_pulses());
+        }
+        // The hound stands two metres off: the sensor closes and the emitter fires at once.
+        assert_eq!(pulses.len(), 1, "{pulses:?}");
+        assert_eq!((pulses[0].device_id, pulses[0].range_m), (emitter, 8.0));
+        assert_eq!(rig.animals.emp_stun(pulses[0].pos_m, pulses[0].range_m), 1);
+        rig.run(2);
+        assert_eq!(rig.animals.stunned_ids().len(), 1);
+        // It rests: nothing more is fired for eight seconds, and the hound is only stunned.
+        let mut more = Vec::new();
+        for _ in 0..120 {
+            micro.set_nearby_targets(&rig.animals.positions_m());
+            micro.step(None, 1.0 / 60.0);
+            more.extend(micro.take_emp_pulses());
+        }
+        assert!(more.is_empty(), "{more:?}");
+        assert_eq!(rig.animals.handle.snapshot().stats.destroyed, 0);
+    }
+
     #[test]
     fn a_hound_runs_up_to_a_walking_player_and_hurts_them() {
         let mut rig = Rig::new(DVec3::new(20.0, 0.0, 0.0));
@@ -297,8 +354,14 @@ mod tests {
         let fly = crate::camera::FlyCamera::new(DVec3::Y, 0.0, 0.0);
         rig.player.toggle(&fly);
         assert!(rig.player.is_fly());
+        // It goes where the body was for its four seconds of memory, then back to its patrol.
         rig.run(80);
+        rig.run(40);
         let state = rig.animals.handle.snapshot().animals[0].state;
         assert_ne!(state, cw_sim_animals::BehaviorState::Hunt);
+        assert!(
+            rig.animals.handle.take_attacks().is_empty(),
+            "nobody to strike"
+        );
     }
 }

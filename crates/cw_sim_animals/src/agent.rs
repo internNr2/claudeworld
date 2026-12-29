@@ -104,6 +104,12 @@ pub struct Animal {
     pub stun_remaining_s: f32,
     /// Seconds until a hostile unit can strike again.
     pub attack_cooldown_s: f32,
+    /// Where a hostile unit last saw the player with a clear sight line, m (`None`: it has lost
+    /// them and does not remember where).
+    pub last_seen_player_m: Option<DVec3>,
+    /// Seconds a hostile unit keeps looking where it last saw the player; it drops the memory at
+    /// zero and goes back to its patrol.
+    pub aggro_memory_s: f32,
     /// The post a machine patrols around (x, z), m: where it was spawned.
     pub home_m: DVec2,
     /// Whether the feet have been placed on the ground yet.
@@ -228,6 +234,8 @@ impl Animal {
             health: max_health,
             stun_remaining_s: 0.0,
             attack_cooldown_s: 0.0,
+            last_seen_player_m: None,
+            aggro_memory_s: 0.0,
             home_m: DVec2::new(pos_m.x, pos_m.z),
             grounded: false,
             died: None,

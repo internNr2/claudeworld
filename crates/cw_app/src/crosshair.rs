@@ -2,6 +2,7 @@
 
 use crate::micro_sculpt::{aimed_device, aimed_surface};
 use crate::micro_world::MicroWorldTool;
+use crate::salvage_caches::SalvageCacheTool;
 use crate::vegetation::item_at;
 use cw_core::glam::{DVec3, Vec3};
 use cw_data::MaterialRegistry;
@@ -23,6 +24,8 @@ enum Target {
     Shrub,
     /// A placed micro-device: one of the knife switches, or any other.
     Device { switch: bool },
+    /// A salvage cache of a ruin, by its name.
+    Cache { label: String },
 }
 
 impl Target {
@@ -36,6 +39,7 @@ impl Target {
             Self::Shrub => "[H] Clear shrub",
             Self::Device { switch: true } => "[U] Flip switch   [K] Wire   [Z] Sculpt",
             Self::Device { switch: false } => "[Z] Sculpt   [K] Wire   [U] Open / close",
+            Self::Cache { label } => return format!("[E] Scavenge {label}").into(),
         })
     }
 }
@@ -48,15 +52,15 @@ pub struct Prompt {
 }
 
 impl Prompt {
-    /// Looks along the view now and then: the devices within reach, then the loose items
-    /// and shrubs within `item_reach_m` (none without the smooth renderer), before the terrain.
-    /// `under_water` tells whether a point lies under water that can be drunk.
+    /// Looks along the view now and then: the salvage crates and the devices within reach, then
+    /// the loose items and shrubs within `item_reach_m` (none without the smooth renderer), before
+    /// the terrain. `under_water` tells whether a point lies under water that can be drunk.
     pub fn look(
         &mut self,
         world: &VoxelWorld,
         registry: &MaterialRegistry,
         (eye, dir): (DVec3, Vec3),
-        micro: &MicroWorldTool,
+        (micro, salvage): (&MicroWorldTool, &SalvageCacheTool),
         (smooth, item_reach_m): (Option<&SmoothRenderer>, f32),
         under_water: &dyn Fn([f32; 3]) -> bool,
     ) {
@@ -70,7 +74,13 @@ impl Prompt {
             aimed_device(micro.world().devices(), eye, dir, blocked_m).map(|d| Target::Device {
                 switch: micro.is_switch(d),
             });
-        self.target = device.or_else(|| {
+        let cache = salvage
+            .aimed(eye, dir.as_dvec3())
+            .and_then(|c| salvage.cache(c.kind))
+            .map(|kind| Target::Cache {
+                label: kind.def.display_name.clone(),
+            });
+        self.target = cache.or(device).or_else(|| {
             let smooth = smooth?;
             let hit = item_at(smooth, eye, dir, item_reach_m, surface_m)?;
             let loose = hit.pickup.and_then(|rule| smooth.scatter_pickup(rule));
@@ -133,10 +143,13 @@ mod tests {
             };
             micro.place(build_part(blueprint, &reg).expect("part"), pose, supply);
         }
+        let salvage = SalvageCacheTool::new(&reg, None);
         let look = |dir: Vec3| {
             let mut p = Prompt::default();
             let view = (DVec3::new(0.0, 0.05, 0.0), dir);
-            p.look(&world, &reg, view, &micro, (None, 2.0), &|_| false);
+            p.look(&world, &reg, view, (&micro, &salvage), (None, 2.0), &|_| {
+                false
+            });
             p
         };
         assert!(

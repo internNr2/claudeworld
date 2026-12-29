@@ -2,8 +2,11 @@
 
 #![allow(clippy::expect_used)]
 
+use cw_core::consts::VOXEL_SIZE_M;
+use cw_core::coords::VoxelPos;
 use cw_sim::Subsystem;
 use cw_sim_animals::{AnimalId, Animals, AnimalsConfig, AnimalsSave, BehaviorState, CombatView};
+use cw_voxel::Voxel;
 use glam::DVec3;
 
 mod common;
@@ -105,9 +108,17 @@ fn a_hostile_machine_runs_at_the_player_and_strikes_at_its_interval() {
         })
     );
     assert!(s.animals.take_attacks().is_empty(), "taken once");
-    // The player is gone: back to the patrol.
+    // The player is gone from sight: it keeps going to where they stood for its memory (4 s),
+    // striking at nobody, and then goes back to the patrol.
     s.animals.set_player(None);
-    s.run(8);
+    s.run(1);
+    assert_eq!(s.view(id).expect("hound").state, BehaviorState::Hunt);
+    s.run(HZ * 4);
+    assert!(
+        s.animals.take_attacks().is_empty(),
+        "nobody there to strike"
+    );
+    s.run(HZ);
     assert_eq!(s.view(id).expect("hound").state, BehaviorState::Wander);
     s.run(40);
     assert!(s.animals.take_attacks().is_empty());
@@ -409,4 +420,99 @@ fn unknown_salvage_is_reported_and_attacks_nobody_takes_do_not_pile_up() {
     );
     let (animals, _) = Animals::new(&reg, AnimalsConfig::default(), cw_sim::ForagePort::new());
     assert!(animals.invariants(&world).is_ok());
+}
+
+/// A wall of stone across the whole plain at `at_x_m`, one voxel thick from the ground to 3 m,
+/// with the voxel rows `open` left out (a window or a doorway). Nothing gets round it.
+fn wall(s: &mut Scene, at_x_m: f64, open: std::ops::Range<i32>) {
+    let stone = Voxel::from_material(s.mats.id_of("limestone").expect("stone"));
+    let (vx, edge) = ((at_x_m / f64::from(VOXEL_SIZE_M)).floor() as i32, 320);
+    for y in 1..=30 {
+        if open.contains(&y) {
+            continue;
+        }
+        s.world.fill_box(
+            VoxelPos::new(vx, y, -edge),
+            VoxelPos::new(vx + 1, y + 1, edge),
+            stone,
+        );
+    }
+}
+
+#[test]
+fn a_machine_sees_the_player_across_open_ground_and_attacks() {
+    let mut s = hound();
+    let id = s.ids[0];
+    let player = DVec3::new(6.0, 0.1, 0.0);
+    s.animals.set_player(Some(player));
+    s.run(2);
+    assert_eq!(s.view(id).expect("hound").state, BehaviorState::Hunt);
+    s.run(HZ * 6);
+    let attacks = s.animals.take_attacks();
+    assert!(!attacks.is_empty(), "nothing struck across open ground");
+    assert!(attacks.iter().all(|a| a.target_m == player));
+    s.assert_exact();
+}
+
+#[test]
+fn a_wall_hides_the_player_from_a_machine() {
+    let mut s = hound();
+    let id = s.ids[0];
+    wall(&mut s, 3.0, 0..0);
+    let player = DVec3::new(6.0, 0.1, 0.0);
+    s.animals.set_player(Some(player));
+    s.run(HZ * 8);
+    assert_eq!(s.view(id).expect("hound").state, BehaviorState::Wander);
+    assert!(
+        s.animals.take_attacks().is_empty(),
+        "it struck through a wall"
+    );
+    let at = s.view(id).expect("hound").pos_m;
+    assert!(at.distance(player) > 4.0, "it came through the wall: {at}");
+    s.assert_exact();
+}
+
+#[test]
+fn a_window_in_the_wall_lets_the_machine_see_the_player_through_it() {
+    let mut s = hound();
+    let id = s.ids[0];
+    // The sight line runs from the machine's eyes (0.76 m) to the player's (1.65 m): it crosses
+    // the wall at 1.2 m, inside these rows.
+    wall(&mut s, 3.0, 10..18);
+    let player = DVec3::new(6.0, 0.1, 0.0);
+    s.animals.set_player(Some(player));
+    s.run(HZ * 8);
+    assert_eq!(s.view(id).expect("hound").state, BehaviorState::Hunt);
+    assert!(
+        !s.animals.take_attacks().is_empty(),
+        "nothing struck through the window"
+    );
+    s.assert_exact();
+}
+
+#[test]
+fn losing_sight_behind_cover_drops_the_aggro_when_the_memory_is_spent() {
+    let mut s = hound();
+    let id = s.ids[0];
+    let player = DVec3::new(6.0, 0.1, 0.0);
+    s.animals.set_player(Some(player));
+    s.run(2);
+    assert_eq!(s.view(id).expect("hound").state, BehaviorState::Hunt);
+    // The player ducks behind a wall that was not there: it may not strike, and it does not know
+    // where they are now.
+    wall(&mut s, 3.0, 0..0);
+    s.run(HZ * 4);
+    assert!(
+        s.animals.take_attacks().is_empty(),
+        "it struck through cover"
+    );
+    assert_eq!(s.view(id).expect("hound").state, BehaviorState::Hunt);
+    let blocked = s.view(id).expect("hound").pos_m;
+    assert!(blocked.distance(player) > 1.8, "it walked through the wall");
+    // The memory runs out: back to the patrol, still short of where the player stands.
+    s.run(HZ * 2);
+    assert_eq!(s.view(id).expect("hound").state, BehaviorState::Wander);
+    let rest = s.view(id).expect("hound").pos_m;
+    assert!(rest.distance(player) > 1.8, "{rest}");
+    s.assert_exact();
 }
